@@ -76,6 +76,11 @@ pub fn format_sarif(rep RunReport) string {
 		out.write_string('}}]}]')
 	}
 	out.write_string('}]}')
+	return copy_sarif(mut out)
+}
+
+// Copy through a borrow so V 0.5.3 keeps the caller's builder header on the stack.
+fn copy_sarif(mut out strings.Builder) string {
 	return out.str()
 }
 
@@ -123,7 +128,16 @@ fn write_sarif_rules(mut out strings.Builder, findings []config.Finding) {
 			write_json_str(mut out, meta.impact)
 			out.write_string(',"risk:')
 			out.write_string(meta.risk)
-			out.write_string('"]}')
+			out.write_string('"]')
+			if meta.origin != .code_invariant {
+				out.write_string(',"origin":')
+				write_json_str(mut out, meta.origin.str())
+			}
+			if meta.upstream_issue.len > 0 {
+				out.write_string(',"upstream_issue":')
+				write_json_str(mut out, meta.upstream_issue)
+			}
+			out.write_u8(`}`)
 		}
 		out.write_u8(`}`)
 	}

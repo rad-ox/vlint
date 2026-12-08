@@ -3,6 +3,7 @@ module config
 import arena
 import drift_v
 import os
+import strings
 import x.json2
 
 fn test_globstar_only_spans_whole_segments() {
@@ -95,6 +96,26 @@ fn test_version_caps_and_severity_follow_policy_range() {
 	}
 	assert pol.effective_severity('VL031', 'vlint/a.v') == .off
 	assert pol.effective_severity('VL001', 'vlint/a.v') == .error
+}
+
+fn test_rule_catalogue_version_ranges() {
+	v050 := VVersion{0, 5, 0}
+	v053 := VVersion{0, 5, 3}
+	assert rule_version_range('VL031') == VersionRange{ has_min: true, min: v050 }
+	assert rule_version_range('VL040') == VersionRange{ has_min: true, min: v053 }
+	assert rule_version_range('VL001') == VersionRange{}
+	assert rule_version_range('VL020') == VersionRange{}
+
+	upper := RuleMeta{ version_spec: '<=0.5.3' }.version_range()
+	bounded := RuleMeta{ version_spec: '0.5.0..0.5.3' }.version_range()
+	assert upper == VersionRange{ has_max: true, max: v053 }
+	assert bounded == VersionRange{ has_min: true, min: v050, has_max: true, max: v053 }
+	for affected in [upper, bounded]! {
+		assert affected.overlaps(parse_v_version_range('0.5.3') or { panic(err) })
+		assert !affected.overlaps(parse_v_version_range('0.5.4') or { panic(err) })
+		assert affected.overlaps(parse_v_version_range('0.5.3..0.5.4') or { panic(err) })
+		assert affected.overlaps(VersionRange{})
+	}
 }
 
 fn test_version_parser_rejects_malformed_input() {
@@ -487,7 +508,7 @@ fn test_rule_catalogue_and_spans() {
 	assert explanation.contains('vlint-rules-memory')
 	unknown := if _ := format_rule_explanation('VL999') { '' } else { err.msg() }
 	assert unknown == 'VL-E002: unknown rule id "VL999"'
-	assert format_rules_markdown().contains('| `VL045` | `isa-header-or-tu-flag-hazard` | `portability` | `critical` | `vlint-rules-ffi` |')
+	assert format_rules_markdown().contains('| `VL045` | `isa-header-or-tu-flag-hazard` | `portability` | `critical` | `vlint-rules-ffi` | `code_invariant` | - |')
 	assert format_rules_verbose().contains('>=0.5.0')
 	assert format_rules_verbose().contains('Impact') && format_rules_verbose().contains('Risk')
 
@@ -497,6 +518,58 @@ fn test_rule_catalogue_and_spans() {
 	span := Finding{ line: 12, col: 8, end_line: 13, end_col: 3 }
 	assert span.effective_end_line() == 13
 	assert span.effective_end_col() == 3
+}
+
+fn test_rule_catalogue_origin_metadata() {
+	for id in known_rules {
+		meta := rule_meta(id) or { panic(err) }
+		assert meta.origin == if id == 'VL020' { RuleOrigin.compiler_bug } else { .code_invariant }
+		assert meta.upstream_issue == ''
+	}
+
+	table := format_rules_verbose()
+	defer { unsafe { table.free() } }
+	assert table.contains('Origin          Upstream issue\n')
+	assert table.contains('all               code_invariant  -\n')
+	assert table.contains('all (0.5.3 caps)  compiler_bug    -\n')
+
+	markdown := format_rules_markdown()
+	defer { unsafe { markdown.free() } }
+	assert markdown.contains('| Contract | Origin | Upstream issue |\n')
+	assert markdown.contains('| `vlint-rules-ffi` | `code_invariant` | - |\n')
+	assert markdown.contains('| `vlint-rules-memory` | `compiler_bug` | - |\n')
+
+	explanation := format_rule_explanation('VL001') or { panic(err) }
+	defer { unsafe { explanation.free() } }
+	assert explanation.contains('\nOrigin: code_invariant\n')
+	assert !explanation.contains('Upstream issue:')
+	compiler := format_rule_explanation('VL020') or { panic(err) }
+	defer { unsafe { compiler.free() } }
+	assert compiler.contains('\nOrigin: compiler_bug\n')
+	assert !compiler.contains('Upstream issue:')
+}
+
+fn test_rule_catalogue_renders_upstream_issue() {
+	meta := RuleMeta{
+		id:             'VL999'
+		origin:         .vlib_bug
+		upstream_issue: 'https://example.com/issues/123'
+	}
+	mut out := strings.new_builder(256)
+	defer { unsafe { out.free() } }
+	write_rule_table_row(mut out, meta)
+	table := out.str()
+	defer { unsafe { table.free() } }
+	assert table.ends_with('vlib_bug        https://example.com/issues/123\n')
+
+	write_rule_markdown_row(mut out, meta)
+	markdown := out.str()
+	defer { unsafe { markdown.free() } }
+	assert markdown.ends_with('| `vlib_bug` | https://example.com/issues/123 |\n')
+
+	explanation := format_rule_explain(meta)
+	defer { unsafe { explanation.free() } }
+	assert explanation.contains('\nOrigin: vlib_bug\nUpstream issue: https://example.com/issues/123\n')
 }
 
 fn test_strict_policy_classifies_rules_and_preserves_permissive_loader() {

@@ -5,18 +5,35 @@ import os
 import strings
 import time
 
+pub enum RuleOrigin {
+	code_invariant
+	compiler_bug
+	vlib_bug
+}
+
+// str returns the stable label for a rule origin.
+pub fn (o RuleOrigin) str() string {
+	return match o {
+		.code_invariant { 'code_invariant' }
+		.compiler_bug { 'compiler_bug' }
+		.vlib_bug { 'vlib_bug' }
+	}
+}
+
 pub struct RuleMeta {
 pub:
-	id           string
-	name         string
-	category     string
-	impact       string
-	risk         string
-	contract     string
-	gc_none_only bool
-	version_spec string
-	summary      string
-	fix_hint     string
+	id             string
+	name           string
+	category       string
+	impact         string
+	risk           string
+	contract       string
+	gc_none_only   bool
+	version_spec   string
+	summary        string
+	fix_hint       string
+	origin         RuleOrigin
+	upstream_issue string
 }
 
 fn describe_rule(id string, name string, category string, impact string, risk string, gc_none_only bool, version_spec string, summary string, fix_hint string) RuleMeta {
@@ -25,7 +42,18 @@ fn describe_rule(id string, name string, category string, impact string, risk st
 		'build' { 'vlint-rules-build' }
 		else { 'vlint-rules-memory' }
 	}
-	return RuleMeta{id, name, category, impact, risk, contract, gc_none_only, version_spec, summary, fix_hint}
+	return RuleMeta{
+		id:           id
+		name:         name
+		category:     category
+		impact:       impact
+		risk:         risk
+		contract:     contract
+		gc_none_only: gc_none_only
+		version_spec: version_spec
+		summary:      summary
+		fix_hint:     fix_hint
+	}
 }
 
 const rule_catalogue = [
@@ -68,9 +96,12 @@ const rule_catalogue = [
 		'Repeated string concatenation in a loop allocates replacement strings.', 'Use a sized builder and free it after obtaining the result.'),
 	describe_rule('VL019', 'map-values-alloc-pred', 'memory', 'performance', 'medium', true, 'all',
 		'A map values slice is allocated only to iterate or test its entries.', 'Iterate over the map and apply the predicate directly to its values.'),
-	describe_rule('VL020', 'loop-defer-hazard', 'memory', 'safety', 'high', false,
-		'all (0.5.3 caps)', 'A function defer in a loop is unsafe on older compilers or captures loop-local state.',
-		'Use scope defer or move each iteration into a helper with its own lifetime.'),
+	RuleMeta{
+		...describe_rule('VL020', 'loop-defer-hazard', 'memory', 'safety', 'high', false,
+			'all (0.5.3 caps)', 'A function defer in a loop is unsafe on older compilers or captures loop-local state.',
+			'Use scope defer or move each iteration into a helper with its own lifetime.')
+		origin: .compiler_bug
+	},
 	describe_rule('VL021', 'chained-array-alloc', 'memory', 'performance', 'medium', true, 'all',
 		'Chained slice operations in a loop allocate intermediate arrays.', 'Fuse the traversal or keep and free each owned intermediate.'),
 	describe_rule('VL022', 'case-conv-in-loop', 'memory', 'performance', 'medium', true,
@@ -183,25 +214,40 @@ pub fn all_rule_meta() []RuleMeta {
 // format_rule_explanation renders the rule's applicability and remediation.
 pub fn format_rule_explanation(rule_id string) !string {
 	meta := rule_meta(rule_id)!
-	return '${meta.id}: ${meta.name}\nCategory: ${meta.category}\nImpact: ${meta.impact}\nRisk: ${meta.risk}\nContract: ${meta.contract}\nGC none only: ${meta.gc_none_only}\nV versions: ${meta.version_spec}\nSummary: ${meta.summary}\nFix: ${meta.fix_hint}\n'
+	return format_rule_explain(meta)
+}
+
+fn format_rule_explain(meta RuleMeta) string {
+	issue_label, issue_end := if meta.upstream_issue == '' {
+		'', ''
+	} else {
+		'Upstream issue: ', '\n'
+	}
+	return '${meta.id}: ${meta.name}\nCategory: ${meta.category}\nImpact: ${meta.impact}\nRisk: ${meta.risk}\nContract: ${meta.contract}\nGC none only: ${meta.gc_none_only}\nV versions: ${meta.version_spec}\nOrigin: ${meta.origin.str()}\n${issue_label}${meta.upstream_issue}${issue_end}Summary: ${meta.summary}\nFix: ${meta.fix_hint}\n'
 }
 
 // format_rules_verbose renders a plain-text table without policy severities.
 pub fn format_rules_verbose() string {
-	mut out := strings.new_builder(rule_catalogue.len * 130)
+	mut out := strings.new_builder(rule_catalogue.len * 152 + 152)
 	defer { unsafe { out.free() } }
-	out.writeln('ID     Name                               Category  Impact       Risk      Contract            GC none only  V versions')
+	out.writeln('ID     Name                               Category  Impact       Risk      Contract            GC none only  V versions        Origin          Upstream issue')
 	for meta in rule_catalogue {
-		write_padded_field(mut out, meta.id, 7)
-		write_padded_field(mut out, meta.name, 35)
-		write_padded_field(mut out, meta.category, 10)
-		write_padded_field(mut out, meta.impact, 13)
-		write_padded_field(mut out, meta.risk, 10)
-		write_padded_field(mut out, meta.contract, 20)
-		write_padded_field(mut out, meta.gc_none_only.str(), 14)
-		out.writeln(meta.version_spec)
+		write_rule_table_row(mut out, meta)
 	}
-	return out.str()
+	return copy_rule_listing(mut out)
+}
+
+fn write_rule_table_row(mut out strings.Builder, meta RuleMeta) {
+	write_padded_field(mut out, meta.id, 7)
+	write_padded_field(mut out, meta.name, 35)
+	write_padded_field(mut out, meta.category, 10)
+	write_padded_field(mut out, meta.impact, 13)
+	write_padded_field(mut out, meta.risk, 10)
+	write_padded_field(mut out, meta.contract, 20)
+	write_padded_field(mut out, meta.gc_none_only.str(), 14)
+	write_padded_field(mut out, meta.version_spec, 18)
+	write_padded_field(mut out, meta.origin.str(), 16)
+	out.writeln(rule_issue_cell(meta))
 }
 
 fn write_padded_field(mut out strings.Builder, value string, width int) {
@@ -213,24 +259,41 @@ fn write_padded_field(mut out strings.Builder, value string, width int) {
 
 // format_rules_markdown renders the README's rule catalogue columns.
 pub fn format_rules_markdown() string {
-	mut out := strings.new_builder(rule_catalogue.len * 130)
+	mut out := strings.new_builder(rule_catalogue.len * 150)
 	defer { unsafe { out.free() } }
-	out.writeln('| Rule | Name | Impact | Risk | Contract |')
-	out.writeln('| --- | --- | --- | --- | --- |')
+	out.writeln('| Rule | Name | Impact | Risk | Contract | Origin | Upstream issue |')
+	out.writeln('| --- | --- | --- | --- | --- | --- | --- |')
 	for meta in rule_catalogue {
-		out.write_string('| `')
-		out.write_string(meta.id)
-		out.write_string('` | `')
-		out.write_string(meta.name)
-		out.write_string('` | `')
-		out.write_string(meta.impact)
-		out.write_string('` | `')
-		out.write_string(meta.risk)
-		out.write_string('` | `')
-		out.write_string(meta.contract)
-		out.writeln('` |')
+		write_rule_markdown_row(mut out, meta)
 	}
+	return copy_rule_listing(mut out)
+}
+
+// Copy through a borrow so V 0.5.3 keeps the caller's builder header on the stack.
+fn copy_rule_listing(mut out strings.Builder) string {
 	return out.str()
+}
+
+fn write_rule_markdown_row(mut out strings.Builder, meta RuleMeta) {
+	out.write_string('| `')
+	out.write_string(meta.id)
+	out.write_string('` | `')
+	out.write_string(meta.name)
+	out.write_string('` | `')
+	out.write_string(meta.impact)
+	out.write_string('` | `')
+	out.write_string(meta.risk)
+	out.write_string('` | `')
+	out.write_string(meta.contract)
+	out.write_string('` | `')
+	out.write_string(meta.origin.str())
+	out.write_string('` | ')
+	out.write_string(rule_issue_cell(meta))
+	out.writeln(' |')
+}
+
+fn rule_issue_cell(meta RuleMeta) string {
+	return if meta.upstream_issue == '' { '-' } else { meta.upstream_issue }
 }
 
 const init_template_names = ['gc-none-v053', 'gc-default-v053', 'minimal']!

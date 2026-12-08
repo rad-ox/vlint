@@ -928,6 +928,32 @@ fn test_sarif_format_renders_findings() {
 	assert res == 'passed'
 }
 
+fn test_sarif_rule_origin_is_optional() ! {
+	findings := [config.Finding{ rule_id: 'VL020' }, config.Finding{ rule_id: 'VL001' }]
+	defer { unsafe { findings.free() } }
+	sarif := format_sarif(RunReport{ findings: findings })
+	defer { unsafe { sarif.free() } }
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	decoded := json2.decode[json2.Any](sarif)!
+	run := decoded.as_map()['runs']!.as_array()[0].as_map()
+	descriptors := run['tool']!.as_map()['driver']!.as_map()['rules']!.as_array()
+	assert descriptors.len == 2
+	invariant := descriptors[0].as_map()
+	assert invariant['id']!.str() == 'VL001'
+	default_props := invariant['properties']!.as_map()
+	assert 'origin' !in default_props
+	assert 'upstream_issue' !in default_props
+	compiler := descriptors[1].as_map()
+	assert compiler['id']!.str() == 'VL020'
+	props := compiler['properties']!.as_map()
+	assert props['category']!.str() == 'memory'
+	assert props['origin']!.str() == 'compiler_bug'
+	assert 'upstream_issue' !in props
+}
+
 fn test_baseline_atomic_write_does_not_replace_a_baseline_on_failure() {
 	mut scratch := arena.new()
 	defer { scratch.free() }

@@ -2,6 +2,13 @@
 
 User-visible changes, newest release first.
 
+## 0.2.1 — 2026-12-08
+
+- Add `RuleOrigin` (`code_invariant`, `compiler_bug`, `vlib_bug`) and optional `upstream_issue` metadata to `RuleMeta`, marking `VL020` as `compiler_bug`.
+- Surface origin and upstream issue metadata in `explain`, `--list-rules --verbose`, `--list-rules --markdown`, and optional SARIF rule properties.
+- Generalize `RuleMeta.version_range()` to parse any supported V version range (`<=`, `>=`, exact, and `a..b`) rather than only `>=`.
+- Keep builder headers on the stack under V 0.5.3 `-gc none` when rendering rule listings and SARIF reports.
+
 ## 0.2.0 — 2026-12-08
 
 Initial open-source release under the MIT License.

@@ -4,7 +4,7 @@ import hash.fnv1a
 import os
 import strings
 
-pub const vlint_version = '0.2.0'
+pub const vlint_version = '0.2.1'
 pub const pinned_v_version = '0.5.3'
 
 pub enum Severity {
@@ -165,17 +165,20 @@ pub fn (r VersionRange) min_at_least(v VVersion) bool {
 pub fn rule_version_range(rule_id string) VersionRange {
 	idx := catalogue_rule_index(rule_id)
 	if idx >= 0 {
-		spec := rule_catalogue[idx].version_spec
-		if spec.starts_with('>=') {
-			if min := scan_v_version(spec, 2, spec.len) {
-				return VersionRange{
-					has_min: true
-					min:     min
-				}
-			}
-		}
+		return rule_catalogue[idx].version_range()
 	}
 	return VersionRange{}
+}
+
+fn (meta RuleMeta) version_range() VersionRange {
+	spec := meta.version_spec
+	if spec == '' || spec == 'all' || spec == 'all (0.5.3 caps)' {
+		return VersionRange{}
+	}
+	return parse_v_version_range(spec) or {
+		unsafe { err.free() }
+		VersionRange{}
+	}
 }
 
 pub struct CompilerCaps {
