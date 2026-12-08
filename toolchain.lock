@@ -1,0 +1,5 @@
+# Pinned V toolchain for Linux x64. Verified 2026-12-05.
+version_line = "V 0.5.3 c53fad0"
+url = "https://github.com/vlang/v/releases/download/0.5.3/v_linux.zip"
+archive_sha256 = "e4af4b5a14bba7c070e1a0fdf504b28e96ed9a040a7c6ffdbe7d4c9fed7501e7"
+binary_sha256 = "1d827c9197a4e29f2bc97de45f5e1cbb9f6d16e2c14325ade2cc2f31ecaae370"

@@ -1,0 +1,22 @@
+drift = "0.3"
+profile = "vlint-cli@1"
+
+[schema.when]
+operation = { type = "string" }
+config = { type = "string" }
+source = { type = "string" }
+baseline = { type = "string" }
+format = { type = "string" }
+gc_none = { type = "bool" }
+v_version = { type = "string" }
+
+[schema.then]
+exit_code = { type = "int", ptr = "/exit_code" }
+ok = { type = "bool", ptr = "/ok" }
+error_code = { type = "string", ptr = "/error_code" }
+rule_ids = { type = "array", ptr = "/rule_ids" }
+severities = { type = "array", ptr = "/severities" }
+diagnostic_count = { type = "int", ptr = "/diagnostic_count" }
+suppressed_count = { type = "int", ptr = "/suppressed_count" }
+baseline_suppressed_count = { type = "int", ptr = "/baseline_suppressed_count" }
+enabled_rules = { type = "array", ptr = "/enabled_rules" }

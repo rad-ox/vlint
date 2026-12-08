@@ -1,0 +1,159 @@
+drift = "0.3"
+id = "vlint-rules-ffi"
+intent = "Detect unscoped #flag directives, non-NUL-terminated tos views passed to C APIs, vlib C declaration collisions, unguarded float-to-integer casts (including V 0.5.3 uint/i128/u128), C FFI pointer-width int/uint ABI hazards, invalid constant alignment arguments to alignment APIs, and unscoped ISA headers or TU-wide ISA #flag hazards."
+
+[use]
+profile = "vlint-cli@1"
+
+[scope]
+surface = "vlint.rules.ffi"
+writes = ["RULE_FINDINGS#ffi"]
+reads = ["POLICY_MODEL", "V_SOURCE"]
+indirect = "none"
+out = ["RULE_FINDINGS#ffi"]
+
+[bind]
+code = ["vlint/rules/ffi_*.v"]
+
+[cases.vl001-flags-unscoped-c-flag]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl001_bad.v"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["VL001"] }
+then.diagnostic_count = 1
+
+[cases.vl001-allows-os-scoped-c-flag]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl001_good.v"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.vl004-flags-tos-view-passed-to-c-call]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl004_bad.v"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["VL004"] }
+then.diagnostic_count = 1
+
+[cases.vl004-allows-explicit-ptr-len-c-call]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl004_good.v"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.vl005-flags-vlib-c-fn-collision]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl005_bad.v"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["VL005"] }
+then.diagnostic_count = 1
+
+[cases.vl005-allows-non-colliding-c-fn]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl005_good.v"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.vl007-flags-unchecked-float-to-int-cast]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl007_bad.v"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["VL007"] }
+then.diagnostic_count = 1
+
+[cases.vl007-allows-guarded-float-to-int-cast]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl007_good.v"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.vl031-flags-c-ffi-int-ptr-abi]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl031_bad.v"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["VL031"] }
+then.diagnostic_count = { min = 1 }
+
+[cases.vl031-allows-fixed-width-c-ffi-abi]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl031_good.v"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.vl031-flags-c-ffi-alias-and-value-int-abi]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl031_alias_bad.v"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["VL031"] }
+then.diagnostic_count = { min = 1 }
+
+[cases.vl043-flags-invalid-const-alignment-api]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl043_bad.v"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["VL043"] }
+then.diagnostic_count = { min = 2 }
+
+[cases.vl043-allows-power-of-two-alignment-api]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl043_good.v"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.vl045-flags-unscoped-isa-include-and-tu-flag]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl045_bad.v"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["VL045"] }
+then.diagnostic_count = { min = 2 }
+
+[cases.vl045-allows-arch-scoped-isa-include-and-baseline-flag]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl045_good.v"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.vl007-scopes-float-guard-helpers-by-module]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl007_cross_module_bad"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["VL007"] }
+then.diagnostic_count = 1
+
+[approval]
+behavior_ref = "dr2b:8ef1456f2668"
+assurance_ref = "dr2a:758cfd707d32"
+by = "Lukasz Radkiewicz"
+at = 2026-12-08T10:47:08Z

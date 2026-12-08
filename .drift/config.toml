@@ -1,0 +1,18 @@
+drift = "0.3"
+kind = "config"
+
+[area]
+owner = "Lukasz Radkiewicz"
+events = ".build/events"
+
+[policy]
+pack = "core@1"
+approvers = ["Lukasz Radkiewicz"]
+proof = "killed"
+sweep = "soundness"
+companion_edits = "imports_only"
+
+[approval]
+ref = "dr1:45dd1101814f"
+by = "Lukasz Radkiewicz"
+at = 2026-11-20T21:26:43Z

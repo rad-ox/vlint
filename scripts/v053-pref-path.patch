@@ -1,0 +1,36 @@
+--- pref.v
++++ pref.v
+@@ -391,6 +391,19 @@
+ 	return ''
+ }
+ 
++$if linux {
++	#include "v053-flat-scope.h"
++	fn C.vlint_is_directory(&char) bool
++}
++
++fn scoped_is_directory(path string) bool {
++	$if linux {
++		return C.vlint_is_directory(&char(path.str))
++	} $else {
++		return os.is_dir(path)
++	}
++}
++
+ // detect_vroot_from resolves detect vroot from information for pref.
+ fn detect_vroot_from(start string) string {
+ 	if start.len == 0 {
+@@ -404,11 +417,11 @@
+ 			dir = os.join_path_single(cwd, dir)
+ 		}
+ 	}
+-	if !os.is_dir(dir) {
++	if !scoped_is_directory(dir) {
+ 		dir = os.dir(dir)
+ 	}
+ 	for _ in 0 .. 8 {
+-		if os.is_dir(os.join_path_single(os.join_path_single(dir, 'vlib'), 'builtin')) {
++		if scoped_is_directory(os.join_path_single(os.join_path_single(dir, 'vlib'), 'builtin')) {
+ 			return dir
+ 		}
+ 		// See nearest_vroot_for_path in v.driver: walking with `os.dir` escapes a

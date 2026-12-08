@@ -1,0 +1,58 @@
+name: CI
+
+'on':
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # pinned commit
+        with:
+          persist-credentials: false
+
+      - name: Install pinned V toolchain
+        run: make toolchain
+
+      - name: Verify formatting and vet
+        run: make fmt && make vet
+
+      - name: Verify bridge provenance
+        run: make bridge-provenance
+
+      - name: Build release binary and self-lint
+        env:
+          PROD: "1"
+        run: make build PROD=1 && make self-lint
+
+      - name: Smoke-test CLI outputs
+        run: |
+          .build/vlint --version
+          .build/vlint --list-rules
+          .build/vlint check-config --config vlint.toml .
+          .build/vlint --config vlint.toml --format sarif . | python3 -c 'import json, sys; d=json.load(sys.stdin); assert d["version"]=="2.1.0" and d["runs"][0]["tool"]["driver"]["version"]=="0.2.0"'
+          .build/vlint --list-rules --markdown | cmp - <(sed -n '/^## Rule Catalogue$/,/^## /{ /^|/p; }' README.md)
+
+      - name: Run standalone unit tests
+        run: make test-unit
+
+      - name: Run leak, address and undefined-behaviour sanitizer lifetime test
+        run: make lsan
+
+      - name: Build Linux release archive and verify checksum
+        run: make package && (cd .build/dist && sha256sum -c SHA256SUMS)

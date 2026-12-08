@@ -1,0 +1,5 @@
+.drift/**/*.toml merge=drift
+*.v text eol=lf
+bridges/drift_v/PROVENANCE.sha256 text eol=lf
+scripts/*.sh text eol=lf
+scripts/v053-*.patch text eol=lf

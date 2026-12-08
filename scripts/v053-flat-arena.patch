@@ -1,0 +1,83 @@
+--- flat.v
++++ flat.v
+@@ -338,6 +338,16 @@
+ 		mut_optional_arg_view_type: mut_optional_arg_view_type
+ 		attribute_kinds:            attribute_kinds
+ 	}
++	if mut scoped := scoped_node_payload_table() {
++		idx := int(scoped.count)
++		chunk_idx := idx >> node_payload_chunk_bits
++		if isnil(scoped.chunks[chunk_idx]) {
++			scoped.chunks[chunk_idx] = unsafe { vcalloc(node_payload_chunk_size * int(sizeof(voidptr))) }
++		}
++		payload_ptr_set(scoped.chunks[chunk_idx], uint(idx & node_payload_chunk_mask), voidptr(payload))
++		scoped.count++
++		return scoped.count
++	}
+ 	node_payload_lock()
+ 	mut table := node_payload_table_load()
+ 	if isnil(table) {
+@@ -377,7 +387,7 @@
+ 		return &NodePayload(unsafe { nil })
+ 	}
+ 	idx := int(id) - 1
+-	table := node_payload_table_load()
++	table := scoped_node_payload_table() or { node_payload_table_load() }
+ 	if isnil(table) || idx >= int(node_payload_count_load(table)) {
+ 		return &NodePayload(unsafe { nil })
+ 	}
+--- flat_payload.c.v
++++ flat_payload.c.v
+@@ -1,4 +1,35 @@
+ module flat
++ 
++#include "v053-flat-scope.h"
++ 
++fn C.vlint_flat_scope_get() voidptr
++fn C.vlint_flat_scope_set(voidptr)
++ 
++// begin_payload_scope creates a thread-local payload table inside the active arena.
++pub fn begin_payload_scope() voidptr {
++	previous := C.vlint_flat_scope_get()
++	scope := &NodePayloadTable{}
++	C.vlint_flat_scope_set(scope)
++	return previous
++}
++ 
++// end_payload_scope restores the enclosing payload table before arena disposal.
++pub fn end_payload_scope(previous voidptr) {
++	C.vlint_flat_scope_set(previous)
++}
++ 
++// swap_payload_scope activates a still-live payload table on this thread.
++pub fn swap_payload_scope(scope voidptr) voidptr {
++	previous := C.vlint_flat_scope_get()
++	C.vlint_flat_scope_set(scope)
++	return previous
++}
++
++fn scoped_node_payload_table() ?&NodePayloadTable {
++	scope := C.vlint_flat_scope_get()
++	if isnil(scope) { return none }
++	return unsafe { &NodePayloadTable(scope) }
++}
+ 
+ // C interop behind the process-wide node payload table (see node_payload in
+ // flat.v): the insert spin lock and the raw chunk allocations. The table and
+@@ -94,14 +125,6 @@
+ // malloc_uncollectable, which a tracing GC scans but never reclaims, so the
+ // payloads (and their generic_params arrays) stay reachable through it.
+ fn node_payload_alloc_zeroed(n uint) voidptr {
+-	$if prealloc {
+-		return unsafe { C.calloc(1, n) }
+-	} $else {
+-		ptr := unsafe { malloc_uncollectable(int(n)) }
+-		if !isnil(ptr) {
+-			unsafe { vmemset(ptr, 0, int(n)) }
+-		}
+-		return ptr
+-	}
++	return unsafe { C.calloc(1, n) }
+ }
+ 
+ // node_payload_new_table allocates the zeroed payload table, or nil.

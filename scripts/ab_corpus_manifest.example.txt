@@ -1,0 +1,10 @@
+# Example manifest for scripts/ab_corpus.sh (use LF line endings).
+# Format: <owner/repo> <HEAD-or-40-hex-commit-sha>
+# HEAD is for ad-hoc runs: it uses the checkout's current revision.
+# For repeatable A/B comparisons, replace each HEAD with an exact 40-hex commit SHA.
+vlang/coreutils HEAD
+vlang/sdl HEAD
+vlang/vsl HEAD
+vlang/gui HEAD
+elliotchance/vsql HEAD
+enghitalo/vanilla HEAD

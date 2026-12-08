@@ -1,0 +1,178 @@
+drift = "0.3"
+id = "vlint-engine"
+intent = "Run V AST and build-file rules fail-closed on unreadable inputs, enforce motivated inline suppressions, apply baseline ratchets, and emit deterministic diagnostics and exit codes."
+
+[use]
+profile = "vlint-cli@1"
+
+[scope]
+surface = "vlint.engine"
+writes = ["LINT_REPORT"]
+reads = [
+  "POLICY_MODEL", "V_SOURCE", "BASELINE_FILE", "RULE_FINDINGS#memory", "RULE_FINDINGS#ffi",
+  "RULE_FINDINGS#build",
+]
+indirect = "none"
+out = ["LINT_REPORT"]
+
+[bind]
+code = ["vlint/engine/**", "cmd/vlint/**"]
+
+[cases.clean-source-exits-zero]
+at = ["unit"]
+when.operation = "lint"
+when.source = "clean.v"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.syntax-error-emits-vl000-without-panic]
+at = ["unit"]
+writes = []
+when.operation = "lint"
+when.source = "broken_syntax.v"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["VL000"] }
+then.diagnostic_count = { min = 1 }
+
+[cases.motivated-inline-suppression-silences-line]
+at = ["unit"]
+when.operation = "lint"
+when.source = "suppressed_with_reason.v"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+then.suppressed_count = 1
+
+[cases.bare-inline-suppression-without-reason-fails]
+at = ["unit"]
+writes = []
+when.operation = "lint"
+when.source = "suppressed_no_reason.v"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["VL000"] }
+then.diagnostic_count = { min = 1 }
+
+[cases.warn-only-finding-exits-zero]
+at = ["unit"]
+when.operation = "lint"
+when.source = "warn_only.v"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.severities = { contains = ["warn"] }
+then.diagnostic_count = 1
+
+[cases.error-finding-exits-one]
+at = ["unit"]
+when.operation = "lint"
+when.source = "error_finding.v"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.severities = { contains = ["error"] }
+then.diagnostic_count = { min = 1 }
+
+[cases.baseline-ratchet-tolerates-pinned-legacy]
+at = ["unit"]
+when.operation = "lint"
+when.source = "legacy_finding.v"
+when.baseline = "pinned-legacy"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+then.baseline_suppressed_count = 1
+
+[cases.baseline-ratchet-fails-on-new-violation]
+at = ["unit"]
+when.operation = "lint"
+when.source = "legacy_plus_new.v"
+when.baseline = "pinned-legacy"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.diagnostic_count = 1
+then.baseline_suppressed_count = 1
+
+[cases.unreadable-source-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "lint"
+when.source = "unreadable_file"
+when.format = "json"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E004"
+
+[cases.write-baseline-refuses-parse-errors]
+at = ["unit"]
+writes = []
+when.operation = "write-baseline"
+when.source = "broken_syntax.v"
+when.format = "json"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E005"
+
+[cases.check-baseline-flags-stale-entry]
+at = ["unit"]
+writes = []
+when.operation = "check-baseline"
+when.source = "clean.v"
+when.baseline = "pinned-legacy"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.diagnostic_count = { min = 1 }
+
+[cases.prune-baseline-intersects-without-adding-debt]
+at = ["unit"]
+when.operation = "prune-baseline"
+when.source = "legacy_plus_new.v"
+when.baseline = "pinned-legacy-plus-stale"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.baseline_suppressed_count = 1
+
+[cases.check-suppressions-flags-stale-allow-only-when-enabled]
+at = ["unit"]
+when.operation = "lint-check-suppressions"
+when.source = "stale_allow.v"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["VL000"] }
+then.diagnostic_count = 1
+
+[cases.sarif-format-renders-findings]
+at = ["unit"]
+when.operation = "lint"
+when.source = "error_finding.v"
+when.format = "sarif"
+then.exit_code = 1
+then.ok = false
+then.diagnostic_count = { min = 1 }
+
+[decisions.baseline-format]
+kind = "choice"
+ask = "Which format should store pinned legacy violations for baseline ratcheting?"
+pick = "jsonl"
+cases = ["baseline-ratchet-tolerates-pinned-legacy", "baseline-ratchet-fails-on-new-violation"]
+evidence = "inferred"
+revisit_if = "baseline exceeds 10k findings or requires multi-line human annotations"
+options.jsonl = { does = "One sorted JSON line per legacy finding for clean git diffs and O(N) streaming.", complexity = "1/4", effort_h = 1.5, risk = "1/4", undo = "easy" }
+options.toml = { does = "TOML array-of-tables [[finding]] file; readable but noisier diffs on large baselines.", complexity = "1/4", effort_h = 2.0, risk = "1/4", undo = "easy" }
+
+[approval]
+behavior_ref = "dr2b:f0197c22c4cf"
+assurance_ref = "dr2a:0be6378de4bc"
+by = "Lukasz Radkiewicz"
+at = 2026-12-08T10:47:08Z

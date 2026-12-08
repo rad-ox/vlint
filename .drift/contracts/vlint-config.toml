@@ -1,0 +1,175 @@
+drift = "0.3"
+id = "vlint-config"
+intent = "Load and validate explicit vlint.toml policy files fail-closed with zero hidden defaults in code, including optional [profile].v_version target versions/ranges and version-aware rule applicability."
+
+[use]
+profile = "vlint-cli@1"
+
+[scope]
+surface = "vlint.config"
+writes = ["POLICY_MODEL"]
+reads = ["POLICY_TOML"]
+indirect = "none"
+out = ["POLICY_MODEL"]
+
+[bind]
+code = ["vlint/config/**"]
+
+[cases.valid-policy-loads]
+at = ["unit"]
+when.operation = "load-config"
+when.config = "valid-gc-none"
+when.gc_none = true
+then.exit_code = 0
+then.ok = true
+then.error_code = ""
+then.enabled_rules = { contains = ["VL001"] }
+
+[cases.missing-policy-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "load-config"
+when.config = "missing"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E001"
+
+[cases.unknown-rule-id-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "load-config"
+when.config = "unknown-rule"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E002"
+
+[cases.invalid-severity-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "load-config"
+when.config = "invalid-severity"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E002"
+
+[cases.empty-include-paths-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "load-config"
+when.config = "empty-include"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E003"
+
+[cases.path-override-resolves-severity]
+at = ["unit"]
+when.operation = "load-config"
+when.config = "with-override"
+when.gc_none = true
+then.exit_code = 0
+then.ok = true
+then.severities = { contains = ["warn"] }
+
+[cases.valid-v-version-range-loads]
+at = ["unit"]
+when.operation = "load-config"
+when.config = "valid-v-version-range"
+when.v_version = "0.5.2..0.5.3"
+then.exit_code = 0
+then.ok = true
+then.error_code = ""
+
+[cases.invalid-v-version-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "load-config"
+when.config = "invalid-v-version"
+when.v_version = "0.5.3..0.5.2"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E003"
+
+[cases.version-range-gates-out-of-range-rule]
+at = ["unit"]
+when.operation = "load-config"
+when.config = "version-gated-rule"
+when.v_version = "0.4.12"
+then.exit_code = 0
+then.ok = true
+then.enabled_rules = ["VL001"]
+
+[cases.known-rules-accept-vl035-to-vl039]
+at = ["unit"]
+when.operation = "load-config"
+when.config = "vl035-to-vl039"
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.enabled_rules = ["VL035", "VL036", "VL037", "VL038", "VL039"]
+
+[cases.known-rules-accept-vl040-to-vl046]
+at = ["unit"]
+when.operation = "load-config"
+when.config = "vl040-to-vl046"
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.enabled_rules = ["VL040", "VL041", "VL042", "VL043", "VL044", "VL045", "VL046"]
+
+[cases.strict-config-check-reports-unknown-key]
+at = ["unit"]
+writes = []
+when.operation = "check-config"
+when.config = "unknown-profile-key"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E003"
+
+[cases.explain-path-resolves-override-and-version-gate]
+at = ["unit"]
+when.operation = "explain-path"
+when.config = "with-override-and-version"
+when.v_version = "0.4.12"
+then.exit_code = 0
+then.ok = true
+then.severities = { contains = ["warn"] }
+
+[cases.init-template-refuses-overwrite-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "init-config"
+when.config = "existing-target"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E003"
+
+[decisions.v-version-policy-default]
+kind = "choice"
+ask = "How should vlint behave when [profile].v_version is omitted from vlint.toml?"
+pick = "optional-conservative"
+cases = ["valid-policy-loads", "valid-v-version-range-loads", "invalid-v-version-fails-closed"]
+evidence = "inferred"
+why = "Choose optional-conservative because existing vlint.toml configs stay zero-drift while malformed values fail closed; trade-off is projects opt in to v_version."
+revisit_if = "vlint bumps policy schema version to v2"
+decide_by = "approval"
+options.optional-conservative = { does = "Omitted v_version means [0.0.0, inf] (zero drift); malformed strings fail closed with VL-E003.", complexity = "1/4", effort_h = 1.0, risk = "1/4", undo = "easy" }
+options.required-fail-closed = { does = "Require [profile].v_version in every vlint.toml and fail closed with VL-E003 when absent.", complexity = "1/4", effort_h = 1.0, risk = "2/4", undo = "costly" }
+
+[decisions.version-gating-model]
+kind = "choice"
+ask = "How should V compiler version ranges govern rules and compiler-optimization sub-checks?"
+pick = "catalog-and-caps"
+cases = ["valid-v-version-range-loads", "version-range-gates-out-of-range-rule"]
+evidence = "observed"
+why = "Choose catalog-and-caps because interval overlap plus min-version caps handles both legacy ranges (VL031 >=0.5.0) and V 0.5.3 partial fixes (VL020 capture, VL002/022/025 fusions) without growing TOML."
+revisit_if = "projects need custom per-rule version overrides in vlint.toml without updating vlint"
+decide_by = "approval"
+options.catalog-and-caps = { does = "Whole-rule (since, until) overlap in catalog plus CompilerCaps gated on target.min >= V0.", complexity = "2/4", effort_h = 3.0, risk = "1/4", undo = "easy" }
+options.policy-table-overrides = { does = "Catalog + CompilerCaps plus optional [rule_versions] TOML overrides validated fail-closed.", complexity = "3/4", effort_h = 4.0, risk = "2/4", undo = "easy" }
+options.whole-rule-only = { does = "Gate entire rules on/off by (since, until) only, with no sub-rule compiler fusion checks.", complexity = "1/4", effort_h = 2.0, risk = "2/4", undo = "easy" }
+
+[approval]
+behavior_ref = "dr2b:3121a35268c9"
+assurance_ref = "dr2a:9b65d47a615f"
+by = "Lukasz Radkiewicz"
+at = 2026-12-08T10:47:08Z

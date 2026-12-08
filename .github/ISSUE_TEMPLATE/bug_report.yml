@@ -1,0 +1,64 @@
+name: Bug Report
+description: Report a problem with vlint.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security note:** Do not report vulnerabilities in public issues. Follow
+        [`SECURITY.md`](https://github.com/rad-ox/vlint/blob/main/SECURITY.md) or
+        [submit a private advisory](https://github.com/rad-ox/vlint/security/advisories/new).
+        Remove secrets and private code from reproductions and output.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - CLI & Argument Parsing
+        - Policy Loader & Config (vlint.toml)
+        - AST Engine & Baseline Ratchet
+        - Output Formatters (text / json / github / sarif)
+        - Pre-commit Hook & Scripts
+        - Build / Toolchain / Packaging
+        - Documentation
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: vlint Version
+      description: Paste the full output of `vlint --version`.
+      placeholder: "vlint 0.2.0 (parser: V 0.5.3)"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS, Architecture & Compiler
+      description: Include the OS release, CPU architecture, and any relevant compiler versions.
+      placeholder: "Ubuntu 24.04, x86_64, V 0.5.3, GCC 13"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Reproduction
+      description: Include the relevant `vlint.toml`, the exact command, and the smallest V or Makefile snippet that reproduces the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Behaviour & Diagnostics
+      description: Paste the output, exit code, and any `VL-E*` diagnostics.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behaviour
+      description: What should vlint have done instead?
+    validations:
+      required: true

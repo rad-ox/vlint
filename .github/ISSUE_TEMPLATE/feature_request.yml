@@ -1,0 +1,38 @@
+name: Feature Request
+description: Propose a new rule or an improvement to vlint.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - New Lint Rule
+        - CLI / Output Format / Baseline
+        - Policy / Config
+        - Hook / CI / Packaging
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What are you trying to do, and where does the current behaviour fall short?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired behaviour and how it preserves zero external runtime dependencies and fail-closed policy validation.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Describe existing workarounds, configuration options, or other designs you considered.
+    validations:
+      required: false

@@ -1,0 +1,7 @@
+.build/
+.toolchain/
+.drift-work/
+bridges/.cache/
+*.tmp.c
+*.sarif
+.vlint-stage-*
