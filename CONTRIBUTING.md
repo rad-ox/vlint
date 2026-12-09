@@ -87,6 +87,8 @@ git config merge.drift.driver "drift merge %O %A %B"
    update the associated DRIFT contract when its stated behaviour changes.
 3. Check `vlint explain <VLNNN>` for accuracy and sync the Markdown catalogue.
 
+For compiler and vlib defects, follow the [upstream V guide](https://github.com/radoxv/.github/blob/main/docs/upstream-v.md).
+
 ## License of Contributions
 
 By submitting a patch or pull request, you agree to license your contribution

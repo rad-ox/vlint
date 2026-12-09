@@ -929,7 +929,8 @@ fn test_sarif_format_renders_findings() {
 }
 
 fn test_sarif_rule_origin_is_optional() ! {
-	findings := [config.Finding{ rule_id: 'VL020' }, config.Finding{ rule_id: 'VL001' }]
+	findings := [config.Finding{ rule_id: 'VL020' }, config.Finding{ rule_id: 'VL001' },
+		config.Finding{ rule_id: 'VL048' }]
 	defer { unsafe { findings.free() } }
 	sarif := format_sarif(RunReport{ findings: findings })
 	defer { unsafe { sarif.free() } }
@@ -940,7 +941,7 @@ fn test_sarif_rule_origin_is_optional() ! {
 	decoded := json2.decode[json2.Any](sarif)!
 	run := decoded.as_map()['runs']!.as_array()[0].as_map()
 	descriptors := run['tool']!.as_map()['driver']!.as_map()['rules']!.as_array()
-	assert descriptors.len == 2
+	assert descriptors.len == 3
 	invariant := descriptors[0].as_map()
 	assert invariant['id']!.str() == 'VL001'
 	default_props := invariant['properties']!.as_map()
@@ -952,6 +953,11 @@ fn test_sarif_rule_origin_is_optional() ! {
 	assert props['category']!.str() == 'memory'
 	assert props['origin']!.str() == 'compiler_bug'
 	assert 'upstream_issue' !in props
+	stat := descriptors[2].as_map()
+	assert stat['id']!.str() == 'VL048'
+	stat_props := stat['properties']!.as_map()
+	assert stat_props['origin']!.str() == 'compiler_bug'
+	assert stat_props['upstream_issue']!.str() == 'https://github.com/vlang/v/issues/33522'
 }
 
 fn test_baseline_atomic_write_does_not_replace_a_baseline_on_failure() {

@@ -44,6 +44,8 @@ fn mem_policy(gc_none bool) config.Policy {
 			'VL041': config.Severity.error
 			'VL042': config.Severity.error
 			'VL044': config.Severity.error
+			'VL047': config.Severity.error
+			'VL048': config.Severity.warn
 		}
 		owned_string_slice_ctors: ['fixture.owned_words']
 	}
@@ -86,6 +88,66 @@ fn mem_require_rule_count(mut ctx drift_v.DriftContext, case_id string, count in
 
 fn mem_fixture_src(name string) string {
 	return match name {
+		'vl047_boundary.v' {
+			'module demo
+struct WideLike {}
+fn (w WideLike) to_wide() &u16 { return unsafe { nil } }
+fn bad(s string, early bool) {
+	$if windows {
+		C.MoveFileExW(s.to_wide(), s.to_wide(), 1)
+	}
+	_ := s.to_wide()
+	s.to_wide()
+	wide := s.to_wide()
+	if early { return }
+	unsafe { C.free(wide) }
+}
+fn released(s string, early bool) {
+	wide := s.to_wide()
+	defer { unsafe { free(wide) } }
+	if early { return }
+	other := s.to_wide()
+	unsafe { C.free(other) }
+}
+fn retained(s string, custom WideLike) &u16 {
+	_ := custom.to_wide()
+	wide := s.to_wide()
+	take(wide)
+	return s.to_wide()
+}
+fn returned(s string) &u16 {
+	wide := s.to_wide()
+	return wide
+}
+fn selected(s string, b bool) &u16 {
+	return if b { s.to_wide() } else { unsafe { s.to_wide() } }
+}
+'
+		}
+		'vl048_boundary.v' {
+			'module demo
+import os
+import os as myos
+fn stat(s string) {}
+struct Local {}
+fn (l Local) stat(s string) {}
+fn probe(s string, local Local) {
+	os.stat(s) or {}
+	os.lstat(s) or {}
+	stat(s)
+	local.stat(s)
+	$if windows || freestanding || syscalls {
+		myos.stat(s) or {}
+	} $else {
+		myos.stat(s) or {}
+	}
+	C.stat(s)
+}
+fn shadow(os Local, s string) {
+	os.stat(s)
+}
+'
+		}
 		'vl040_bad.v' {
 			'module demo
 import arena
@@ -486,6 +548,81 @@ fn test_vl044_flags_owner_free_invalidating_live_slice_view() {
 fn test_vl044_allows_post_view_owner_free() {
 	run_mem_case('vl044-allows-post-view-owner-free', 'test_vl044_allows_post_view_owner_free',
 		false)
+}
+
+fn test_vl047_reports_unowned_wide_buffers() {
+	run_mem_case('vl047-reports-unowned-wide-buffers', 'test_vl047_reports_unowned_wide_buffers', true)
+}
+
+fn test_vl047_respects_gc_default() {
+	run_mem_case('vl047-respects-gc-default', 'test_vl047_respects_gc_default', false)
+}
+
+fn test_vl047_uses_lexical_cleanup_identity() {
+	src := 'module demo
+fn probe(s string, other &u16, flag bool) {
+	wide := s.to_wide()
+	if flag {
+		wide := other
+		unsafe { free(wide) }
+	} else {
+		unsafe { free(wide) }
+	}
+}
+fn win(s string) {
+	wide := s.to_wide()
+	if C.GetFileAttributesW(wide) == 0 { return }
+	unsafe { free(wide) }
+}
+'
+	findings := check_memory_rules('probe.v', src, parse_mem_fixture('probe.v', src), mem_policy(true))
+	assert findings.map(it.line) == [3, 12]
+}
+
+fn test_vl047_respects_explicit_non_owning_c_sink() {
+	src := 'module demo
+fn probe(s string) {
+	C.read_wide(s.to_wide())
+	C.own_wide(s.to_wide())
+}
+'
+	a := parse_mem_fixture('probe.v', src)
+	pol := mem_policy(true)
+	assert check_memory_rules('probe.v', src, a, pol).len == 0
+	with_sink := config.Policy{
+		...pol
+		non_owning_string_sinks: ['C.read_wide']
+	}
+	assert check_memory_rules('probe.v', src, a, with_sink).map(it.line) == [3]
+}
+
+fn test_vl048_reports_only_affected_posix_stat_calls() {
+	run_mem_case('vl048-reports-posix-stat-on-v053', 'test_vl048_reports_only_affected_posix_stat_calls',
+		true)
+	src := mem_fixture_src('vl048_boundary.v')
+	a := parse_mem_fixture('probe.v', src)
+	for version in ['', '0.5.2', '0.5.3', '0.5.3..0.5.4'] {
+		target := if version == '' {
+			config.VersionRange{}
+		} else {
+			config.parse_v_version_range(version) or { panic(err) }
+		}
+		pol := config.Policy{
+			...mem_policy(true)
+			v_version: version
+			v_range:   target
+		}
+		findings := check_memory_rules('probe.v', src, a, pol)
+		assert findings.map(it.line) == if version == '0.5.3' { [8, 9, 15] } else { []int{} }
+	}
+}
+
+fn test_vl048_respects_gc_default() {
+	run_mem_case('vl048-respects-gc-default', 'test_vl048_respects_gc_default', false)
+}
+
+fn test_vl048_excludes_v054() {
+	run_mem_case('vl048-excludes-v054', 'test_vl048_excludes_v054', false)
 }
 
 fn assert_hardware_cases(path string, src string, want map[string]int) {

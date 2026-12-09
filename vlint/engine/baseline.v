@@ -279,7 +279,11 @@ fn replace_baseline(path string, text string) ! {
 	}
 	// Unlike os.mv, rename cannot fall back to copying over the destination.
 	$if windows {
-		if C.MoveFileExW(pending.to_wide(), path.to_wide(), 1) != 0 {
+		wide_pending := pending.to_wide()
+		defer { unsafe { free(wide_pending) } }
+		wide_path := path.to_wide()
+		defer { unsafe { free(wide_path) } }
+		if C.MoveFileExW(wide_pending, wide_path, 1) != 0 {
 			return
 		}
 	} $else {

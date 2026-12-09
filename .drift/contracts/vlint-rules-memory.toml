@@ -416,8 +416,58 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.vl047-reports-unowned-wide-buffers]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "vl047_boundary.v"
+when.gc_none = true
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["VL047"] }
+then.diagnostic_count = 5
+
+[cases.vl047-respects-gc-default]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "vl047_boundary.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.vl048-reports-posix-stat-on-v053]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "vl048_boundary.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["VL048"] }
+then.diagnostic_count = 3
+
+[cases.vl048-respects-gc-default]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "vl048_boundary.v"
+when.gc_none = false
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.vl048-excludes-v054]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "vl048_boundary.v"
+when.gc_none = true
+when.v_version = "0.5.4"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
 [approval]
-behavior_ref = "dr2b:7eb7605316f0"
+behavior_ref = "dr2b:d982c7e3dc18"
 assurance_ref = "dr2a:9d7b5d057b07"
 by = "Lukasz Radkiewicz"
-at = 2026-12-08T09:46:26Z
+at = 2026-12-09T19:17:36Z

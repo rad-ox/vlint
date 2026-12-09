@@ -13,7 +13,7 @@ indirect = "none"
 out = ["RULE_FINDINGS#ffi"]
 
 [bind]
-code = ["vlint/rules/ffi_*.v"]
+code = ["vlint/rules/ffi_*.v", "vlint/rules/memory_pointer_rules.v"]
 
 [cases.vl001-flags-unscoped-c-flag]
 at = ["unit"]
@@ -152,8 +152,26 @@ then.ok = false
 then.rule_ids = { contains = ["VL007"] }
 then.diagnostic_count = 1
 
+[cases.vl043-checks-windows-alignment-argument]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl043_windows.v"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["VL043"] }
+then.diagnostic_count = 1
+
+[cases.vl049-reports-size-and-proven-mismatches]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl049_boundary.v"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["VL043", "VL049"] }
+then.diagnostic_count = 6
+
 [approval]
-behavior_ref = "dr2b:8ef1456f2668"
+behavior_ref = "dr2b:8086db7037f5"
 assurance_ref = "dr2a:758cfd707d32"
 by = "Lukasz Radkiewicz"
-at = 2026-12-08T10:47:08Z
+at = 2026-12-09T19:17:36Z

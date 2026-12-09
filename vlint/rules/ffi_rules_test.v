@@ -38,6 +38,17 @@ fn ffi_policy() config.Policy {
 	}
 }
 
+fn ffi_portability_policy(gc_none bool) config.Policy {
+	base := ffi_policy()
+	mut rules := base.rules
+	rules['VL049'] = .error
+	return config.Policy{
+		...base
+		rules:   rules
+		gc_none: gc_none
+	}
+}
+
 fn ffi_obs_json(findings []config.Finding) string {
 	mut ids := []u8{cap: findings.len * 10 + 2}
 	ids << `[`
@@ -63,18 +74,69 @@ fn ffi_obs_json(findings []config.Finding) string {
 	return '{"exit_code":${exit_code},"ok":${ok_str},"rule_ids":${ids_str},"diagnostic_count":${findings.len}}'
 }
 
-fn ffi_require_nonempty_contains(mut ctx drift_v.DriftContext, case_id string, key string) ! {
+fn ffi_require_nonempty_contains(mut ctx drift_v.DriftContext, case_id string, key string, findings []config.Finding) ! {
 	raw := ctx.then_any(case_id, key)!
 	m := raw.as_map()
 	if c := m['contains'] {
-		if c.as_array().len == 0 {
+		arr := c.as_array()
+		if arr.len == 0 {
 			return error('empty contains predicate for ${key}')
+		}
+		for f in findings {
+			mut covered := false
+			for item in arr {
+				if item is string && item == f.rule_id {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				return error('contains predicate for ${key} omits emitted rule ${f.rule_id}')
+			}
 		}
 	}
 }
 
 fn ffi_fixture_src(name string) string {
 	return match name {
+		'vl043_windows.v' {
+			'module demo
+fn probe() {
+	a := C._aligned_malloc(100, 64)
+	C._aligned_free(a)
+	b := C._aligned_malloc(100, 48)
+	C._aligned_free(b)
+}
+'
+		}
+		'vl049_boundary.v' {
+			'module demo
+fn probe(size usize, other voidptr) {
+	C.aligned_alloc(64, 128)
+	C.aligned_alloc(64, 100)
+	C.aligned_alloc(48, 96)
+	C.aligned_alloc(64, size)
+	win := C._aligned_malloc(100, 64)
+	C.free(win)
+	matched := C._aligned_malloc(100, 64)
+	C._aligned_free(matched)
+	c11 := C.aligned_alloc(64, 128)
+	C._aligned_free(c11)
+	c := C.malloc(80)
+	C._aligned_free(c)
+	v := vcalloc(80)
+	C._aligned_free(v)
+	mut replaced := C.malloc(80)
+	replaced = other
+	C._aligned_free(replaced)
+	casted := voidptr(C.malloc(80))
+	C._aligned_free(casted)
+	escaped := C.malloc(80)
+	unknown(escaped)
+	C._aligned_free(escaped)
+}
+'
+		}
 		'vl001_bad.v' {
 			'module demo\n#flag -ldl\nfn ok() {}\n'
 		}
@@ -222,7 +284,12 @@ fn run_ffi_case(case_id string, test_name string, check_contains bool) {
 		findings := if src_name == 'vl007_cross_module_bad' {
 			check_ffi_float_guard_fixture('caller.v', src)
 		} else {
-			check_ffi_rules(src_name, src, parse_ffi_fixture(src_name, src), ffi_policy())
+			pol := if src_name == 'vl049_boundary.v' {
+				ffi_portability_policy(true)
+			} else {
+				ffi_policy()
+			}
+			check_ffi_rules(src_name, src, parse_ffi_fixture(src_name, src), pol)
 		}
 		obs := ffi_obs_json(findings)
 		ctx.check_projection(case_id, obs)!
@@ -230,7 +297,7 @@ fn run_ffi_case(case_id string, test_name string, check_contains bool) {
 			ctx.record_observation(case_id, json2.decode[json2.Any](obs)!)
 		}
 		if check_contains {
-			ffi_require_nonempty_contains(mut ctx, case_id, 'rule_ids')!
+			ffi_require_nonempty_contains(mut ctx, case_id, 'rule_ids', findings)!
 		}
 	}
 	mut memory := arena.new(chunk_size: 1024 * 1024)
@@ -339,6 +406,26 @@ fn test_vl043_flags_invalid_const_alignment_api() {
 fn test_vl043_allows_power_of_two_alignment_api() {
 	run_ffi_case('vl043-allows-power-of-two-alignment-api',
 		'test_vl043_allows_power_of_two_alignment_api', false)
+}
+
+fn test_vl043_checks_windows_alignment_argument() {
+	run_ffi_case('vl043-checks-windows-alignment-argument', 'test_vl043_checks_windows_alignment_argument',
+		true)
+}
+
+fn test_vl049_reports_only_proven_portability_hazards() {
+	run_ffi_case('vl049-reports-size-and-proven-mismatches', 'test_vl049_reports_only_proven_portability_hazards',
+		true)
+	src := ffi_fixture_src('vl049_boundary.v')
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	payload := flat.begin_payload_scope()
+	defer { flat.end_payload_scope(payload) }
+	findings := check_ffi_rules('probe.v', src, parse_ffi_fixture('probe.v', src), ffi_portability_policy(false))
+	assert findings.filter(it.rule_id == 'VL049').map(it.line) == [4, 8, 12, 14, 16]
+	assert findings.filter(it.rule_id == 'VL043').map(it.line) == [5]
 }
 
 fn test_vl045_flags_unscoped_isa_include_and_tu_flag() {

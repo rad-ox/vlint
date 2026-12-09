@@ -6,18 +6,24 @@ import v.token
 import vlint.config
 
 struct MemoryChecker {
-	tree      &MemFlatTree
-	file_path string
-	src       string
-	pol       config.Policy
-	sev_vl002 config.Severity
-	sev_vl003 config.Severity
-	sev_vl006 config.Severity
-	sev_vl009 config.Severity
+	tree          &MemFlatTree
+	file_path     string
+	src           string
+	pol           config.Policy
+	sev_vl002     config.Severity
+	sev_vl003     config.Severity
+	sev_vl006     config.Severity
+	sev_vl009     config.Severity
+	sev_vl047     config.Severity
+	sev_vl048     config.Severity
+	sev_vl049     config.Severity
+	local_free    bool
+	local_vcalloc bool
 mut:
 	loop_depth        int
 	guard_depth       int
 	in_cold_exit      bool
+	stat_excluded     bool
 	no_cap_decl_depth map[string]int
 	findings          []config.Finding
 }
@@ -39,6 +45,19 @@ fn check_memory_tree(file_path string, src string, tree &MemFlatTree, pol config
 		sev_vl003:         pol.effective_severity('VL003', file_path)
 		sev_vl006:         pol.effective_severity('VL006', file_path)
 		sev_vl009:         pol.effective_severity('VL009', file_path)
+		sev_vl047:         if pol.gc_none {
+			pol.effective_severity('VL047', file_path)
+		} else {
+			.off
+		}
+		sev_vl048:         if pol.gc_none {
+			pol.effective_severity('VL048', file_path)
+		} else {
+			.off
+		}
+		local_free:        pol.gc_none && pol.effective_severity('VL047', file_path) != .off
+			&& pointer_builtin_shadowed(tree.root.stmts, 'free')
+		stat_excluded:     file_path.ends_with('_windows.v') || file_path.ends_with('_windows.c.v')
 		no_cap_decl_depth: map[string]int{}
 		findings:          []config.Finding{cap: 8}
 	}
@@ -87,11 +106,26 @@ fn (mut mc MemoryChecker) emit(rule_id string, sev config.Severity, line0 int, c
 }
 
 fn (mut mc MemoryChecker) walk_stmts(stmts []&MemFlatNode) {
+	mc.walk_stmts_value(stmts, false)
+}
+
+fn (mut mc MemoryChecker) walk_stmts_value(stmts []&MemFlatNode, value_tail bool) {
 	prev_cold := mc.in_cold_exit
 	if mc.loop_depth == 1 && block_ends_with_cold_exit(stmts) {
 		mc.in_cold_exit = true
 	}
-	for stmt in stmts {
+	for i, stmt in stmts {
+		if (mc.sev_vl047 != .off || mc.sev_vl049 != .off) && stmt.kind == .assign_stmt {
+			mc.check_pointer_assignment(stmt, stmts[i + 1..])
+		}
+		if value_tail && i == stmts.len - 1 && stmt.kind == .expr_stmt {
+			mc.walk_expr(stmt.expr)
+			continue
+		}
+		if value_tail && i == stmts.len - 1 && stmt.kind == .block && stmt.is_unsafe {
+			mc.walk_stmts_value(stmt.stmts, true)
+			continue
+		}
 		mc.walk_stmt(stmt)
 	}
 	mc.in_cold_exit = prev_cold
@@ -213,7 +247,12 @@ fn (mut mc MemoryChecker) walk_stmt(stmt &MemFlatNode) {
 			mc.loop_depth--
 		}
 		.expr_stmt {
-			mc.walk_expr(stmt.expr)
+			mc.check_discarded_wide(stmt.expr)
+			if mc.sev_vl047 != .off && stmt.expr.kind in [.if_expr, .match_expr, .select_expr] {
+				mc.walk_control_expr(stmt.expr, false)
+			} else {
+				mc.walk_expr(stmt.expr)
+			}
 		}
 		.return_stmt {
 			for ex in stmt.exprs {
@@ -221,7 +260,16 @@ fn (mut mc MemoryChecker) walk_stmt(stmt &MemFlatNode) {
 			}
 		}
 		.block {
-			mc.walk_stmts(stmt.stmts)
+			if mc.sev_vl048 != .off && stmt.branches.len > 0 {
+				before := mc.stat_excluded
+				for i, branch in stmt.branches {
+					mc.stat_excluded = before || stat_excluded_branch(stmt.val, i == 0)
+					mc.walk_stmt(branch)
+				}
+				mc.stat_excluded = before
+			} else {
+				mc.walk_stmts(stmt.stmts)
+			}
 		}
 		.defer_stmt {
 			mc.walk_stmts(stmt.stmts)
@@ -237,6 +285,20 @@ fn (mut mc MemoryChecker) walk_expr(expr &MemFlatNode) {
 	mc.walk_expr_with_trim_exemption(expr, false)
 }
 
+fn (mut mc MemoryChecker) walk_control_expr(expr &MemFlatNode, value_tail bool) {
+	mc.walk_expr(expr.cond)
+	for br in expr.branches {
+		mc.walk_expr(br.cond)
+		if mc.loop_depth > 0 {
+			mc.guard_depth++
+		}
+		mc.walk_stmts_value(br.stmts, value_tail)
+		if mc.loop_depth > 0 {
+			mc.guard_depth--
+		}
+	}
+}
+
 fn (mut mc MemoryChecker) walk_expr_with_trim_exemption(expr &MemFlatNode, trim_exempt bool) {
 	match expr.kind {
 		.string_inter_literal {
@@ -249,6 +311,7 @@ fn (mut mc MemoryChecker) walk_expr_with_trim_exemption(expr &MemFlatNode, trim_
 			}
 		}
 		.call_expr {
+			mc.check_pointer_call(expr)
 			mc.walk_expr(expr.left)
 			for arg in expr.args {
 				mc.walk_expr(arg.expr)
@@ -295,28 +358,12 @@ fn (mut mc MemoryChecker) walk_expr_with_trim_exemption(expr &MemFlatNode, trim_
 			mc.walk_expr(expr.left)
 			mc.walk_expr(expr.right)
 		}
-		.if_expr {
-			for br in expr.branches {
-				mc.walk_expr(br.cond)
-				if mc.loop_depth > 0 {
-					mc.guard_depth++
-				}
-				mc.walk_stmts(br.stmts)
-				if mc.loop_depth > 0 {
-					mc.guard_depth--
-				}
-			}
+		.if_expr, .match_expr {
+			mc.walk_control_expr(expr, mc.sev_vl047 != .off)
 		}
-		.match_expr {
-			mc.walk_expr(expr.cond)
-			for br in expr.branches {
-				if mc.loop_depth > 0 {
-					mc.guard_depth++
-				}
-				mc.walk_stmts(br.stmts)
-				if mc.loop_depth > 0 {
-					mc.guard_depth--
-				}
+		.select_expr {
+			if mc.sev_vl047 != .off || mc.sev_vl048 != .off || mc.sev_vl049 != .off {
+				mc.walk_control_expr(expr, mc.sev_vl047 != .off)
 			}
 		}
 		.par_expr {
@@ -336,7 +383,16 @@ fn (mut mc MemoryChecker) walk_expr_with_trim_exemption(expr &MemFlatNode, trim_
 			mc.walk_expr(expr.expr)
 		}
 		.unsafe_expr {
-			mc.walk_expr(expr.expr)
+			if mc.sev_vl047 != .off || mc.sev_vl048 != .off || mc.sev_vl049 != .off {
+				mc.walk_stmts_value(expr.stmts, true)
+			} else {
+				mc.walk_expr(expr.expr)
+			}
+		}
+		.block {
+			if expr.is_unsafe && (mc.sev_vl047 != .off || mc.sev_vl048 != .off || mc.sev_vl049 != .off) {
+				mc.walk_stmts_value(expr.stmts, true)
+			}
 		}
 		.array_init {
 			for ex in expr.exprs {
