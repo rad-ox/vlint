@@ -2,6 +2,42 @@ module engine
 
 import vlint.config
 
+fn test_pointer_rule_state_is_reclaimed_between_runs() {
+	policy := config.Policy{
+		gc_none: true
+		rules:   {
+			'VL047': config.Severity.error
+			'VL049': config.Severity.error
+		}
+	}
+	sources := {
+		'pointer.v': 'module demo
+fn probe(path string, retry bool) {
+	wide := path.to_wide()
+	if retry { return }
+	unsafe { free(wide) }
+	win := C._aligned_malloc(100, 64)
+	unsafe { free(win) }
+}
+'
+	}
+	build := map[string]string{}
+	defer {
+		unsafe {
+			policy.rules.free()
+			sources.free()
+			build.free()
+		}
+	}
+	for _ in 0 .. 6 {
+		report := run_on_memory(policy, sources, build, '')
+		defer { release_lifetime_findings(report.findings) }
+		assert report.findings.len == 2
+		assert report.findings[0].rule_id == 'VL047'
+		assert report.findings[1].rule_id == 'VL049'
+	}
+}
+
 fn test_file_arenas_do_not_reclaim_an_earlier_report() {
 	policy := config.Policy{
 		gc_none: true

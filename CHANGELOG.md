@@ -2,6 +2,13 @@
 
 User-visible changes, newest release first.
 
+## [Unreleased]
+
+- Add `VL047` for leaked `string.to_wide()` buffers and free both buffers in the Windows baseline rename.
+- Add opt-in `VL048` for the libc `stat`/`lstat` heap promotion in V 0.5.3 under `-gc none`.
+- Use explicitly owned libc stat buffers when classifying linter inputs under the pinned compiler.
+- Add `VL049` for C11 aligned size and allocator/deallocator mismatches; extend `VL043` to check `_aligned_malloc` alignment.
+
 ## 0.2.1 — 2026-12-08
 
 - Add `RuleOrigin` (`code_invariant`, `compiler_bug`, `vlib_bug`) and optional `upstream_issue` metadata to `RuleMeta`, marking `VL020` as `compiler_bug`.

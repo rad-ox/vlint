@@ -1492,6 +1492,15 @@ fn test_vl006_tight_return_propagation_and_exit_sink() {
 	f5 := parse_alloc_fixture('v6_5.v', src_method_exit)
 	r5 := check_memory_rules('v6_5.v', src_method_exit, f5, alloc_policy(true))
 	assert r5.len == 1 && has_rule(r5, 'VL006')
+
+	src_panic := 'module demo\nfn f() !int { return error("x") }\nfn run() int {\n\tv := f() or { panic(err) }\n\treturn v\n}\n'
+	f6 := parse_alloc_fixture('v6_6.v', src_panic)
+	assert check_memory_rules('v6_6.v', src_panic, f6, alloc_policy(true)).len == 0
+
+	src_method_panic := 'module demo\nstruct App {}\nfn (a App) panic(e IError) {}\nfn f() !int { return error("x") }\nfn run(a App) int {\n\tv := f() or { a.panic(err); return 1 }\n\treturn v\n}\n'
+	f7 := parse_alloc_fixture('v6_7.v', src_method_panic)
+	r7 := check_memory_rules('v6_7.v', src_method_panic, f7, alloc_policy(true))
+	assert r7.len == 1 && has_rule(r7, 'VL006')
 }
 
 fn test_vl002_cold_exit_suppression_at_depth_one_only() {

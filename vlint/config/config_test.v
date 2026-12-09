@@ -280,6 +280,7 @@ fn version_fixture_config(name string, version_value string) string {
 		'vl040-to-vl046' {
 			'VL040 = "error"\nVL041 = "error"\nVL042 = "error"\nVL043 = "error"\nVL044 = "error"\nVL045 = "error"\nVL046 = "error"'
 		}
+		'vl047-to-vl049' { 'VL047 = "error"\nVL048 = "warn"\nVL049 = "error"' }
 		else { return '' }
 	}
 	return 'version = 1\n[profile]\ngc_none = true\n${version_value}[paths]\ninclude = ["vlint/**/*.v"]\n[rules]\n${rules}\n'
@@ -325,6 +326,35 @@ fn test_valid_policy_loads() {
 		obs := observe_policy_text(fixture_config(cfg_name), '')
 		check_policy_observation(mut ctx, 'valid-policy-loads', obs)!
 		require_nonempty_contains(mut ctx, 'valid-policy-loads', 'enabled_rules')!
+	}) or { panic(err) }
+	assert res == 'passed'
+}
+
+fn test_vl047_to_vl049_policy_contract() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	res := drift_v.run_drift_case(drift_v.RunOptions{
+		contract: 'vlint-config'
+		test:     'vlint.config.config_test#test_vl047_to_vl049_policy_contract'
+		cases:    ['vl047-to-vl049-load-on-gc-none-v053', 'vl049-loads-on-gc-default']
+		level:    'unit'
+	}, fn (mut ctx drift_v.DriftContext) ! {
+		for case_id in ['vl047-to-vl049-load-on-gc-none-v053', 'vl049-loads-on-gc-default']! {
+			name := ctx.when_str(case_id, 'config')!
+			version := ctx.when_str(case_id, 'v_version')!
+			gc_none := ctx.when_any(case_id, 'gc_none')!.bool()
+			text := if gc_none {
+				version_fixture_with_target(name, version)
+			} else {
+				policy_template(name)!
+			}
+			check_policy_observation(mut ctx, case_id, observe_policy_text(text, ''))!
+			if !gc_none {
+				require_nonempty_contains(mut ctx, case_id, 'enabled_rules')!
+			}
+		}
 	}) or { panic(err) }
 	assert res == 'passed'
 }
@@ -490,7 +520,7 @@ fn test_rule_catalogue_and_spans() {
 	scratch.push()
 	defer { scratch.pop() }
 	metas := all_rule_meta()
-	assert metas.len == 45
+	assert metas.len == 48
 	assert metas.len == known_rules.len
 	for i, meta in metas {
 		expected := i + if i < 10 { 1 } else { 2 }
@@ -521,10 +551,15 @@ fn test_rule_catalogue_and_spans() {
 }
 
 fn test_rule_catalogue_origin_metadata() {
+	issue := 'https://github.com/vlang/v/issues/33522'
 	for id in known_rules {
 		meta := rule_meta(id) or { panic(err) }
-		assert meta.origin == if id == 'VL020' { RuleOrigin.compiler_bug } else { .code_invariant }
-		assert meta.upstream_issue == ''
+		assert meta.origin == if id in ['VL020', 'VL048']! {
+			RuleOrigin.compiler_bug
+		} else {
+			.code_invariant
+		}
+		assert meta.upstream_issue == if id == 'VL048' { issue } else { '' }
 	}
 
 	table := format_rules_verbose()
@@ -532,12 +567,14 @@ fn test_rule_catalogue_origin_metadata() {
 	assert table.contains('Origin          Upstream issue\n')
 	assert table.contains('all               code_invariant  -\n')
 	assert table.contains('all (0.5.3 caps)  compiler_bug    -\n')
+	assert table.contains(issue)
 
 	markdown := format_rules_markdown()
 	defer { unsafe { markdown.free() } }
 	assert markdown.contains('| Contract | Origin | Upstream issue |\n')
 	assert markdown.contains('| `vlint-rules-ffi` | `code_invariant` | - |\n')
 	assert markdown.contains('| `vlint-rules-memory` | `compiler_bug` | - |\n')
+	assert markdown.contains('| `VL048` | `gc-none-posix-stat-promotion` | `correctness` | `medium` | `vlint-rules-memory` | `compiler_bug` | ${issue} |')
 
 	explanation := format_rule_explanation('VL001') or { panic(err) }
 	defer { unsafe { explanation.free() } }
@@ -547,6 +584,10 @@ fn test_rule_catalogue_origin_metadata() {
 	defer { unsafe { compiler.free() } }
 	assert compiler.contains('\nOrigin: compiler_bug\n')
 	assert !compiler.contains('Upstream issue:')
+	stat := format_rule_explanation('VL048') or { panic(err) }
+	defer { unsafe { stat.free() } }
+	assert stat.contains('\nOrigin: compiler_bug\n')
+	assert stat.contains('\nUpstream issue: ${issue}\n')
 }
 
 fn test_rule_catalogue_renders_upstream_issue() {
@@ -581,7 +622,7 @@ fn test_strict_policy_classifies_rules_and_preserves_permissive_loader() {
 	checked := check_policy_strict(base + 'VL002 = "off"\n') or { panic(err) }
 	assert checked.enabled_rules == ['VL001']
 	assert checked.version_gated_rules == ['VL031']
-	assert checked.disabled_rules.len == 43
+	assert checked.disabled_rules.len == known_rules.len - 2
 	assert 'VL002' in checked.disabled_rules
 	assert 'VL003' in checked.disabled_rules
 	for invalid in [
@@ -663,13 +704,24 @@ fn test_named_templates_create_valid_explicit_policies() {
 		text := policy_template(name) or { panic(err) }
 		checked := parse_policy_strict(text) or { panic(err) }
 		assert checked.policy.v_version == '0.5.3'
+		assert checked.policy.rules['VL048'] == if name == 'gc-none-v053' {
+			Severity.warn
+		} else {
+			.off
+		}
 		if name == 'minimal' {
 			assert !checked.policy.gc_none
 			assert checked.enabled_rules.len < 10
 		} else {
-			assert checked.policy.rules.len == 45
+			assert checked.policy.rules.len == 48
 			assert checked.policy.gc_none == (name == 'gc-none-v053')
 			assert (checked.policy.rules['VL002'] == .off) == (name == 'gc-default-v053')
+			assert checked.policy.rules['VL049'] == .error
+			assert checked.policy.rules['VL047'] == if name == 'gc-none-v053' {
+				Severity.error
+			} else {
+				.off
+			}
 		}
 	}
 	unknown_template_msg := if _ := policy_template('unknown') { '' } else { err.msg() }

@@ -66,3 +66,6 @@ VL043 = "error" # invalid-const-alignment-api
 VL044 = "error" # owner-free-invalidates-slice-view
 VL045 = "error" # isa-header-or-tu-flag-hazard
 VL046 = "error" # build-fast-math-strict-fp-conflict
+VL047 = "error" # to-wide-buffer-leak
+VL048 = "warn"  # gc-none-posix-stat-promotion
+VL049 = "error" # aligned-alloc-portability-hazard

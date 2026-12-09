@@ -17,8 +17,13 @@ the configured severities and target V version.
 **Manual memory:** `[profile] gc_none = true` makes 18 additional rules eligible:
 `VL002`, `VL006`, `VL013`, `VL016`, `VL017`, `VL018`, `VL019`, `VL021`,
 `VL022`, `VL023`, `VL024`, `VL025`, `VL026`, `VL032`, `VL033`, `VL034`,
-`VL039`, and `VL044`. These checks cover leaks, ownership, and lifetime hazards.
+`VL039`, `VL044`, and `VL047`. These checks cover leaks, ownership, and lifetime hazards.
 Enable them in `[rules]` or start with the `gc-none-v053` template.
+That template also enables the `VL048` advisory for direct libc-backed
+`os.stat` and `os.lstat` calls targeting exactly V 0.5.3.
+`VL047` recognizes common C/Win32 wide-string borrowers. Use
+`[profile].non_owning_string_sinks` for additional verified C borrowers
+(for example, `"C.read_wide"`); unknown calls are not assumed to borrow.
 
 ### What it catches
 
@@ -183,7 +188,8 @@ taking ownership (`non_owning_string_sinks`).
 `[profile].v_version` targets a compiler version or inclusive range, for example
 `"0.5.3"`, `">=0.5.3"`, `"<=0.5.2"`, or `"0.5.2..0.5.3"`. Invalid or inverted
 ranges fail with `VL-E003`. An absent version is unscoped and conservative.
-Version-gated rules apply when their ranges overlap the target. Exemptions
+Version-gated rules generally apply when their ranges overlap the target;
+`VL048` requires an exact 0.5.3 pin. Exemptions
 based on optimizations introduced in V 0.5.3 only apply when the entire target
 range is at least 0.5.3.
 
@@ -368,6 +374,9 @@ from compiler or vlib bugs without changing a rule's category or applicability.
 | `VL044` | `owner-free-invalidates-slice-view` | `safety` | `critical` | `vlint-rules-memory` | `code_invariant` | - |
 | `VL045` | `isa-header-or-tu-flag-hazard` | `portability` | `critical` | `vlint-rules-ffi` | `code_invariant` | - |
 | `VL046` | `build-fast-math-strict-fp-conflict` | `correctness` | `high` | `vlint-rules-build` | `code_invariant` | - |
+| `VL047` | `to-wide-buffer-leak` | `correctness` | `high` | `vlint-rules-memory` | `code_invariant` | - |
+| `VL048` | `gc-none-posix-stat-promotion` | `correctness` | `medium` | `vlint-rules-memory` | `compiler_bug` | https://github.com/vlang/v/issues/33522 |
+| `VL049` | `aligned-alloc-portability-hazard` | `portability` | `high` | `vlint-rules-ffi` | `code_invariant` | - |
 
 ## Support and contributions
 

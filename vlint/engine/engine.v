@@ -13,6 +13,11 @@ import vlint.rules
 
 #include <errno.h>
 
+$if !windows && !freestanding && !syscalls {
+	fn C.stat(&char, &C.stat) i32
+	fn C.lstat(&char, &C.stat) i32
+}
+
 pub struct RunReport {
 pub:
 	exit_code                 int
@@ -85,7 +90,7 @@ fn unreadable_os_input(path string, err IError) RunReport {
 }
 
 fn input_exists(path string) !bool {
-	os.lstat(path) or {
+	input_file_type(path, false) or {
 		if err.code() == C.ENOENT {
 			unsafe { err.free() }
 			return false
@@ -95,9 +100,28 @@ fn input_exists(path string) !bool {
 	return true
 }
 
+fn input_file_type(path string, follow_symlinks bool) !os.FileType {
+	$if windows || freestanding || syscalls {
+		info := if follow_symlinks { os.stat(path)! } else { os.lstat(path)! }
+		return info.get_filetype()
+	} $else {
+		// Own the libc scratch buffer explicitly with the pinned V 0.5.3 compiler.
+		info := &C.stat{}
+		defer { unsafe { free(info) } }
+		rc := if follow_symlinks {
+			C.stat(&char(path.str), info)
+		} else {
+			C.lstat(&char(path.str), info)
+		}
+		if rc != 0 {
+			return os.error_posix()
+		}
+		return os.Stat{ mode: u32(info.st_mode) }.get_filetype()
+	}
+}
+
 fn read_lint_input(path string) !string {
-	info := os.stat(path)!
-	if info.get_filetype() != .regular {
+	if input_file_type(path, true)! != .regular {
 		return error('not a regular file')
 	}
 	return os.read_file(path)
@@ -285,14 +309,14 @@ fn run_file_inputs(root string, policy_path string, baseline_override string, ta
 
 	pol := config.load_policy(policy_path) or { return policy_failure(err) }
 
-	root_info := os.stat(root) or {
+	root_type := input_file_type(root, true) or {
 		if err.code() == C.ENOENT {
 			unsafe { err.free() }
 			return fail_report_with_detail('VL-E003', 'VL-E003: root directory not found: ', root)
 		}
 		return unreadable_os_input(root, err)
 	}
-	if root_info.get_filetype() != .directory {
+	if root_type != .directory {
 		return fail_report_with_detail('VL-E003', 'VL-E003: root directory not found: ', root)
 	}
 	root_abs := os.real_path(root)
@@ -315,8 +339,8 @@ fn run_file_inputs(root string, policy_path string, baseline_override string, ta
 		if !exists {
 			return fail_report_with_detail('VL-E003', 'VL-E003: target file not found: ', tf)
 		}
-		info := os.stat(full_path) or { return unreadable_os_input(full_path, err) }
-		if info.get_filetype() != .regular {
+		typ := input_file_type(full_path, true) or { return unreadable_os_input(full_path, err) }
+		if typ != .regular {
 			return unreadable_input(full_path, 'not a regular file')
 		}
 		full_abs := os.real_path(full_path)
@@ -794,7 +818,7 @@ fn needs_memory_lowering(pol config.Policy, path string) bool {
 	for id in ['VL002', 'VL003', 'VL006', 'VL009', 'VL013', 'VL014', 'VL015', 'VL016', 'VL017',
 		'VL018', 'VL019', 'VL020', 'VL021', 'VL022', 'VL023', 'VL024', 'VL025', 'VL026', 'VL027',
 		'VL028', 'VL029', 'VL030', 'VL032', 'VL033', 'VL034', 'VL035', 'VL036', 'VL037', 'VL038',
-		'VL039', 'VL040', 'VL041', 'VL042', 'VL044']! {
+		'VL039', 'VL040', 'VL041', 'VL042', 'VL044', 'VL047', 'VL048']! {
 		if pol.effective_severity(id, path) != .off {
 			return true
 		}
@@ -1745,14 +1769,14 @@ fn collect_rel_files(root string, rel_dir string, pol config.Policy, mut out []s
 		rel := join_rel_posix(rel_dir, entry)
 		full := os.join_path(cur_dir, entry)
 		eligible := entry.ends_with('.v') && pol.should_lint_path(rel)
-		info := os.stat(full) or {
+		typ := input_file_type(full, true) or {
 			if eligible || err.code() != C.ENOENT {
 				return unreadable_os_input(full, err)
 			}
 			unsafe { err.free() }
 			continue
 		}
-		if info.get_filetype() == .directory {
+		if typ == .directory {
 			if report := collect_rel_files(root, rel, pol, mut out) {
 				return report
 			}
@@ -1791,8 +1815,8 @@ fn count_policy_inputs(root string, pol config.Policy) (int, RunReport) {
 			return 0, unreadable_os_input(full, err)
 		}
 		if exists {
-			info := os.stat(full) or { return 0, unreadable_os_input(full, err) }
-			if info.get_filetype() != .regular {
+			typ := input_file_type(full, true) or { return 0, unreadable_os_input(full, err) }
+			if typ != .regular {
 				return 0, unreadable_input(full, 'not a regular file')
 			}
 			matched[path] = true

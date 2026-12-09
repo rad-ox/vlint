@@ -143,6 +143,26 @@ then.exit_code = 2
 then.ok = false
 then.error_code = "VL-E003"
 
+[cases.vl047-to-vl049-load-on-gc-none-v053]
+at = ["unit"]
+when.operation = "load-config"
+when.config = "vl047-to-vl049"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.enabled_rules = ["VL047", "VL048", "VL049"]
+
+[cases.vl049-loads-on-gc-default]
+at = ["unit"]
+when.operation = "load-config"
+when.config = "gc-default-v053"
+when.gc_none = false
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.enabled_rules = { contains = ["VL049"] }
+
 [decisions.v-version-policy-default]
 kind = "choice"
 ask = "How should vlint behave when [profile].v_version is omitted from vlint.toml?"
@@ -169,7 +189,7 @@ options.policy-table-overrides = { does = "Catalog + CompilerCaps plus optional 
 options.whole-rule-only = { does = "Gate entire rules on/off by (since, until) only, with no sub-rule compiler fusion checks.", complexity = "1/4", effort_h = 2.0, risk = "2/4", undo = "easy" }
 
 [approval]
-behavior_ref = "dr2b:3121a35268c9"
+behavior_ref = "dr2b:486ac297859c"
 assurance_ref = "dr2a:9b65d47a615f"
 by = "Lukasz Radkiewicz"
-at = 2026-12-08T10:47:08Z
+at = 2026-12-09T19:17:36Z

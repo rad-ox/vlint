@@ -206,9 +206,14 @@ pub:
 	overrides                []PathOverride
 }
 
-// rule_applies_to_version reports whether the rule supports any targeted version.
+// rule_applies_to_version reports whether the rule supports the configured target.
 pub fn (p Policy) rule_applies_to_version(rule_id string) bool {
-	return rule_version_range(rule_id).overlaps(p.v_range)
+	affected := rule_version_range(rule_id)
+	if rule_id == 'VL048' {
+		// This advisory requires an explicit pin, not merely possible overlap.
+		return p.v_range == affected
+	}
+	return affected.overlaps(p.v_range)
 }
 
 // v_caps returns only capabilities supported by every version in the range.

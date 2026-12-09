@@ -37,6 +37,7 @@ struct FfiChecker {
 	sev_vl031          config.Severity
 	sev_vl043          config.Severity
 	sev_vl045          config.Severity
+	sev_vl049          config.Severity
 	local_memdup_align bool
 	float_guards       FloatGuardScope
 mut:
@@ -153,6 +154,7 @@ pub fn check_ffi_rules_with_guards(file_path string, src string, ast &flat.FlatA
 		sev_vl031:          pol.effective_severity('VL031', file_path)
 		sev_vl043:          sev_vl043
 		sev_vl045:          pol.effective_severity('VL045', file_path)
+		sev_vl049:          pol.effective_severity('VL049', file_path)
 		local_memdup_align: sev_vl043 != .off && file_declares_memdup_align(ast)
 		float_guards:       FloatGuardScope{
 			module_name:    ffi_module_name(ast)
@@ -186,7 +188,7 @@ pub fn check_ffi_rules_with_guards(file_path string, src string, ast &flat.FlatA
 	for raw_id in ast.file_node_ids {
 		fc.walk(flat.NodeId(raw_id), scope, mut vars)
 	}
-	return fc.findings
+	return check_pointer_pairs(file_path, src, ast, fc.sev_vl049, fc.findings)
 }
 
 fn (mut fc FfiChecker) emit(rule_id string, sev config.Severity, pos token.Pos, msg string) {
@@ -301,6 +303,11 @@ fn (mut fc FfiChecker) walk(id flat.NodeId, scope FfiDirectiveScope, mut vars Ff
 			callee := a.child_node(n, 0)
 			if fc.sev_vl043 != .off {
 				fc.check_alignment(n, callee)
+			}
+			if fc.sev_vl049 != .off && callee.kind == .selector && callee.value == 'aligned_alloc'
+				&& n.children_count == 3 && a.child_node(callee, 0).kind == .ident
+				&& a.child_node(callee, 0).value == 'C' {
+				fc.check_aligned_alloc_size(n)
 			}
 			if callee.kind == .selector && a.child_node(callee, 0).value == 'C'
 				&& a.child_node(callee, 0).kind == .ident {
@@ -596,6 +603,8 @@ fn (mut fc FfiChecker) check_alignment(call &flat.Node, callee &flat.Node) {
 			arg = 3
 		} else if receiver.value == 'C' && callee.value == 'aligned_alloc' && call.children_count == 3 {
 			arg = 1
+		} else if receiver.value == 'C' && callee.value == '_aligned_malloc' && call.children_count == 3 {
+			arg = 2
 		} else if receiver.value == 'C' && callee.value == 'posix_memalign' && call.children_count == 4 {
 			arg = 2
 			// POSIX also requires a multiple of sizeof(void*); 4 is the 32/64-bit floor.
@@ -607,16 +616,33 @@ fn (mut fc FfiChecker) check_alignment(call &flat.Node, callee &flat.Node) {
 	}
 	alignment := a.child_node(call, arg)
 	value := ffi_int_constant(a, alignment) or { return }
-	if value.negative || value.magnitude < min_alignment
-		|| (value.magnitude & (value.magnitude - 1)) != 0 {
+	if !value.valid_alignment(min_alignment) {
 		fc.emit('VL043', fc.sev_vl043, alignment.pos,
 			'alignment argument must be a positive power of two')
+	}
+}
+
+fn (mut fc FfiChecker) check_aligned_alloc_size(call &flat.Node) {
+	a := fc.ast
+	alignment := ffi_int_constant(a, a.child_node(call, 1)) or { return }
+	if !alignment.valid_alignment(1) {
+		return
+	}
+	size_expr := a.child_node(call, 2)
+	size := ffi_int_constant(a, size_expr) or { return }
+	if size.magnitude % alignment.magnitude != 0 {
+		fc.emit('VL049', fc.sev_vl049, size_expr.pos,
+			'C.aligned_alloc size must be a multiple of the alignment')
 	}
 }
 
 struct FfiInteger {
 	magnitude u64
 	negative  bool
+}
+
+fn (n FfiInteger) valid_alignment(min u64) bool {
+	return !n.negative && n.magnitude >= min && (n.magnitude & (n.magnitude - 1)) == 0
 }
 
 fn ffi_int_constant(a &flat.FlatAst, expr &flat.Node) ?FfiInteger {

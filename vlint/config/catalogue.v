@@ -163,12 +163,24 @@ const rule_catalogue = [
 		'Guard the header and isolate ISA-specific code behind target-specific compilation.'),
 	describe_rule('VL046', 'build-fast-math-strict-fp-conflict', 'build', 'correctness', 'high',
 		false, 'all', 'Fast-math build flags can invalidate IEEE-754 finite-value guards.', 'Remove the fast-math flags from strict floating-point code.'),
+	describe_rule('VL047', 'to-wide-buffer-leak', 'memory', 'correctness', 'high', true, 'all',
+		'A string.to_wide() buffer is discarded or left owned on a local exit.', 'Name the buffer and free it after the last use, or transfer ownership.'),
+	RuleMeta{
+		...describe_rule('VL048', 'gc-none-posix-stat-promotion', 'memory', 'correctness', 'medium',
+			true, '0.5.3', 'V 0.5.3 can leak the heap-promoted libc stat buffer under -gc none.',
+			'Use a verified compiler fix or a platform wrapper that keeps the libc buffer on the stack.')
+		origin:         .compiler_bug
+		upstream_issue: 'https://github.com/vlang/v/issues/33522'
+	},
+	describe_rule('VL049', 'aligned-alloc-portability-hazard', 'ffi', 'portability', 'high', false,
+		'all', 'A C11 aligned allocation has a non-multiple size or uses the wrong deallocator.',
+		'Round the C11 size up with overflow checking and pair each allocator with its matching free.'),
 ]!
 
 pub const known_rules = catalogue_rule_ids()
 
-fn catalogue_rule_ids() [45]string {
-	mut ids := [45]string{}
+fn catalogue_rule_ids() [48]string {
+	mut ids := [48]string{}
 	for i, meta in rule_catalogue {
 		ids[i] = meta.id
 	}
@@ -324,13 +336,14 @@ pub fn policy_template(name string) !string {
 	out.writeln('"')
 	out.writeln('\n[paths]\ninclude = ["**/*.v"]\nexclude = [".build/**", ".toolchain/**", "bridges/**"]\nbuild_files = ["Makefile"]\n\n[baseline]\npath = ""\n\n[rules]')
 	for meta in rule_catalogue {
-		if name == 'minimal' && meta.id !in ['VL001', 'VL004', 'VL007', 'VL031', 'VL042', 'VL043']! {
+		if name == 'minimal'
+			&& meta.id !in ['VL001', 'VL004', 'VL007', 'VL031', 'VL042', 'VL043', 'VL048']! {
 			continue
 		}
-		severity := if name == 'gc-default-v053' && meta.gc_none_only {
+		severity := if name != 'gc-none-v053' && meta.gc_none_only {
 			'off'
 		} else if meta.id in ['VL015', 'VL018', 'VL019', 'VL021', 'VL022', 'VL023', 'VL024', 'VL025',
-			'VL026', 'VL029', 'VL030', 'VL035', 'VL036', 'VL039']! {
+			'VL026', 'VL029', 'VL030', 'VL035', 'VL036', 'VL039', 'VL048']! {
 			'warn'
 		} else {
 			'error'
