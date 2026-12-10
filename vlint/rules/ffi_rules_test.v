@@ -137,6 +137,39 @@ fn probe(size usize, other voidptr) {
 }
 '
 		}
+		'vl053_boundary.v' {
+			'module demo
+fn bracket(fa f64, fb f64) bool {
+	if fa * fb > 0.0 { return false }
+	if 0.0 >= fa * fb { return true }
+	if fa * 2.0 > 0.0 { return true }
+	if (fa > 0.0 && fb > 0.0) || (fa < 0.0 && fb < 0.0) { return false }
+	return true
+}
+'
+		}
+		'vl054_boundary.v' {
+			'module demo
+import math.bits as mbits
+fn div_checks(hi u64, lo u64, d u64) u64 {
+	q0, _ := mbits.div_64(hi, lo, d)
+	if hi < d {
+		q1, _ := mbits.div_64(hi, lo, d)
+		_ = q1
+	}
+	rem := hi % d
+	q2, _ := mbits.div_64(rem, lo, d)
+	q3, _ := mbits.div_64(0, lo, d)
+	if hi >= d {
+		return q0 + q2 + q3
+	}
+	q4, _ := mbits.div_64(hi, lo, d)
+	mut bad := hi + 1
+	q5, _ := mbits.div_64(bad, lo, d)
+	return q4 + q5
+}
+'
+		}
 		'vl001_bad.v' {
 			'module demo\n#flag -ldl\nfn ok() {}\n'
 		}
@@ -476,6 +509,117 @@ fn use(input [2]int) {
 	findings := check_ffi_rules('fixture.v', src, a, ffi_policy())
 	assert findings.map(it.line) == [8]
 	assert check_ffi_rules('fixture.v', src, a, config.Policy{}).len == 0
+}
+
+fn ffi_numeric_policy() config.Policy {
+	base := ffi_policy()
+	mut rules := base.rules
+	rules['VL053'] = .warn
+	rules['VL054'] = .error
+	rules['VL055'] = .error
+	return config.Policy{
+		...base
+		rules: rules
+	}
+}
+
+fn test_vl053_flags_float_product_sign_check() {
+	mut memory := arena.new(chunk_size: 1024 * 1024)
+	memory.push()
+	payload := flat.begin_payload_scope()
+	defer {
+		flat.end_payload_scope(payload)
+		memory.pop()
+		memory.free()
+	}
+	res := drift_v.run_drift_case(drift_v.RunOptions{
+		contract: 'vlint-rules-ffi'
+		test:     'vlint.rules.ffi_rules_test#test_vl053_flags_float_product_sign_check'
+		cases:    ['vl053-flags-float-product-sign-check']
+		level:    'unit'
+	}, fn (mut ctx drift_v.DriftContext) ! {
+		src_name := ctx.when_str('vl053-flags-float-product-sign-check', 'source')!
+		src := ffi_fixture_src(src_name)
+		findings := check_ffi_rules(src_name, src, parse_ffi_fixture(src_name, src), ffi_numeric_policy())
+		obs := ffi_obs_json(findings)
+		ctx.check_projection('vl053-flags-float-product-sign-check', obs)!
+		if !ctx.in_mutation {
+			ctx.record_observation('vl053-flags-float-product-sign-check', json2.decode[json2.Any](obs)!)
+		}
+		ffi_require_nonempty_contains(mut ctx, 'vl053-flags-float-product-sign-check', 'rule_ids',
+			findings)!
+	}) or { panic(err) }
+	assert res == 'passed'
+}
+
+fn test_vl054_flags_unchecked_div64_hi() {
+	mut memory := arena.new(chunk_size: 1024 * 1024)
+	memory.push()
+	payload := flat.begin_payload_scope()
+	defer {
+		flat.end_payload_scope(payload)
+		memory.pop()
+		memory.free()
+	}
+	res := drift_v.run_drift_case(drift_v.RunOptions{
+		contract: 'vlint-rules-ffi'
+		test:     'vlint.rules.ffi_rules_test#test_vl054_flags_unchecked_div64_hi'
+		cases:    ['vl054-flags-unchecked-div64-hi']
+		level:    'unit'
+	}, fn (mut ctx drift_v.DriftContext) ! {
+		src_name := ctx.when_str('vl054-flags-unchecked-div64-hi', 'source')!
+		src := ffi_fixture_src(src_name)
+		findings := check_ffi_rules(src_name, src, parse_ffi_fixture(src_name, src), ffi_numeric_policy())
+		assert findings.map(it.line) == [4, 17]
+		obs := ffi_obs_json(findings)
+		ctx.check_projection('vl054-flags-unchecked-div64-hi', obs)!
+		if !ctx.in_mutation {
+			ctx.record_observation('vl054-flags-unchecked-div64-hi', json2.decode[json2.Any](obs)!)
+		}
+		ffi_require_nonempty_contains(mut ctx, 'vl054-flags-unchecked-div64-hi', 'rule_ids', findings)!
+	}) or { panic(err) }
+	assert res == 'passed'
+}
+
+fn test_vl055_flags_unguarded_local_c_header() {
+	mut memory := arena.new(chunk_size: 1024 * 1024)
+	memory.push()
+	payload := flat.begin_payload_scope()
+	defer {
+		flat.end_payload_scope(payload)
+		memory.pop()
+		memory.free()
+	}
+	res := drift_v.run_drift_case(drift_v.RunOptions{
+		contract: 'vlint-rules-ffi'
+		test:     'vlint.rules.ffi_rules_test#test_vl055_flags_unguarded_local_c_header'
+		cases:    ['vl055-flags-unguarded-local-c-header']
+		level:    'unit'
+	}, fn (mut ctx drift_v.DriftContext) ! {
+		_ := ctx.when_str('vl055-flags-unguarded-local-c-header', 'source')!
+		v_src := 'module demo\n#include "@DIR/probe.h"\nfn ok() {}\n'
+		a := parse_ffi_fixture('probe.v', v_src)
+		bad_hdr := '#include <immintrin.h>\nstatic inline void f(void) { GetLogicalProcessorInformationEx(RelationAll, 0, 0); }\n'
+		good_hdr := '#ifdef _MSC_VER\n#include <intrin.h>\n#endif\n#if defined(__x86_64__)\n#include <immintrin.h>\n#endif\n#if defined(_WIN32) && !defined(__TINYC__) && defined(_WIN32_WINNT) && (_WIN32_WINNT >= 0x0601)\nstatic inline void f(void) { GetLogicalProcessorInformationEx(RelationAll, 0, 0); }\n#endif\n'
+		mut inc_pos := a.node(flat.NodeId(0)).pos
+		for raw_id in a.file_node_ids {
+			for cid in a.children_of(a.node(flat.NodeId(raw_id))) {
+				if a.node(cid).kind == .directive {
+					inc_pos = a.node(cid).pos
+				}
+			}
+		}
+		assert check_local_c_header_source('probe.v', v_src, inc_pos, a, good_hdr, .error).len == 0
+		findings := check_local_c_header_source('probe.v', v_src, inc_pos, a, bad_hdr, .error)
+		obs := ffi_obs_json(findings)
+		ctx.check_projection('vl055-flags-unguarded-local-c-header', obs)!
+		if !ctx.in_mutation {
+			ctx.record_observation('vl055-flags-unguarded-local-c-header', json2.decode[json2.Any](obs)!)
+		}
+		ffi_require_nonempty_contains(mut ctx, 'vl055-flags-unguarded-local-c-header', 'rule_ids',
+			findings)!
+	}) or { panic(err) }
+	assert res == 'passed'
 }
 
 fn test_vl007_covers_v3_word_and_wide_integer_casts() {

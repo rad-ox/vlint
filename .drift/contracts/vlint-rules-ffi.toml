@@ -170,8 +170,35 @@ then.ok = false
 then.rule_ids = { contains = ["VL043", "VL049"] }
 then.diagnostic_count = 6
 
+[cases.vl053-flags-float-product-sign-check]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl053_boundary.v"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["VL053"] }
+then.diagnostic_count = 2
+
+[cases.vl054-flags-unchecked-div64-hi]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl054_boundary.v"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["VL054"] }
+then.diagnostic_count = 2
+
+[cases.vl055-flags-unguarded-local-c-header]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "vl055_header_probe"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["VL055"] }
+then.diagnostic_count = 2
+
 [approval]
-behavior_ref = "dr2b:8086db7037f5"
+behavior_ref = "dr2b:a04c60c5a7a1"
 assurance_ref = "dr2a:758cfd707d32"
 by = "Lukasz Radkiewicz"
-at = 2026-12-09T19:17:36Z
+at = 2026-12-10T00:23:09Z

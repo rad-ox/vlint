@@ -15,6 +15,7 @@ mut:
 	tos_vars           map[string]bool
 	float_vars         map[string]bool
 	guarded_float_vars map[string]bool
+	div64_safe_hi      map[string]string
 }
 
 fn (vars &FfiBindings) release() {
@@ -22,6 +23,7 @@ fn (vars &FfiBindings) release() {
 		vars.tos_vars.free()
 		vars.float_vars.free()
 		vars.guarded_float_vars.free()
+		vars.div64_safe_hi.free()
 	}
 }
 
@@ -38,6 +40,8 @@ struct FfiChecker {
 	sev_vl043          config.Severity
 	sev_vl045          config.Severity
 	sev_vl049          config.Severity
+	sev_vl053          config.Severity
+	sev_vl054          config.Severity
 	local_memdup_align bool
 	float_guards       FloatGuardScope
 mut:
@@ -155,6 +159,8 @@ pub fn check_ffi_rules_with_guards(file_path string, src string, ast &flat.FlatA
 		sev_vl043:          sev_vl043
 		sev_vl045:          pol.effective_severity('VL045', file_path)
 		sev_vl049:          pol.effective_severity('VL049', file_path)
+		sev_vl053:          pol.effective_severity('VL053', file_path)
+		sev_vl054:          pol.effective_severity('VL054', file_path)
 		local_memdup_align: sev_vl043 != .off && file_declares_memdup_align(ast)
 		float_guards:       FloatGuardScope{
 			module_name:    ffi_module_name(ast)
@@ -289,11 +295,17 @@ fn (mut fc FfiChecker) walk(id flat.NodeId, scope FfiDirectiveScope, mut vars Ff
 			}
 		}
 		.if_expr {
-			if fc.sev_vl007 != .off {
+			if fc.sev_vl007 != .off || fc.sev_vl054 != .off {
 				fc.walk_float_if(n, scope, mut vars)
 			} else {
 				fc.walk_children(n, scope, mut vars)
 			}
+		}
+		.infix {
+			if fc.sev_vl053 != .off {
+				fc.check_float_product_sign(n, vars)
+			}
+			fc.walk_children(n, scope, mut vars)
 		}
 		.assign, .decl_assign {
 			fc.walk_children(n, scope, mut vars)
@@ -303,6 +315,9 @@ fn (mut fc FfiChecker) walk(id flat.NodeId, scope FfiDirectiveScope, mut vars Ff
 			callee := a.child_node(n, 0)
 			if fc.sev_vl043 != .off {
 				fc.check_alignment(n, callee)
+			}
+			if fc.sev_vl054 != .off {
+				fc.check_div64_call(n, callee, vars)
 			}
 			if fc.sev_vl049 != .off && callee.kind == .selector && callee.value == 'aligned_alloc'
 				&& n.children_count == 3 && a.child_node(callee, 0).kind == .ident
@@ -357,6 +372,13 @@ fn (mut fc FfiChecker) track_assignment(n &flat.Node, mut vars FfiBindings) {
 		}
 		rhs := a.child_node(n, lhs_count + i)
 		vars.guarded_float_vars.delete(lhs.value)
+		vars.div64_safe_hi.delete(lhs.value)
+		if fc.sev_vl054 != .off {
+			mod_div := ffi_mod_divisor_key(a, rhs)
+			if mod_div != '' {
+				vars.div64_safe_hi[lhs.value] = mod_div
+			}
+		}
 		if expr_creates_tos_view(a, rhs) {
 			vars.tos_vars[lhs.value] = true
 		}
@@ -1225,26 +1247,67 @@ fn (mut fc FfiChecker) walk_float_if(n &flat.Node, scope FfiDirectiveScope, mut 
 	cond := a.child_node(n, 0)
 	fc.walk(a.child(n, 0), scope, mut vars)
 	before := vars.guarded_float_vars.clone()
-	defer { unsafe { before.free() } }
+	before_div64 := vars.div64_safe_hi.clone()
+	defer {
+		unsafe {
+			before.free()
+			before_div64.free()
+		}
+	}
 
-	fc.record_if_float_guards(cond, true, mut vars)
+	if fc.sev_vl007 != .off {
+		fc.record_if_float_guards(cond, true, mut vars)
+	}
+	if fc.sev_vl054 != .off {
+		fc.record_div64_guards_from_if(cond, true, mut vars.div64_safe_hi)
+	}
 	fc.walk(a.child(n, 1), scope, mut vars)
 	then_guards := vars.guarded_float_vars.move()
-	defer { unsafe { then_guards.free() } }
+	then_div64 := vars.div64_safe_hi.move()
+	defer {
+		unsafe {
+			then_guards.free()
+			then_div64.free()
+		}
+	}
 
 	vars.guarded_float_vars = before.clone()
-	fc.record_if_float_guards(cond, false, mut vars)
+	vars.div64_safe_hi = before_div64.clone()
+	if fc.sev_vl007 != .off {
+		fc.record_if_float_guards(cond, false, mut vars)
+	}
+	if fc.sev_vl054 != .off {
+		fc.record_div64_guards_from_if(cond, false, mut vars.div64_safe_hi)
+	}
 	fc.walk(a.child(n, 2), scope, mut vars)
 	if block_ends_in_return(a, a.child_node(n, 1)) {
 		return
 	}
 	if block_ends_in_return(a, a.child_node(n, 2)) {
-		unsafe { vars.guarded_float_vars.free() }
+		unsafe {
+			vars.guarded_float_vars.free()
+			vars.div64_safe_hi.free()
+		}
 		vars.guarded_float_vars = then_guards.clone()
+		vars.div64_safe_hi = then_div64.clone()
 		return
 	}
 	// Facts at the join must hold on both continuing paths.
 	prune_float_guards(then_guards, mut vars)
+	prune_div64_guards(then_div64, mut vars)
+}
+
+fn prune_div64_guards(allowed map[string]string, mut vars FfiBindings) {
+	if vars.div64_safe_hi.len == 0 {
+		return
+	}
+	current := vars.div64_safe_hi.clone()
+	defer { unsafe { current.free() } }
+	for k, v in current {
+		if allowed[k] != v {
+			vars.div64_safe_hi.delete(k)
+		}
+	}
 }
 
 fn prune_float_guards(allowed map[string]bool, mut vars FfiBindings) {

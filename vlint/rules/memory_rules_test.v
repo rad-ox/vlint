@@ -46,6 +46,15 @@ fn mem_policy(gc_none bool) config.Policy {
 			'VL044': config.Severity.error
 			'VL047': config.Severity.error
 			'VL048': config.Severity.warn
+			'VL050': config.Severity.error
+			'VL051': config.Severity.error
+			'VL052': config.Severity.error
+			'VL057': config.Severity.error
+			'VL058': config.Severity.error
+			'VL059': config.Severity.warn
+			'VL060': config.Severity.error
+			'VL061': config.Severity.error
+			'VL062': config.Severity.error
 		}
 		owned_string_slice_ctors: ['fixture.owned_words']
 	}
@@ -499,6 +508,263 @@ fn work(s string) {
 }
 '
 		}
+		'vl050_boundary.v' {
+			'module demo
+fn sink(xs []u8) int { return xs.len }
+fn fixed_sink(xs [2]u8) int { return xs.len }
+fn probe() {
+	_ = sink([u8(1), 2, 3])
+	_ = sink("abc".bytes())
+	_ = sink([]u8{})
+	_ = fixed_sink([u8(1), 2]!)
+	named := [u8(1), 2]
+	defer { unsafe { named.free() } }
+	_ = sink(named)
+}
+'
+		}
+		'vl051_bad.v' {
+			'module demo
+fn step() !int { return 1 }
+fn bad_slice() ![]f64 {
+	mut out := []f64{len: 4}
+	_ = step()!
+	return out
+}
+fn bad_raw() !&u8 {
+	raw := unsafe { malloc_noscan(64) }
+	_ = step()!
+	return raw
+}
+'
+		}
+		'vl051_good.v' {
+			'module demo
+fn step() !int { return 1 }
+fn good_rollback() ![]f64 {
+	mut out := []f64{len: 4}
+	mut ok := false
+	defer {
+		if !ok {
+			unsafe { out.free() }
+		}
+	}
+	_ = step()!
+	ok = true
+	return out
+}
+fn good_pre_free() !int {
+	buf := []u8{len: 8}
+	unsafe { buf.free() }
+	return step()!
+}
+'
+		}
+		'vl052_bad.v' {
+			'module demo
+fn scan(buf []u8) int {
+	mut n := 0
+	for i := 0; i + 8 <= buf.len; i += 8 {
+		n++
+	}
+	for i := 0; i < buf.len; i++ {
+		if i + 3 >= buf.len { break }
+		n++
+	}
+	return n
+}
+'
+		}
+		'vl052_good.v' {
+			'module demo
+fn scan(buf []u8) int {
+	mut n := 0
+	for i := 0; buf.len - i >= 8; i += 8 {
+		n++
+	}
+	for i := 0; i < buf.len; i++ {
+		if buf.len - i < 4 { break }
+		n++
+	}
+	return n
+}
+'
+		}
+		'vl057_bad.v' {
+			'module demo
+struct SmallBox[T] {
+mut:
+	buf   [8]T
+	count int
+}
+fn (mut s SmallBox[T]) push(v T) {
+	s.buf[0] = v
+	s.count++
+}
+'
+		}
+		'vl057_good.v' {
+			'module demo
+struct SmallBox[T] {
+mut:
+	e0    T
+	e1    T
+	count int
+}
+fn (mut s SmallBox[T]) push(v T) {
+	s.e0 = v
+	s.count++
+}
+struct PlainBox {
+mut:
+	buf [8]int
+}
+fn (mut p PlainBox) set(v int) {
+	p.buf[0] = v
+}
+'
+		}
+		'vl058_bad.v' {
+			'module demo
+struct Box[T] {
+	ptr &T = unsafe { nil }
+}
+struct BoxIter[T] {
+	src &Box[T]
+}
+fn (b &Box[T]) iter() BoxIter[T] {
+	return BoxIter[T]{ src: b }
+}
+'
+		}
+		'vl058_good.v' {
+			'module demo
+struct Box[T] {
+	ptr   &T = unsafe { nil }
+	count int
+}
+struct BoxIter[T] {
+	ptr   &T = unsafe { nil }
+	count int
+}
+fn (b &Box[T]) iter() BoxIter[T] {
+	return BoxIter[T]{ ptr: b.ptr, count: b.count }
+}
+'
+		}
+		'vl059_bad.v' {
+			'module demo
+struct Owner {
+mut:
+	raw &u8 = unsafe { nil }
+}
+fn (mut o Owner) destroy() {}
+fn try_push_flag(v int) !bool {
+	return v > 0
+}
+fn run() ! {
+	mut o := Owner{}
+	defer { o.destroy() }
+	ok := try_push_flag(1)!
+	assert ok
+}
+'
+		}
+		'vl059_good.v' {
+			'module demo
+struct Owner {
+mut:
+	raw &u8 = unsafe { nil }
+}
+fn (mut o Owner) destroy() {}
+fn try_push_flag(v int) !bool {
+	return v > 0
+}
+fn check_push(v int) ! {
+	ok := try_push_flag(v)!
+	assert ok
+}
+fn run() ! {
+	mut o := Owner{}
+	defer { o.destroy() }
+	check_push(1)!
+}
+'
+		}
+		'vl060_bad.v' {
+			'module demo
+fn step() !bool { return true }
+fn destroy_error(err IError) { unsafe { err.free() } }
+fn probe() {
+	_ = step() or {
+		destroy_error(err)
+		false
+	}
+}
+'
+		}
+		'vl060_good.v' {
+			'module demo
+fn step() !bool { return true }
+fn destroy_error(err IError) { unsafe { err.free() } }
+fn probe() {
+	if _ := step() {
+	} else {
+		destroy_error(err)
+	}
+}
+'
+		}
+		'vl061_bad.v' {
+			'module demo
+fn alloc_mul(n int) &u8 {
+	p := unsafe { vcalloc(n * int(sizeof(u64))) }
+	if p == unsafe { nil } { return unsafe { nil } }
+	return p
+}
+fn alloc_no_nil(bytes int) &u8 {
+	p := unsafe { vcalloc(bytes) }
+	return p
+}
+'
+		}
+		'vl061_good.v' {
+			'module demo
+fn alloc_safe(bytes int) !&u8 {
+	p := unsafe { vcalloc(bytes) }
+	if p == unsafe { nil } {
+		return error("oom")
+	}
+	return p
+}
+'
+		}
+		'vl062_bad.v' {
+			'module demo
+fn fits(cur u64, delta u64, max u64) bool {
+	if cur + delta > max {
+		return false
+	}
+	if max < cur + delta {
+		return false
+	}
+	return true
+}
+'
+		}
+		'vl062_good.v' {
+			'module demo
+fn fits(cur u64, delta u64, max u64) bool {
+	if delta > max || cur > max - delta {
+		return false
+	}
+	if cur + u64(1) > max {
+		return false
+	}
+	return true
+}
+'
+		}
 		else {
 			''
 		}
@@ -556,6 +822,34 @@ fn test_vl047_reports_unowned_wide_buffers() {
 
 fn test_vl047_respects_gc_default() {
 	run_mem_case('vl047-respects-gc-default', 'test_vl047_respects_gc_default', false)
+}
+
+fn test_vl050_flags_anon_slice_and_bytes_args() {
+	run_mem_case('vl050-flags-anon-slice-and-bytes-args', 'test_vl050_flags_anon_slice_and_bytes_args',
+		true)
+}
+
+fn test_vl050_respects_gc_default() {
+	run_mem_case('vl050-respects-gc-default', 'test_vl050_respects_gc_default', false)
+}
+
+fn test_vl051_flags_owned_alloc_leak_on_error_return() {
+	run_mem_case('vl051-flags-owned-alloc-leak-on-error-return',
+		'test_vl051_flags_owned_alloc_leak_on_error_return', true)
+}
+
+fn test_vl051_allows_rollback_defer() {
+	run_mem_case('vl051-allows-rollback-defer', 'test_vl051_allows_rollback_defer', false)
+}
+
+fn test_vl052_flags_signed_int_add_bounds_overflow() {
+	run_mem_case('vl052-flags-signed-int-add-bounds-overflow',
+		'test_vl052_flags_signed_int_add_bounds_overflow', true)
+}
+
+fn test_vl052_allows_remaining_length_guard() {
+	run_mem_case('vl052-allows-remaining-length-guard', 'test_vl052_allows_remaining_length_guard',
+		false)
 }
 
 fn test_vl047_uses_lexical_cleanup_identity() {
@@ -1020,6 +1314,98 @@ fn test_vl006_flags_or_block_err_leak_under_gc_none() {
 fn test_vl006_allows_freed_or_propagated_err() {
 	run_mem_case('vl006-allows-freed-or-propagated-err',
 		'test_vl006_allows_freed_or_propagated_err', false)
+}
+
+fn test_vl006_recognizes_destroy_error_helper() {
+	src := 'module demo
+fn fail() !int { return error("boom") }
+fn destroy_error(err IError) { unsafe { err.free() } }
+fn run() int {
+	v := fail() or {
+		destroy_error(err)
+		return 0
+	}
+	return v
+}
+'
+	file := parse_mem_fixture('vl006_destroy.v', src)
+	pol := mem_policy(true)
+	findings := check_memory_rules('vl006_destroy.v', src, file, pol)
+	defer {
+		unsafe {
+			pol.rules.free()
+			pol.include.free()
+			(&array(&pol.owned_string_slice_ctors)).free()
+			for item in findings {
+				item.fingerprint.free()
+			}
+			findings.free()
+		}
+	}
+	assert findings.len == 0
+}
+
+fn test_vl057_flags_generic_fixed_array_memdup_on_v053() {
+	run_mem_case('vl057-flags-generic-fixed-array-memdup-on-v053',
+		'test_vl057_flags_generic_fixed_array_memdup_on_v053', true)
+}
+
+fn test_vl057_allows_scalar_or_non_generic_fixed_arrays() {
+	run_mem_case('vl057-allows-scalar-or-non-generic-fixed-arrays',
+		'test_vl057_allows_scalar_or_non_generic_fixed_arrays', false)
+}
+
+fn test_vl057_excludes_v054() {
+	run_mem_case('vl057-excludes-v054', 'test_vl057_excludes_v054', false)
+}
+
+fn test_vl058_flags_iterator_capturing_receiver_ref_on_v053() {
+	run_mem_case('vl058-flags-iterator-capturing-receiver-ref-on-v053',
+		'test_vl058_flags_iterator_capturing_receiver_ref_on_v053', true)
+}
+
+fn test_vl058_allows_internal_pointer_capture() {
+	run_mem_case('vl058-allows-internal-pointer-capture',
+		'test_vl058_allows_internal_pointer_capture', false)
+}
+
+fn test_vl059_flags_narrow_result_unwrap_with_owned_locals() {
+	run_mem_case('vl059-flags-narrow-result-unwrap-with-owned-locals',
+		'test_vl059_flags_narrow_result_unwrap_with_owned_locals', true)
+}
+
+fn test_vl059_allows_isolated_helper_unwrap() {
+	run_mem_case('vl059-allows-isolated-helper-unwrap',
+		'test_vl059_allows_isolated_helper_unwrap', false)
+}
+
+fn test_vl060_flags_blank_discard_non_diverging_or_block() {
+	run_mem_case('vl060-flags-blank-discard-non-diverging-or-block',
+		'test_vl060_flags_blank_discard_non_diverging_or_block', true)
+}
+
+fn test_vl060_allows_if_guard_else_pattern() {
+	run_mem_case('vl060-allows-if-guard-else-pattern',
+		'test_vl060_allows_if_guard_else_pattern', false)
+}
+
+fn test_vl061_flags_unchecked_vcalloc_mul_and_missing_nil() {
+	run_mem_case('vl061-flags-unchecked-vcalloc-mul-and-missing-nil',
+		'test_vl061_flags_unchecked_vcalloc_mul_and_missing_nil', true)
+}
+
+fn test_vl061_allows_checked_vcalloc() {
+	run_mem_case('vl061-allows-checked-vcalloc', 'test_vl061_allows_checked_vcalloc', false)
+}
+
+fn test_vl062_flags_unsigned_ceiling_add_overflow() {
+	run_mem_case('vl062-flags-unsigned-ceiling-add-overflow',
+		'test_vl062_flags_unsigned_ceiling_add_overflow', true)
+}
+
+fn test_vl062_allows_remaining_headroom_comparison() {
+	run_mem_case('vl062-allows-remaining-headroom-comparison',
+		'test_vl062_allows_remaining_headroom_comparison', false)
 }
 
 fn test_vl009_flags_unconditional_clone_in_loop() {

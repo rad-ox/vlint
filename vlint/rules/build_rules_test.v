@@ -456,3 +456,51 @@ fn test_vl046_ignores_comments_substrings_and_non_build_commands() {
 	src := '# do not use -ffast-math\nCFLAGS = -O2 # do not use -Ofast\nbuild:\n\t# do not use -ffast-math\n\tv . # do not use -ffast-math\n\tcc -Dfoo=-ffast-math -o /tmp/-fast-math -Ofast-not-a-flag app.c\n\t@echo -ffast-math\n\tv version && echo -ffast-math\n'
 	assert check_build_file('Makefile', src, build_policy()).len == 0
 }
+
+fn run_vl056_case(case_id string, test_name string, check_contains bool) {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	res := drift_v.run_drift_case(drift_v.RunOptions{
+		contract: 'vlint-rules-build'
+		test:     'vlint.rules.build_rules_test#${test_name}'
+		cases:    [case_id]
+		level:    'unit'
+	}, fn [case_id, check_contains] (mut ctx drift_v.DriftContext) ! {
+		src_name := ctx.when_str(case_id, 'source')!
+		src := if src_name == 'vl056_bad' {
+			'module demo\nimport math\nimport math.bits as mbits\nimport kernels.bytes as kbytes\nfn ok() {}\n'
+		} else {
+			'module demo\nimport kernels.arith\nimport kernels.bytes as kbytes\nimport time\nfn ok() {}\n'
+		}
+		shadowed := {
+			'math':  true
+			'bytes': true
+		}
+		pol := config.Policy{
+			version: 1
+			include: ['**/*.v']
+			rules:   {
+				'VL056': config.Severity.error
+			}
+		}
+		findings := check_vlib_shadowing_with_dirs('demo.v', src, parse_build_fixture('demo.v', src),
+			pol, shadowed)
+		check_build_observation(mut ctx, case_id, findings)!
+		if check_contains {
+			build_require_nonempty_contains(mut ctx, case_id, 'rule_ids')!
+		}
+	}) or { panic(err) }
+	assert res == 'passed'
+}
+
+fn test_vl056_flags_bare_import_shadowed_by_root_dir() {
+	run_vl056_case('vl056-flags-bare-import-shadowed-by-root-dir',
+		'test_vl056_flags_bare_import_shadowed_by_root_dir', true)
+}
+
+fn test_vl056_allows_qualified_and_unshadowed_imports() {
+	run_vl056_case('vl056-allows-qualified-and-unshadowed-imports',
+		'test_vl056_allows_qualified_and_unshadowed_imports', false)
+}

@@ -1,0 +1,764 @@
+module rules
+
+import v.flat
+import vlint.config
+
+fn check_collections_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
+	sev_vl057 := if mc.pol.gc_none {
+		mc.pol.effective_severity('VL057', mc.file_path)
+	} else {
+		.off
+	}
+	sev_vl058 := if mc.pol.gc_none {
+		mc.pol.effective_severity('VL058', mc.file_path)
+	} else {
+		.off
+	}
+	sev_vl059 := if mc.pol.gc_none {
+		mc.pol.effective_severity('VL059', mc.file_path)
+	} else {
+		.off
+	}
+	sev_vl060 := mc.pol.effective_severity('VL060', mc.file_path)
+	sev_vl061 := if mc.pol.gc_none {
+		mc.pol.effective_severity('VL061', mc.file_path)
+	} else {
+		.off
+	}
+	sev_vl062 := mc.pol.effective_severity('VL062', mc.file_path)
+	if sev_vl057 == .off && sev_vl058 == .off && sev_vl059 == .off && sev_vl060 == .off
+		&& sev_vl061 == .off && sev_vl062 == .off {
+		return
+	}
+	if sev_vl057 != .off {
+		check_vl057_generic_fixed_arrays(tree, sev_vl057, mut mc)
+	}
+	mut narrow_fns := map[string]bool{}
+	defer { unsafe { narrow_fns.free() } }
+	if sev_vl059 != .off {
+		collect_narrow_result_fns(tree.root.stmts, mut narrow_fns)
+	}
+	for stmt in tree.root.stmts {
+		if stmt.kind == .fn_decl && !stmt.no_body {
+			if sev_vl058 != .off {
+				check_vl058_fn(stmt, sev_vl058, mut mc)
+			}
+			if sev_vl059 != .off && narrow_fns.len > 0 {
+				check_vl059_fn(stmt, narrow_fns, sev_vl059, mut mc)
+			}
+			if sev_vl060 != .off {
+				check_vl060_stmts(stmt.stmts, sev_vl060, mut mc)
+			}
+			if sev_vl061 != .off {
+				check_vl061_stmts(stmt.stmts, sev_vl061, mut mc)
+			}
+			if sev_vl062 != .off {
+				check_vl062_stmts(stmt.stmts, sev_vl062, mut mc)
+			}
+		}
+	}
+}
+
+fn strip_generic_type_base(raw string) string {
+	mut s := raw
+	mut start := 0
+	for start < s.len && s[start] in [`&`, `?`, `!`] {
+		start++
+	}
+	mut end := start
+	for end < s.len && s[end] != `[` {
+		end++
+	}
+	return unsafe { s.substr_unsafe(start, end) }
+}
+
+fn is_fixed_array_type_text(raw string) bool {
+	if raw.len < 3 || raw[0] != `[` {
+		return false
+	}
+	if raw[1] == `]` {
+		return false
+	}
+	for i := 1; i < raw.len; i++ {
+		if raw[i] == `]` {
+			return i > 1 && i + 1 < raw.len
+		}
+	}
+	return false
+}
+
+// VL057: generic struct declaring a fixed-size array field alongside any mut receiver method.
+fn check_vl057_generic_fixed_arrays(tree &MemFlatTree, sev config.Severity, mut mc MemoryChecker) {
+	if isnil(tree.ast) || tree.ast.file_node_ids.len == 0 {
+		return
+	}
+	mut mut_method_types := map[string]bool{}
+	defer { unsafe { mut_method_types.free() } }
+	for stmt in tree.root.stmts {
+		if stmt.kind == .fn_decl && stmt.is_method && stmt.rec_mut && !isnil(stmt.receiver) {
+			base := strip_generic_type_base(string(stmt.receiver.typ))
+			if base != '' {
+				mut_method_types[base] = true
+			}
+		}
+	}
+	if mut_method_types.len == 0 {
+		return
+	}
+	root := tree.ast.node(flat.NodeId(tree.ast.file_node_ids.last()))
+	for id in tree.ast.children_of(root) {
+		n := tree.ast.node(id)
+		if n.kind != .struct_decl {
+			continue
+		}
+		if n.generic_params().len == 0 {
+			continue
+		}
+		struct_name := strip_generic_type_base(n.value_text())
+		if !mut_method_types[struct_name] {
+			continue
+		}
+		for cid in tree.ast.children_of(n) {
+			f := tree.ast.node(cid)
+			if f.kind != .field_decl {
+				continue
+			}
+			if is_fixed_array_type_text(f.typ_text()) {
+				pos := tree.source_pos(f.pos)
+				mc.emit('VL057', sev, pos.line_nr, pos.col,
+					'generic struct with fixed-size array field and mut methods heap-promotes stack locals via memdup under V 0.5.3 -gc none; use explicit scalar fields or heap backing')
+			}
+		}
+	}
+}
+
+fn is_primitive_return_type(raw string) bool {
+	s := strip_generic_type_base(raw)
+	if s == '' {
+		return true
+	}
+	return s in ['bool', 'u8', 'u16', 'u32', 'u64', 'usize', 'i8', 'i16', 'i32', 'i64', 'isize',
+		'int', 'f32', 'f64', 'rune', 'string', 'voidptr', 'byteptr', 'charptr', 'IError']!
+}
+
+// VL058: method with reference receiver returning a struct literal that captures the receiver itself.
+fn check_vl058_fn(fn_node &MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
+	if !fn_node.is_method || isnil(fn_node.receiver) || fn_node.receiver.name == ''
+		|| fn_node.receiver.name == '_' {
+		return
+	}
+	recv_typ := string(fn_node.receiver.typ)
+	is_ref_recv := recv_typ.starts_with('&') || fn_node.receiver.is_auto_deref
+	if !is_ref_recv {
+		return
+	}
+	if is_primitive_return_type(string(fn_node.return_type)) {
+		return
+	}
+	check_vl058_stmts(fn_node.stmts, fn_node.receiver.name, sev, mut mc)
+}
+
+fn is_direct_receiver_ref(raw &MemFlatNode, recv_name string) bool {
+	if isnil(raw) {
+		return false
+	}
+	n := unwrap_par_expr(raw)
+	if n.kind == .ident && n.name == recv_name {
+		return true
+	}
+	if n.kind == .prefix_expr && n.op == .amp {
+		inner := unwrap_par_expr(n.right)
+		return inner.kind == .ident && inner.name == recv_name
+	}
+	return false
+}
+
+fn check_vl058_return_expr(raw &MemFlatNode, recv_name string, sev config.Severity, mut mc MemoryChecker) {
+	if isnil(raw) {
+		return
+	}
+	n := unwrap_par_expr(raw)
+	match n.kind {
+		.struct_init {
+			for f in n.init_fields {
+				if is_direct_receiver_ref(f.expr, recv_name) {
+					mc.emit('VL058', sev, f.pos.line_nr, f.pos.col,
+						'returning a struct capturing &Container receiver heap-promotes stack containers via memdup under V 0.5.3 -gc none; capture internal pointers or metadata instead')
+				}
+			}
+		}
+		.if_expr {
+			for b in n.branches {
+				if b.stmts.len > 0 {
+					last := b.stmts[b.stmts.len - 1]
+					if last.kind == .expr_stmt {
+						check_vl058_return_expr(last.expr, recv_name, sev, mut mc)
+					}
+				}
+			}
+		}
+		.match_expr {
+			for b in n.branches {
+				if b.stmts.len > 0 {
+					last := b.stmts[b.stmts.len - 1]
+					if last.kind == .expr_stmt {
+						check_vl058_return_expr(last.expr, recv_name, sev, mut mc)
+					}
+				}
+			}
+		}
+		else {}
+	}
+}
+
+fn check_vl058_stmts(stmts []&MemFlatNode, recv_name string, sev config.Severity, mut mc MemoryChecker) {
+	for stmt in stmts {
+		check_vl058_node(stmt, recv_name, sev, mut mc)
+	}
+}
+
+fn check_vl058_node(raw &MemFlatNode, recv_name string, sev config.Severity, mut mc MemoryChecker) {
+	if isnil(raw) {
+		return
+	}
+	match raw.kind {
+		.expr_stmt {
+			check_vl058_node(raw.expr, recv_name, sev, mut mc)
+		}
+		.return_stmt {
+			for e in raw.exprs {
+				check_vl058_return_expr(e, recv_name, sev, mut mc)
+			}
+		}
+		.if_expr {
+			for b in raw.branches {
+				check_vl058_stmts(b.stmts, recv_name, sev, mut mc)
+			}
+		}
+		.match_expr {
+			for b in raw.branches {
+				check_vl058_stmts(b.stmts, recv_name, sev, mut mc)
+			}
+		}
+		.block, .unsafe_expr, .for_stmt, .for_c_stmt, .for_in_stmt, .lock_expr {
+			check_vl058_node(raw.expr, recv_name, sev, mut mc)
+			check_vl058_stmts(raw.stmts, recv_name, sev, mut mc)
+		}
+		else {}
+	}
+}
+
+// VL059: direct propagation (!) of a narrow-scalar Result (!bool/!u8/!i8/!u16/!i16/!i32/!u32)
+// inside a function owning stack resource structs with defer { x.destroy()/close() }.
+fn is_narrow_scalar_result_type(raw string) bool {
+	return raw in ['!bool', '!u8', '!i8', '!u16', '!i16', '!i32', '!u32']!
+}
+
+fn collect_narrow_result_fns(stmts []&MemFlatNode, mut narrow map[string]bool) {
+	for stmt in stmts {
+		if stmt.kind == .fn_decl && is_narrow_scalar_result_type(string(stmt.return_type)) {
+			if stmt.short_name != '' {
+				narrow[stmt.short_name] = true
+			}
+			if stmt.name != '' {
+				narrow[stmt.name] = true
+			}
+		}
+	}
+}
+
+fn node_has_deferred_destroy_or_close(stmts []&MemFlatNode) bool {
+	for stmt in stmts {
+		if stmt.kind == .defer_stmt && defer_calls_destroy_or_close(stmt) {
+			return true
+		}
+	}
+	return false
+}
+
+fn defer_calls_destroy_or_close(raw &MemFlatNode) bool {
+	if isnil(raw) {
+		return false
+	}
+	if raw.kind == .call_expr && raw.is_method && raw.name in ['destroy', 'close']! {
+		return true
+	}
+	if defer_calls_destroy_or_close(raw.expr) || defer_calls_destroy_or_close(raw.left)
+		|| defer_calls_destroy_or_close(raw.right) {
+		return true
+	}
+	for s in raw.stmts {
+		if defer_calls_destroy_or_close(s) {
+			return true
+		}
+	}
+	for b in raw.branches {
+		for s in b.stmts {
+			if defer_calls_destroy_or_close(s) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn check_vl059_fn(fn_node &MemFlatNode, narrow map[string]bool, sev config.Severity, mut mc MemoryChecker) {
+	if !fn_node.return_type.has_option_or_result() {
+		return
+	}
+	if !node_has_deferred_destroy_or_close(fn_node.stmts) {
+		return
+	}
+	check_vl059_stmts(fn_node.stmts, narrow, sev, mut mc)
+}
+
+fn check_vl059_stmts(stmts []&MemFlatNode, narrow map[string]bool, sev config.Severity, mut mc MemoryChecker) {
+	for stmt in stmts {
+		check_vl059_node(stmt, narrow, sev, mut mc)
+	}
+}
+
+fn check_vl059_node(raw &MemFlatNode, narrow map[string]bool, sev config.Severity, mut mc MemoryChecker) {
+	if isnil(raw) {
+		return
+	}
+	match raw.kind {
+		.call_expr {
+			if raw.or_block.kind == .propagate && narrow[raw.name] {
+				mc.emit('VL059', sev, raw.pos.line_nr, raw.pos.col,
+					'unwrapping narrow-scalar Result (!) alongside stack-owned deferred resources can trigger V 0.5.3 memdup heap-promotion leak (vlang/v#33658); isolate in a helper taking mut &T')
+			}
+			check_vl059_node(raw.left, narrow, sev, mut mc)
+			for arg in raw.args {
+				aexpr := if !isnil(arg.expr) { arg.expr } else { arg }
+				check_vl059_node(aexpr, narrow, sev, mut mc)
+			}
+			check_vl059_stmts(raw.or_block.stmts, narrow, sev, mut mc)
+		}
+		.expr_stmt, .return_stmt, .assert_stmt, .par_expr, .prefix_expr, .postfix_expr,
+		.cast_expr, .as_cast, .dump_expr, .likely, .selector_expr {
+			check_vl059_node(raw.expr, narrow, sev, mut mc)
+			check_vl059_stmts(raw.exprs, narrow, sev, mut mc)
+		}
+		.assign_stmt {
+			check_vl059_stmts(raw.rights, narrow, sev, mut mc)
+		}
+		.infix_expr {
+			check_vl059_node(raw.left, narrow, sev, mut mc)
+			check_vl059_node(raw.right, narrow, sev, mut mc)
+		}
+		.if_expr {
+			for b in raw.branches {
+				check_vl059_node(b.cond, narrow, sev, mut mc)
+				check_vl059_stmts(b.stmts, narrow, sev, mut mc)
+			}
+		}
+		.if_guard_expr {
+			check_vl059_node(raw.expr, narrow, sev, mut mc)
+		}
+		.match_expr {
+			check_vl059_node(raw.cond, narrow, sev, mut mc)
+			for b in raw.branches {
+				check_vl059_stmts(b.stmts, narrow, sev, mut mc)
+			}
+		}
+		.for_stmt, .for_c_stmt, .for_in_stmt, .block, .unsafe_expr, .lock_expr {
+			check_vl059_node(raw.cond, narrow, sev, mut mc)
+			check_vl059_stmts(raw.stmts, narrow, sev, mut mc)
+		}
+		else {}
+	}
+}
+
+// VL060: blank-discard assignment `_ = call() or { ... }` or `_, _ = call() or { ... }`
+// with a non-empty, non-diverging or-block (triggers V 0.5.3 GCC combined-test void-assign bug).
+fn all_lhs_blank(lefts []&MemFlatNode) bool {
+	if lefts.len == 0 {
+		return false
+	}
+	for l in lefts {
+		if !l.is_blank_ident() {
+			return false
+		}
+	}
+	return true
+}
+
+fn or_block_diverges(stmts []&MemFlatNode) bool {
+	if stmts.len == 0 {
+		return false
+	}
+	last := stmts[stmts.len - 1]
+	if last.kind in [.return_stmt, .branch_stmt] {
+		return true
+	}
+	if last.kind == .expr_stmt && last.expr.kind == .call_expr && !last.expr.is_method
+		&& last.expr.name in ['panic', 'exit']! {
+		return true
+	}
+	return false
+}
+
+fn check_vl060_stmts(stmts []&MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
+	for stmt in stmts {
+		check_vl060_node(stmt, sev, mut mc)
+	}
+}
+
+fn check_vl060_node(raw &MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
+	if isnil(raw) {
+		return
+	}
+	match raw.kind {
+		.expr_stmt {
+			check_vl060_node(raw.expr, sev, mut mc)
+		}
+		.assign_stmt {
+			if raw.rights.len == 1 && all_lhs_blank(raw.lefts) {
+				rhs := unwrap_par_expr(raw.rights[0])
+				if rhs.kind == .call_expr && rhs.or_block.kind == .block
+					&& rhs.or_block.stmts.len > 0 && !or_block_diverges(rhs.or_block.stmts) {
+					mc.emit('VL060', sev, raw.pos.line_nr, raw.pos.col,
+						'blank-discard `_ = call() or { ... }` with a non-diverging or-block triggers V 0.5.3 GCC combined-test codegen errors; use `if _ := call() {} else { ... }`')
+				}
+				if rhs.kind == .call_expr {
+					check_vl060_stmts(rhs.or_block.stmts, sev, mut mc)
+				}
+			}
+		}
+		.if_expr {
+			for b in raw.branches {
+				check_vl060_stmts(b.stmts, sev, mut mc)
+			}
+		}
+		.match_expr {
+			for b in raw.branches {
+				check_vl060_stmts(b.stmts, sev, mut mc)
+			}
+		}
+		.for_stmt, .for_c_stmt, .for_in_stmt, .block, .unsafe_expr, .defer_stmt, .lock_expr {
+			check_vl060_node(raw.expr, sev, mut mc)
+			check_vl060_stmts(raw.stmts, sev, mut mc)
+		}
+		else {}
+	}
+}
+
+// VL061: unchecked vcalloc/vcalloc_noscan size multiplication or missing nil check under -gc none.
+fn is_vcalloc_call(raw &MemFlatNode) bool {
+	if isnil(raw) {
+		return false
+	}
+	n := unwrap_par_expr(raw)
+	return n.kind == .call_expr && !n.is_method && n.name in ['vcalloc', 'vcalloc_noscan']!
+}
+
+fn find_vcalloc_in_expr(raw &MemFlatNode) ?&MemFlatNode {
+	if isnil(raw) {
+		return none
+	}
+	n := unwrap_par_expr(raw)
+	if is_vcalloc_call(n) {
+		return n
+	}
+	if n.kind == .unsafe_expr && n.stmts.len == 1 && n.stmts[0].kind == .expr_stmt {
+		return find_vcalloc_in_expr(n.stmts[0].expr)
+	}
+	if n.kind in [.cast_expr, .as_cast, .prefix_expr] {
+		if inner := find_vcalloc_in_expr(n.expr) {
+			return inner
+		}
+		return find_vcalloc_in_expr(n.right)
+	}
+	if n.kind == .call_expr && !n.is_method && n.args.len == 1 {
+		a0 := if !isnil(n.args[0].expr) { n.args[0].expr } else { n.args[0] }
+		return find_vcalloc_in_expr(a0)
+	}
+	return none
+}
+
+fn expr_contains_mul(raw &MemFlatNode) bool {
+	if isnil(raw) {
+		return false
+	}
+	n := unwrap_par_expr(raw)
+	if n.kind == .infix_expr && n.op == .mul {
+		return true
+	}
+	if n.kind in [.cast_expr, .as_cast, .prefix_expr] {
+		return expr_contains_mul(n.expr) || expr_contains_mul(n.right)
+	}
+	if n.kind == .infix_expr {
+		return expr_contains_mul(n.left) || expr_contains_mul(n.right)
+	}
+	if n.kind == .call_expr && !n.is_method && n.args.len == 1 {
+		a0 := if !isnil(n.args[0].expr) { n.args[0].expr } else { n.args[0] }
+		return expr_contains_mul(a0)
+	}
+	return false
+}
+
+fn expr_is_nil_literal(raw &MemFlatNode) bool {
+	if isnil(raw) {
+		return false
+	}
+	n := unwrap_par_expr(raw)
+	if n.kind == .nil || (n.kind == .ident && n.name == 'nil') {
+		return true
+	}
+	if n.kind == .expr_stmt {
+		return expr_is_nil_literal(n.expr)
+	}
+	if n.kind == .unsafe_expr || (n.kind == .block && n.is_unsafe) {
+		if n.stmts.len == 1 && expr_is_nil_literal(n.stmts[0]) {
+			return true
+		}
+		return expr_is_nil_literal(n.expr)
+	}
+	return false
+}
+
+fn collect_nil_checked_idents(raw &MemFlatNode, mut checked map[string]bool) {
+	if isnil(raw) {
+		return
+	}
+	match raw.kind {
+		.infix_expr {
+			if raw.op in [.eq, .ne] {
+				l := unwrap_par_expr(raw.left)
+				r := unwrap_par_expr(raw.right)
+				if l.kind == .ident && expr_is_nil_literal(r) {
+					checked[l.name] = true
+				} else if r.kind == .ident && expr_is_nil_literal(l) {
+					checked[r.name] = true
+				}
+			}
+			collect_nil_checked_idents(raw.left, mut checked)
+			collect_nil_checked_idents(raw.right, mut checked)
+		}
+		.call_expr {
+			if !raw.is_method && raw.name == 'isnil' && raw.args.len == 1 {
+				a0 := if !isnil(raw.args[0].expr) { raw.args[0].expr } else { raw.args[0] }
+				u := unwrap_par_expr(a0)
+				if u.kind == .ident {
+					checked[u.name] = true
+				}
+			}
+			collect_nil_checked_idents(raw.left, mut checked)
+			for a in raw.args {
+				aexpr := if !isnil(a.expr) { a.expr } else { a }
+				collect_nil_checked_idents(aexpr, mut checked)
+			}
+			for s in raw.or_block.stmts {
+				collect_nil_checked_idents(s, mut checked)
+			}
+		}
+		.expr_stmt, .return_stmt, .assert_stmt, .par_expr, .prefix_expr, .cast_expr, .as_cast,
+		.likely {
+			collect_nil_checked_idents(raw.expr, mut checked)
+			collect_nil_checked_idents(raw.right, mut checked)
+			for e in raw.exprs {
+				collect_nil_checked_idents(e, mut checked)
+			}
+		}
+		.assign_stmt {
+			for r in raw.rights {
+				collect_nil_checked_idents(r, mut checked)
+			}
+		}
+		.if_expr {
+			for b in raw.branches {
+				collect_nil_checked_idents(b.cond, mut checked)
+				for s in b.stmts {
+					collect_nil_checked_idents(s, mut checked)
+				}
+			}
+		}
+		.match_expr {
+			collect_nil_checked_idents(raw.cond, mut checked)
+			for b in raw.branches {
+				for s in b.stmts {
+					collect_nil_checked_idents(s, mut checked)
+				}
+			}
+		}
+		.for_stmt, .for_c_stmt, .for_in_stmt, .block, .unsafe_expr, .defer_stmt, .lock_expr {
+			collect_nil_checked_idents(raw.cond, mut checked)
+			for s in raw.stmts {
+				collect_nil_checked_idents(s, mut checked)
+			}
+		}
+		else {}
+	}
+}
+
+fn check_vl061_stmts(stmts []&MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
+	mut nil_checked := map[string]bool{}
+	defer { unsafe { nil_checked.free() } }
+	for stmt in stmts {
+		collect_nil_checked_idents(stmt, mut nil_checked)
+	}
+	check_vl061_walk(stmts, nil_checked, sev, mut mc)
+}
+
+fn check_vl061_walk(stmts []&MemFlatNode, nil_checked map[string]bool, sev config.Severity, mut mc MemoryChecker) {
+	for stmt in stmts {
+		check_vl061_node(stmt, nil_checked, sev, mut mc)
+	}
+}
+
+fn check_vl061_node(raw &MemFlatNode, nil_checked map[string]bool, sev config.Severity, mut mc MemoryChecker) {
+	if isnil(raw) {
+		return
+	}
+	match raw.kind {
+		.expr_stmt {
+			check_vl061_node(raw.expr, nil_checked, sev, mut mc)
+		}
+		.assign_stmt {
+			if raw.lefts.len == 1 && raw.rights.len == 1 {
+				lhs := unwrap_par_expr(raw.lefts[0])
+				if vc := find_vcalloc_in_expr(raw.rights[0]) {
+					mut emitted := false
+					if vc.args.len >= 1 {
+						a0 := if !isnil(vc.args[0].expr) { vc.args[0].expr } else { vc.args[0] }
+						if expr_contains_mul(a0) {
+							mc.emit('VL061', sev, vc.pos.line_nr, vc.pos.col,
+								'vcalloc size argument performs an unchecked multiplication; validate byte product in u64 against max_int before calling vcalloc')
+							emitted = true
+						}
+					}
+					if !emitted && lhs.kind == .ident && lhs.name != '' && lhs.name != '_'
+						&& !nil_checked[lhs.name] {
+						mc.emit('VL061', sev, vc.pos.line_nr, vc.pos.col,
+							'vcalloc result is used without a nil check under -gc none (Linux C.calloc can return nil on OOM)')
+					}
+					return
+				}
+			}
+		}
+		.call_expr {
+			if is_vcalloc_call(raw) && raw.args.len >= 1 {
+				a0 := if !isnil(raw.args[0].expr) { raw.args[0].expr } else { raw.args[0] }
+				if expr_contains_mul(a0) {
+					mc.emit('VL061', sev, raw.pos.line_nr, raw.pos.col,
+						'vcalloc size argument performs an unchecked multiplication; validate byte product in u64 against max_int before calling vcalloc')
+				}
+			}
+		}
+		.if_expr {
+			for b in raw.branches {
+				check_vl061_walk(b.stmts, nil_checked, sev, mut mc)
+			}
+		}
+		.match_expr {
+			for b in raw.branches {
+				check_vl061_walk(b.stmts, nil_checked, sev, mut mc)
+			}
+		}
+		.for_stmt, .for_c_stmt, .for_in_stmt, .block, .unsafe_expr, .lock_expr {
+			check_vl061_node(raw.expr, nil_checked, sev, mut mc)
+			check_vl061_walk(raw.stmts, nil_checked, sev, mut mc)
+		}
+		else {}
+	}
+}
+
+// VL062: unsigned addition of two non-constant operands inside a relational ceiling comparison
+// (`cur + delta > max` can silently wrap mod 2^64 / 2^32; rewrite as `cur > max - delta`).
+fn is_unsigned_non_const_expr(tree &MemFlatTree, raw &MemFlatNode) bool {
+	if isnil(raw) {
+		return false
+	}
+	n := unwrap_par_expr(raw)
+	if n.kind in [.integer_literal, .char_literal, .float_literal] {
+		return false
+	}
+	if n.kind == .cast_expr && unwrap_par_expr(n.expr).kind in [.integer_literal, .char_literal] {
+		return false
+	}
+	if n.kind == .call_expr && !n.is_method && n.name in ['u8', 'u16', 'u32', 'u64', 'usize']!
+		&& n.args.len == 1 {
+		a0 := if !isnil(n.args[0].expr) { n.args[0].expr } else { n.args[0] }
+		if unwrap_par_expr(a0).kind == .integer_literal {
+			return false
+		}
+	}
+	typ := tree.memory_expr_type(n, 8).idx()
+	return typ in ['u8', 'u16', 'u32', 'u64', 'usize']!
+}
+
+fn is_unsigned_dynamic_add(tree &MemFlatTree, raw &MemFlatNode) bool {
+	if isnil(raw) {
+		return false
+	}
+	n := unwrap_par_expr(raw)
+	if n.kind != .infix_expr || n.op != .plus {
+		return false
+	}
+	return is_unsigned_non_const_expr(tree, n.left) && is_unsigned_non_const_expr(tree, n.right)
+}
+
+fn check_vl062_cond(raw &MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
+	if isnil(raw) {
+		return
+	}
+	n := unwrap_par_expr(raw)
+	if n.kind == .infix_expr {
+		if n.op in [.and, .logical_or] {
+			check_vl062_cond(n.left, sev, mut mc)
+			check_vl062_cond(n.right, sev, mut mc)
+			return
+		}
+		if n.op in [.gt, .ge, .lt, .le] {
+			if (is_unsigned_dynamic_add(mc.tree, n.left)
+				&& is_unsigned_non_const_expr(mc.tree, n.right))
+				|| (is_unsigned_non_const_expr(mc.tree, n.left)
+					&& is_unsigned_dynamic_add(mc.tree, n.right)) {
+				mc.emit('VL062', sev, n.pos.line_nr, n.pos.col,
+					'unsigned addition in ceiling comparison (a + b > max) can wrap around; compare against remaining headroom (a > max - b) after checking b <= max')
+			}
+		}
+	}
+}
+
+fn check_vl062_stmts(stmts []&MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
+	for stmt in stmts {
+		check_vl062_node(stmt, sev, mut mc)
+	}
+}
+
+fn check_vl062_node(raw &MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
+	if isnil(raw) {
+		return
+	}
+	match raw.kind {
+		.expr_stmt, .return_stmt, .par_expr, .assert_stmt {
+			check_vl062_node(raw.expr, sev, mut mc)
+			check_vl062_stmts(raw.exprs, sev, mut mc)
+		}
+		.assign_stmt {
+			check_vl062_stmts(raw.rights, sev, mut mc)
+		}
+		.if_expr {
+			for b in raw.branches {
+				check_vl062_cond(b.cond, sev, mut mc)
+				check_vl062_stmts(b.stmts, sev, mut mc)
+			}
+		}
+		.for_stmt, .for_c_stmt {
+			check_vl062_cond(raw.cond, sev, mut mc)
+			check_vl062_stmts(raw.stmts, sev, mut mc)
+		}
+		.for_in_stmt, .block, .unsafe_expr, .defer_stmt, .lock_expr, .lambda_expr {
+			check_vl062_node(raw.expr, sev, mut mc)
+			check_vl062_stmts(raw.stmts, sev, mut mc)
+		}
+		.match_expr {
+			for b in raw.branches {
+				check_vl062_stmts(b.stmts, sev, mut mc)
+			}
+		}
+		else {}
+	}
+}

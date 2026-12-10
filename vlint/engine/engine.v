@@ -648,7 +648,11 @@ fn lint_v_files(root string, paths []string, sources map[string]string, prefs &p
 
 	mut float_guards := map[string]bool{}
 	mut guarded := rules.ComptimeDecls{}
-	defer { guarded.free() }
+	shadowed_vlib := rules.collect_shadowed_vlib_dirs(root)
+	defer {
+		guarded.free()
+		unsafe { shadowed_vlib.free() }
+	}
 	for shard in shards {
 		for name, _ in shard.float_guards {
 			float_guards[name] = true
@@ -673,16 +677,19 @@ fn lint_v_files(root string, paths []string, sources map[string]string, prefs &p
 		}
 		merged.valid_paths.sort()
 		merged.storage.order_prepared()
-		lint_shard(mut merged, root, sources, prefs, pol, true, float_guards, guarded, mut out)
+		lint_shard(mut merged, root, sources, prefs, pol, true, float_guards, guarded,
+			shadowed_vlib, mut out)
 		return
 	}
 	if shards.len == 1 {
 		mut shard := shards[0]
-		lint_shard(mut shard, root, sources, prefs, pol, prepared, float_guards, guarded, mut out)
+		lint_shard(mut shard, root, sources, prefs, pol, prepared, float_guards, guarded,
+			shadowed_vlib, mut out)
 	} else {
 		mut threads := []thread []config.Finding{cap: shards.len}
 		for mut shard in shards {
-			threads << spawn shard.lint(root, sources, prefs, pol, prepared, float_guards, guarded)
+			threads << spawn shard.lint(root, sources, prefs, pol, prepared, float_guards,
+				guarded, shadowed_vlib)
 		}
 		for i, t in threads {
 			for f in t.wait() {
@@ -692,8 +699,8 @@ fn lint_v_files(root string, paths []string, sources map[string]string, prefs &p
 	}
 }
 
-fn lint_shard(mut shard LintShard, root string, sources map[string]string, prefs &pref.Preferences, pol config.Policy, prepared bool, float_guards map[string]bool, guarded rules.ComptimeDecls, mut out []config.Finding) {
-	for f in shard.lint(root, sources, prefs, pol, prepared, float_guards, guarded) {
+fn lint_shard(mut shard LintShard, root string, sources map[string]string, prefs &pref.Preferences, pol config.Policy, prepared bool, float_guards map[string]bool, guarded rules.ComptimeDecls, shadowed_vlib map[string]bool, mut out []config.Finding) {
+	for f in shard.lint(root, sources, prefs, pol, prepared, float_guards, guarded, shadowed_vlib) {
 		out << retain_finding(shard.scope, f)
 	}
 }
@@ -818,7 +825,8 @@ fn needs_memory_lowering(pol config.Policy, path string) bool {
 	for id in ['VL002', 'VL003', 'VL006', 'VL009', 'VL013', 'VL014', 'VL015', 'VL016', 'VL017',
 		'VL018', 'VL019', 'VL020', 'VL021', 'VL022', 'VL023', 'VL024', 'VL025', 'VL026', 'VL027',
 		'VL028', 'VL029', 'VL030', 'VL032', 'VL033', 'VL034', 'VL035', 'VL036', 'VL037', 'VL038',
-		'VL039', 'VL040', 'VL041', 'VL042', 'VL044', 'VL047', 'VL048']! {
+		'VL039', 'VL040', 'VL041', 'VL042', 'VL044', 'VL047', 'VL048', 'VL050', 'VL051', 'VL052',
+		'VL057', 'VL058', 'VL059', 'VL060', 'VL061', 'VL062']! {
 		if pol.effective_severity(id, path) != .off {
 			return true
 		}
@@ -826,7 +834,7 @@ fn needs_memory_lowering(pol config.Policy, path string) bool {
 	return false
 }
 
-fn (mut shard LintShard) lint(root string, v_sources map[string]string, prefs &pref.Preferences, pol config.Policy, prepared bool, float_guards map[string]bool, guarded rules.ComptimeDecls) []config.Finding {
+fn (mut shard LintShard) lint(root string, v_sources map[string]string, prefs &pref.Preferences, pol config.Policy, prepared bool, float_guards map[string]bool, guarded rules.ComptimeDecls, shadowed_vlib map[string]bool) []config.Finding {
 	shard.scope.push()
 	defer { shard.scope.pop() }
 	mut scratch := arena.new(chunk_size: 16 * 1024 * 1024)
@@ -863,10 +871,12 @@ fn (mut shard LintShard) lint(root string, v_sources map[string]string, prefs &p
 			[]config.Finding{}
 		}
 		ffi := rules.check_ffi_rules_with_guards(path, src, a, pol, float_guards)
+		hdr := rules.check_local_c_headers(root, path, src, a, pol)
 		sym := rules.check_file_comptime(rules.ParsedUnit{path, src, a}, pol, guarded)
+		shd := rules.check_vlib_shadowing_with_dirs(path, src, a, pol, shadowed_vlib)
 		flat.end_payload_scope(payload)
 		scratch.pop()
-		for findings in [memory, ffi, sym] {
+		for findings in [memory, ffi, hdr, sym, shd] {
 			for f in findings {
 				owned := retain_finding(scratch, f)
 				out << if isnil(cached.scope) { owned } else { retain_finding(cached.scope, owned) }

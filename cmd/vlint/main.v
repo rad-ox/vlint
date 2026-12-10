@@ -386,6 +386,12 @@ fn (cli CliArgs) target_files() ![]string {
 		cap += count_entries(csv, `,`)
 	}
 	mut paths := []string{cap: cap}
+	mut ok := false
+	defer {
+		if !ok {
+			unsafe { paths.free() }
+		}
+	}
 	append_entries(raw, delimiter, mut paths)!
 	if cli.manifest != '' && paths.len == 0 {
 		return error('VL-E003: --files-from produced no file paths')
@@ -393,6 +399,7 @@ fn (cli CliArgs) target_files() ![]string {
 	for csv in cli.files {
 		append_entries(csv, `,`, mut paths)!
 	}
+	ok = true
 	return paths
 }
 

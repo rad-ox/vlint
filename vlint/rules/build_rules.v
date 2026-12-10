@@ -763,7 +763,7 @@ fn build_assignment(raw string) ?BuildAssignment {
 }
 
 fn build_variable_end(command string, start int) int {
-	if start + 2 >= command.len || command[start] != `$` || command[start + 1] !in [
+	if start < 0 || command.len - start <= 2 || command[start] != `$` || command[start + 1] !in [
 		`(`,
 		`{`,
 	] {
@@ -781,7 +781,7 @@ fn recipe_has_ffp_contract_off(command string, vars map[string]bool) bool {
 	if command.contains('-ffp-contract=off') {
 		return true
 	}
-	for i := 0; i + 2 < command.len; i++ {
+	for i := 0; command.len - i > 2; i++ {
 		end := build_variable_end(command, i)
 		if end >= 0 && vars[unsafe { command.substr_unsafe(i + 2, end) }] {
 			return true

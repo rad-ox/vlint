@@ -377,6 +377,19 @@ from compiler or vlib bugs without changing a rule's category or applicability.
 | `VL047` | `to-wide-buffer-leak` | `correctness` | `high` | `vlint-rules-memory` | `code_invariant` | - |
 | `VL048` | `gc-none-posix-stat-promotion` | `correctness` | `medium` | `vlint-rules-memory` | `compiler_bug` | https://github.com/vlang/v/issues/33522 |
 | `VL049` | `aligned-alloc-portability-hazard` | `portability` | `high` | `vlint-rules-ffi` | `code_invariant` | - |
+| `VL050` | `anon-slice-arg-leak` | `correctness` | `high` | `vlint-rules-memory` | `code_invariant` | - |
+| `VL051` | `owned-alloc-leak-on-error-return` | `correctness` | `high` | `vlint-rules-memory` | `code_invariant` | - |
+| `VL052` | `signed-int-add-bounds-overflow` | `safety` | `high` | `vlint-rules-memory` | `code_invariant` | - |
+| `VL053` | `float-product-sign-check` | `correctness` | `medium` | `vlint-rules-ffi` | `code_invariant` | - |
+| `VL054` | `unchecked-div64-hi` | `safety` | `high` | `vlint-rules-ffi` | `code_invariant` | - |
+| `VL055` | `local-c-header-portability-hazard` | `portability` | `high` | `vlint-rules-ffi` | `code_invariant` | - |
+| `VL056` | `submodule-shadows-vlib` | `portability` | `high` | `vlint-rules-build` | `code_invariant` | - |
+| `VL057` | `generic-fixed-array-memdup` | `correctness` | `high` | `vlint-rules-memory` | `compiler_bug` | - |
+| `VL058` | `iterator-captures-receiver-ref` | `correctness` | `high` | `vlint-rules-memory` | `compiler_bug` | - |
+| `VL059` | `narrow-result-unwrap-with-owned-locals` | `correctness` | `medium` | `vlint-rules-memory` | `compiler_bug` | https://github.com/vlang/v/issues/33658 |
+| `VL060` | `or-block-discard-void-codegen` | `correctness` | `high` | `vlint-rules-memory` | `compiler_bug` | - |
+| `VL061` | `unchecked-vcalloc-alloc` | `safety` | `high` | `vlint-rules-memory` | `code_invariant` | - |
+| `VL062` | `unsigned-ceiling-add-overflow` | `safety` | `high` | `vlint-rules-memory` | `code_invariant` | - |
 
 ## Support and contributions
 

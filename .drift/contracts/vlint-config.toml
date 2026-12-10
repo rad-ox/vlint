@@ -163,6 +163,46 @@ then.exit_code = 0
 then.ok = true
 then.enabled_rules = { contains = ["VL049"] }
 
+[cases.vl050-to-vl056-load-on-gc-none-v053]
+at = ["unit"]
+when.operation = "load-config"
+when.config = "vl050-to-vl056"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.enabled_rules = ["VL050", "VL051", "VL052", "VL053", "VL054", "VL055", "VL056"]
+
+[cases.vl052-to-vl056-load-on-gc-default]
+at = ["unit"]
+when.operation = "load-config"
+when.config = "gc-default-v053"
+when.gc_none = false
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.enabled_rules = { contains = ["VL052", "VL053", "VL054", "VL055", "VL056"] }
+
+[cases.vl057-to-vl062-load-on-gc-none-v053]
+at = ["unit"]
+when.operation = "load-config"
+when.config = "vl057-to-vl062"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.enabled_rules = ["VL057", "VL058", "VL059", "VL060", "VL061", "VL062"]
+
+[cases.vl057-to-vl060-excluded-on-v054]
+at = ["unit"]
+when.operation = "load-config"
+when.config = "vl057-to-vl062"
+when.gc_none = true
+when.v_version = "0.5.4"
+then.exit_code = 0
+then.ok = true
+then.enabled_rules = ["VL061", "VL062"]
+
 [decisions.v-version-policy-default]
 kind = "choice"
 ask = "How should vlint behave when [profile].v_version is omitted from vlint.toml?"
@@ -189,7 +229,7 @@ options.policy-table-overrides = { does = "Catalog + CompilerCaps plus optional 
 options.whole-rule-only = { does = "Gate entire rules on/off by (since, until) only, with no sub-rule compiler fusion checks.", complexity = "1/4", effort_h = 2.0, risk = "2/4", undo = "easy" }
 
 [approval]
-behavior_ref = "dr2b:486ac297859c"
+behavior_ref = "dr2b:0daf1aa2c9bf"
 assurance_ref = "dr2a:9b65d47a615f"
 by = "Lukasz Radkiewicz"
-at = 2026-12-09T19:17:36Z
+at = 2026-12-10T00:23:09Z

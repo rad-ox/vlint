@@ -69,3 +69,20 @@ VL046 = "error" # build-fast-math-strict-fp-conflict
 VL047 = "error" # to-wide-buffer-leak
 VL048 = "warn"  # gc-none-posix-stat-promotion
 VL049 = "error" # aligned-alloc-portability-hazard
+VL050 = "error" # anon-slice-arg-leak
+VL051 = "error" # owned-alloc-leak-on-error-return
+VL052 = "error" # signed-int-add-bounds-overflow
+VL053 = "warn"  # float-product-sign-check
+VL054 = "error" # unchecked-div64-hi
+VL055 = "error" # local-c-header-portability-hazard
+VL056 = "error" # submodule-shadows-vlib
+VL057 = "error" # generic-fixed-array-memdup
+VL058 = "error" # iterator-captures-receiver-ref
+VL059 = "warn"  # narrow-result-unwrap-with-owned-locals
+VL060 = "error" # or-block-discard-void-codegen
+VL061 = "error" # unchecked-vcalloc-alloc
+VL062 = "error" # unsigned-ceiling-add-overflow
+
+[[override]]
+glob = "**/*_test.v"
+rules = { VL050 = "off" }

@@ -217,6 +217,16 @@ fn require_nonempty_contains(mut ctx drift_v.DriftContext, case_id string, key s
 	}
 }
 
+fn require_contains_count(mut ctx drift_v.DriftContext, case_id string, key string, expected int) ! {
+	raw := ctx.then_any(case_id, key)!
+	m := raw.as_map()
+	if c := m['contains'] {
+		if c.as_array().len != expected {
+			return error('contains predicate for ${key} expected ${expected} entries, got ${c.as_array().len}')
+		}
+	}
+}
+
 fn check_policy_observation(mut ctx drift_v.DriftContext, case_id string, obs string) ! {
 	ctx.check_projection(case_id, obs)!
 	if !ctx.in_mutation {
@@ -281,6 +291,12 @@ fn version_fixture_config(name string, version_value string) string {
 			'VL040 = "error"\nVL041 = "error"\nVL042 = "error"\nVL043 = "error"\nVL044 = "error"\nVL045 = "error"\nVL046 = "error"'
 		}
 		'vl047-to-vl049' { 'VL047 = "error"\nVL048 = "warn"\nVL049 = "error"' }
+		'vl050-to-vl056' {
+			'VL050 = "error"\nVL051 = "error"\nVL052 = "error"\nVL053 = "warn"\nVL054 = "error"\nVL055 = "error"\nVL056 = "error"'
+		}
+		'vl057-to-vl062' {
+			'VL057 = "error"\nVL058 = "error"\nVL059 = "warn"\nVL060 = "error"\nVL061 = "error"\nVL062 = "error"'
+		}
 		else { return '' }
 	}
 	return 'version = 1\n[profile]\ngc_none = true\n${version_value}[paths]\ninclude = ["vlint/**/*.v"]\n[rules]\n${rules}\n'
@@ -354,6 +370,56 @@ fn test_vl047_to_vl049_policy_contract() {
 			if !gc_none {
 				require_nonempty_contains(mut ctx, case_id, 'enabled_rules')!
 			}
+		}
+	}) or { panic(err) }
+	assert res == 'passed'
+}
+
+fn test_vl050_to_vl056_policy_contract() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	res := drift_v.run_drift_case(drift_v.RunOptions{
+		contract: 'vlint-config'
+		test:     'vlint.config.config_test#test_vl050_to_vl056_policy_contract'
+		cases:    ['vl050-to-vl056-load-on-gc-none-v053', 'vl052-to-vl056-load-on-gc-default']
+		level:    'unit'
+	}, fn (mut ctx drift_v.DriftContext) ! {
+		for case_id in ['vl050-to-vl056-load-on-gc-none-v053', 'vl052-to-vl056-load-on-gc-default']! {
+			name := ctx.when_str(case_id, 'config')!
+			version := ctx.when_str(case_id, 'v_version')!
+			gc_none := ctx.when_any(case_id, 'gc_none')!.bool()
+			text := if gc_none {
+				version_fixture_with_target(name, version)
+			} else {
+				policy_template(name)!
+			}
+			check_policy_observation(mut ctx, case_id, observe_policy_text(text, ''))!
+			if !gc_none {
+				require_contains_count(mut ctx, case_id, 'enabled_rules', 5)!
+			}
+		}
+	}) or { panic(err) }
+	assert res == 'passed'
+}
+
+fn test_vl057_to_vl062_policy_contract() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	res := drift_v.run_drift_case(drift_v.RunOptions{
+		contract: 'vlint-config'
+		test:     'vlint.config.config_test#test_vl057_to_vl062_policy_contract'
+		cases:    ['vl057-to-vl062-load-on-gc-none-v053', 'vl057-to-vl060-excluded-on-v054']
+		level:    'unit'
+	}, fn (mut ctx drift_v.DriftContext) ! {
+		for case_id in ['vl057-to-vl062-load-on-gc-none-v053', 'vl057-to-vl060-excluded-on-v054']! {
+			name := ctx.when_str(case_id, 'config')!
+			version := ctx.when_str(case_id, 'v_version')!
+			text := version_fixture_with_target(name, version)
+			check_policy_observation(mut ctx, case_id, observe_policy_text(text, ''))!
 		}
 	}) or { panic(err) }
 	assert res == 'passed'
@@ -520,7 +586,7 @@ fn test_rule_catalogue_and_spans() {
 	scratch.push()
 	defer { scratch.pop() }
 	metas := all_rule_meta()
-	assert metas.len == 48
+	assert metas.len == 61
 	assert metas.len == known_rules.len
 	for i, meta in metas {
 		expected := i + if i < 10 { 1 } else { 2 }
@@ -552,14 +618,21 @@ fn test_rule_catalogue_and_spans() {
 
 fn test_rule_catalogue_origin_metadata() {
 	issue := 'https://github.com/vlang/v/issues/33522'
+	issue_33658 := 'https://github.com/vlang/v/issues/33658'
 	for id in known_rules {
 		meta := rule_meta(id) or { panic(err) }
-		assert meta.origin == if id in ['VL020', 'VL048']! {
+		assert meta.origin == if id in ['VL020', 'VL048', 'VL057', 'VL058', 'VL059', 'VL060']! {
 			RuleOrigin.compiler_bug
 		} else {
 			.code_invariant
 		}
-		assert meta.upstream_issue == if id == 'VL048' { issue } else { '' }
+		assert meta.upstream_issue == if id == 'VL048' {
+			issue
+		} else if id == 'VL059' {
+			issue_33658
+		} else {
+			''
+		}
 	}
 
 	table := format_rules_verbose()
@@ -713,7 +786,7 @@ fn test_named_templates_create_valid_explicit_policies() {
 			assert !checked.policy.gc_none
 			assert checked.enabled_rules.len < 10
 		} else {
-			assert checked.policy.rules.len == 48
+			assert checked.policy.rules.len == known_rules.len
 			assert checked.policy.gc_none == (name == 'gc-none-v053')
 			assert (checked.policy.rules['VL002'] == .off) == (name == 'gc-default-v053')
 			assert checked.policy.rules['VL049'] == .error

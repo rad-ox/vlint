@@ -2,6 +2,107 @@ module engine
 
 import vlint.config
 
+fn test_collections_rules_vl057_to_vl062_state_is_reclaimed_between_runs() {
+	policy := config.Policy{
+		gc_none:   true
+		v_version: '0.5.3'
+		v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
+		rules:     {
+			'VL057': config.Severity.error
+			'VL058': config.Severity.error
+			'VL059': config.Severity.warn
+			'VL060': config.Severity.error
+			'VL061': config.Severity.error
+			'VL062': config.Severity.error
+		}
+	}
+	sources := {
+		'collections_probe.v': 'module demo
+struct SmallBox[T] {
+mut:
+	buf [8]T
+}
+struct BoxIter[T] {
+	src &SmallBox[T]
+}
+fn (mut s SmallBox[T]) destroy() {}
+fn (b &SmallBox[T]) iter() BoxIter[T] {
+	return BoxIter[T]{ src: b }
+}
+fn try_flag() !bool { return true }
+fn destroy_error(err IError) { unsafe { err.free() } }
+fn probe(cur u64, delta u64, max u64, n int) !&u8 {
+	mut b := SmallBox[int]{}
+	defer { b.destroy() }
+	ok := try_flag()!
+	assert ok
+	_ = try_flag() or {
+		destroy_error(err)
+		false
+	}
+	if cur + delta > max { return error("full") }
+	p := unsafe { vcalloc(n * 8) }
+	return p
+}
+'
+	}
+	build := map[string]string{}
+	defer {
+		unsafe {
+			policy.rules.free()
+			sources.free()
+			build.free()
+		}
+	}
+	for _ in 0 .. 6 {
+		report := run_on_memory(policy, sources, build, '')
+		defer { release_lifetime_findings(report.findings) }
+		assert report.findings.len == 6
+	}
+}
+
+fn test_kernels_rules_vl050_to_vl056_state_is_reclaimed_between_runs() {
+	policy := config.Policy{
+		gc_none: true
+		rules:   {
+			'VL050': config.Severity.error
+			'VL051': config.Severity.error
+			'VL052': config.Severity.error
+			'VL053': config.Severity.warn
+			'VL054': config.Severity.error
+		}
+	}
+	sources := {
+		'kernels_probe.v': 'module demo
+import math.bits as mbits
+fn sink(xs []u8) int { return xs.len }
+fn step() !int { return 1 }
+fn probe(a f64, b f64, hi u64, lo u64, d u64, buf []u8) ![]f64 {
+	_ = sink([u8(1), 2])
+	mut out := []f64{len: 2}
+	_ = step()!
+	for i := 0; i + 8 <= buf.len; i += 8 {}
+	if a * b > 0.0 {}
+	_, _ = mbits.div_64(hi, lo, d)
+	return out
+}
+'
+	}
+	build := map[string]string{}
+	defer {
+		unsafe {
+			policy.rules.free()
+			sources.free()
+			build.free()
+		}
+	}
+	for _ in 0 .. 6 {
+		report := run_on_memory(policy, sources, build, '')
+		defer { release_lifetime_findings(report.findings) }
+		assert report.findings.len == 5
+	}
+}
+
 fn test_pointer_rule_state_is_reclaimed_between_runs() {
 	policy := config.Policy{
 		gc_none: true

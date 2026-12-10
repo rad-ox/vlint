@@ -209,8 +209,8 @@ pub:
 // rule_applies_to_version reports whether the rule supports the configured target.
 pub fn (p Policy) rule_applies_to_version(rule_id string) bool {
 	affected := rule_version_range(rule_id)
-	if rule_id == 'VL048' {
-		// This advisory requires an explicit pin, not merely possible overlap.
+	if rule_id in ['VL048', 'VL057', 'VL058', 'VL059', 'VL060']! {
+		// Compiler-bug advisories pinned to a specific V release require an explicit pin.
 		return p.v_range == affected
 	}
 	return affected.overlaps(p.v_range)
@@ -498,6 +498,12 @@ fn (mut tp TomlParser) parse_key_part() !string {
 
 fn (mut tp TomlParser) parse_dotted_key() ![]string {
 	mut parts := []string{cap: 3}
+	mut ok := false
+	defer {
+		if !ok {
+			unsafe { parts.free() }
+		}
+	}
 	parts << tp.parse_key_part()!
 	for {
 		tp.skip_ws_only()
@@ -508,6 +514,7 @@ fn (mut tp TomlParser) parse_dotted_key() ![]string {
 		}
 		break
 	}
+	ok = true
 	return parts
 }
 
@@ -527,6 +534,12 @@ fn (mut tp TomlParser) parse_value() !TomlVal {
 	if ch == `[` {
 		tp.pos++
 		mut items := []string{cap: 4}
+		mut ok := false
+		defer {
+			if !ok {
+				unsafe { items.free() }
+			}
+		}
 		for {
 			tp.skip_ws_and_comments_multiline()
 			if tp.pos >= tp.src.len {
@@ -551,6 +564,7 @@ fn (mut tp TomlParser) parse_value() !TomlVal {
 			}
 			return error('VL-E003: malformed vlint.toml: expected comma or ] in array')
 		}
+		ok = true
 		return TomlVal{
 			kind: 4
 			sarr: items
@@ -711,6 +725,9 @@ fn parse_policy_impl(text string, strict bool) !Policy {
 	mut has_rules := false
 	mut rules_raw := map[string]string{}
 	mut raw_overrides := []TomlRawOverride{cap: 4}
+	defer {
+		unsafe { raw_overrides.free() }
+	}
 
 	for {
 		tp.skip_ws_and_comments_multiline()
@@ -944,6 +961,12 @@ fn parse_policy_impl(text string, strict bool) !Policy {
 		return error('VL-E003: [paths].include must not be empty')
 	}
 	mut include := []string{cap: include_raw.len}
+	mut include_ok := false
+	defer {
+		if !include_ok {
+			unsafe { (&array(&include)).free() }
+		}
+	}
 	for item in include_raw {
 		if item.len > 0 {
 			include << item
@@ -965,6 +988,12 @@ fn parse_policy_impl(text string, strict bool) !Policy {
 	}
 
 	mut overrides := []PathOverride{cap: raw_overrides.len}
+	mut overrides_ok := false
+	defer {
+		if !overrides_ok {
+			unsafe { overrides.free() }
+		}
+	}
 	for entry in raw_overrides {
 		if !entry.has_glob {
 			return error('VL-E003: [[override]] entry missing required "glob"')
@@ -988,6 +1017,8 @@ fn parse_policy_impl(text string, strict bool) !Policy {
 			rules: ov_rules
 		}
 	}
+	include_ok = true
+	overrides_ok = true
 
 	return Policy{
 		version:                  version

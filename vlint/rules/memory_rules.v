@@ -65,6 +65,8 @@ fn check_memory_tree(file_path string, src string, tree &MemFlatTree, pol config
 	mc.walk_stmts(tree.root.stmts)
 	check_lifetime_rules(tree, mut mc)
 	check_hardware_rules(tree, mut mc)
+	check_kernels_memory_rules(tree, mut mc)
+	check_collections_memory_rules(tree, mut mc)
 	unsafe {
 		mc.findings.flags.clear(.noslices)
 		mc.no_cap_decl_depth.free()
@@ -2509,7 +2511,7 @@ fn (mut c ScopedAllocChecker) visit_call(expr &MemFlatNode, root int, compare bo
 			c.report(2, expr.pos,
 				'temporary string range allocates for a probe; use index_after or a bounded byte scan (s, start, end), and never let substr_unsafe escape')
 		}
-		if !launched && c.severity[3] != .off && c.loops.len >= root + 2
+		if !launched && c.severity[3] != .off && c.loops.len - root >= 2
 			&& c.loops.last().independent && c.stable_call(expr, root, true, 24) {
 			c.report(3, expr.pos,
 				'allocating transform repeats across an outer loop; hoist it by precomputing once per inner element')
@@ -2789,6 +2791,14 @@ fn expr_frees_or_panics_err(expr &MemFlatNode) bool {
 			}
 			if !expr.is_method && (expr.name == 'panic' || expr.name == 'exit') {
 				return true
+			}
+			if expr.name == 'destroy_error' || expr.name.ends_with('.destroy_error') {
+				for a in expr.args {
+					aexpr := if !isnil(a.expr) { a.expr } else { a }
+					if expr_uses_ident(aexpr, 'err') {
+						return true
+					}
+				}
 			}
 		}
 		else {}

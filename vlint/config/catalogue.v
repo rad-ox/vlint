@@ -175,12 +175,62 @@ const rule_catalogue = [
 	describe_rule('VL049', 'aligned-alloc-portability-hazard', 'ffi', 'portability', 'high', false,
 		'all', 'A C11 aligned allocation has a non-multiple size or uses the wrong deallocator.',
 		'Round the C11 size up with overflow checking and pair each allocator with its matching free.'),
+	describe_rule('VL050', 'anon-slice-arg-leak', 'memory', 'correctness', 'high', true, 'all',
+		'An anonymous slice literal or .bytes() argument allocates on the heap and leaks under -gc none.',
+		'Bind the slice to a local variable and free it via defer or use a stack-allocated fixed array.'),
+	describe_rule('VL051', 'owned-alloc-leak-on-error-return', 'memory', 'correctness', 'high',
+		true, 'all', 'An owned local allocation lacks rollback cleanup before a fallible !/? propagation under -gc none.',
+		'Add a rollback defer (e.g. defer { if !ok { unsafe { buf.free() } } }) before propagating errors.'),
+	describe_rule('VL052', 'signed-int-add-bounds-overflow', 'memory', 'safety', 'high', false,
+		'all', 'Signed integer addition (i + K <= len) in a bounds check can overflow near max_int.',
+		'Rewrite the bounds check against remaining length (len - i >= K or len - i < K).'),
+	describe_rule('VL053', 'float-product-sign-check', 'ffi', 'correctness', 'medium', false, 'all',
+		'Multiplying two floats to check sign can underflow to 0.0 or overflow to Inf.', 'Compare the signs of the two operands directly after handling exact zero.'),
+	describe_rule('VL054', 'unchecked-div64-hi', 'ffi', 'safety', 'high', false, 'all',
+		'math.bits.div_64(hi, lo, y) panics with hardware #DE when hi >= y.', 'Prove hi < y (via modulo or an explicit guard) before calling div_64.'),
+	describe_rule('VL055', 'local-c-header-portability-hazard', 'ffi', 'portability', 'high',
+		false, 'all', 'An included local C header uses unguarded ISA intrinsics or Win32 Vista+/Win7+ APIs unsupported by bundled tcc.',
+		'Guard ISA includes by target architecture and guard Win32 Vista+/Win7+ APIs with !defined(__TINYC__) and _WIN32_WINNT.'),
+	describe_rule('VL056', 'submodule-shadows-vlib', 'build', 'portability', 'high', false, 'all',
+		'A bare import is shadowed by a top-level submodule directory matching a vlib module name.',
+		'Rename the colliding local submodule directory or qualify imports to avoid shadowing vlib.'),
+	RuleMeta{
+		...describe_rule('VL057', 'generic-fixed-array-memdup', 'memory', 'correctness', 'high',
+			true, '0.5.3', 'A generic struct with a fixed-size array field and mut methods heap-promotes stack locals via memdup under V 0.5.3 -gc none.',
+			'Replace the fixed-size array field with explicit scalar fields or explicit heap backing storage.')
+		origin: .compiler_bug
+	},
+	RuleMeta{
+		...describe_rule('VL058', 'iterator-captures-receiver-ref', 'memory', 'correctness',
+			'high', true, '0.5.3', 'A method returning a struct literal that captures its &Container receiver heap-promotes stack containers via memdup under V 0.5.3 -gc none.',
+			'Capture the internal backing pointer and metadata fields rather than &Container.')
+		origin: .compiler_bug
+	},
+	RuleMeta{
+		...describe_rule('VL059', 'narrow-result-unwrap-with-owned-locals', 'memory', 'correctness',
+			'medium', true, '0.5.3', 'Unwrapping a narrow-scalar Result (!) alongside stack-owned deferred resources can trigger V 0.5.3 memdup heap-promotion leaks.',
+			'Isolate narrow-scalar Result checks in a helper function taking mut &T or &T.')
+		origin:         .compiler_bug
+		upstream_issue: 'https://github.com/vlang/v/issues/33658'
+	},
+	RuleMeta{
+		...describe_rule('VL060', 'or-block-discard-void-codegen', 'memory', 'correctness', 'high',
+			false, '0.5.3', 'Blank-discard `_ = call() or { ... }` with a non-diverging or-block can emit invalid C under V 0.5.3 GCC combined-test builds.',
+			'Rewrite as `if _ := call() {} else { ... }` or diverge from the or-block.')
+		origin: .compiler_bug
+	},
+	describe_rule('VL061', 'unchecked-vcalloc-alloc', 'memory', 'safety', 'high', true, 'all',
+		'vcalloc/vcalloc_noscan uses an unchecked size multiplication or omits a nil check under -gc none.',
+		'Validate the byte product in u64 against max_int and check the returned pointer against nil.'),
+	describe_rule('VL062', 'unsigned-ceiling-add-overflow', 'memory', 'safety', 'high', false,
+		'all', 'Adding two non-constant unsigned integers inside a ceiling comparison (a + b > max) can wrap around.',
+		'Validate b <= max and compare remaining headroom (a > max - b) instead.'),
 ]!
 
 pub const known_rules = catalogue_rule_ids()
 
-fn catalogue_rule_ids() [48]string {
-	mut ids := [48]string{}
+fn catalogue_rule_ids() [61]string {
+	mut ids := [61]string{}
 	for i, meta in rule_catalogue {
 		ids[i] = meta.id
 	}
@@ -343,7 +393,7 @@ pub fn policy_template(name string) !string {
 		severity := if name != 'gc-none-v053' && meta.gc_none_only {
 			'off'
 		} else if meta.id in ['VL015', 'VL018', 'VL019', 'VL021', 'VL022', 'VL023', 'VL024', 'VL025',
-			'VL026', 'VL029', 'VL030', 'VL035', 'VL036', 'VL039', 'VL048']! {
+			'VL026', 'VL029', 'VL030', 'VL035', 'VL036', 'VL039', 'VL048', 'VL053', 'VL059']! {
 			'warn'
 		} else {
 			'error'

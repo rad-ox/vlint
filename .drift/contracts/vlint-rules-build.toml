@@ -91,8 +91,25 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.vl056-flags-bare-import-shadowed-by-root-dir]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "vl056_bad"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["VL056"] }
+then.diagnostic_count = 2
+
+[cases.vl056-allows-qualified-and-unshadowed-imports]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "vl056_good"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
 [approval]
-behavior_ref = "dr2b:85735d242fbb"
+behavior_ref = "dr2b:b38c03d660d8"
 assurance_ref = "dr2a:953d6f8a0ca9"
 by = "Lukasz Radkiewicz"
-at = 2026-12-08T09:46:26Z
+at = 2026-12-10T00:23:09Z
