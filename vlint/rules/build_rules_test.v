@@ -20,15 +20,15 @@ fn parse_build_fixture(path string, src string) &flat.FlatAst {
 
 fn build_policy() config.Policy {
 	return config.Policy{
-		version:     1
+		version:     2
 		gc_none:     true
 		include:     ['**/*.v']
 		build_files: ['Makefile']
 		rules:       {
-			'VL008': config.Severity.error
-			'VL010': config.Severity.error
-			'VL012': config.Severity.error
-			'VL046': config.Severity.error
+			'build-comptime-guard-mismatch': config.Severity.error
+			'build-vet-stdout-unchecked':    config.Severity.error
+			'build-prod-fp-contract-hazard': config.Severity.error
+			'build-fast-math-fp-conflict':   config.Severity.error
 		}
 	}
 }
@@ -76,7 +76,7 @@ fn check_build_observation(mut ctx drift_v.DriftContext, case_id string, finding
 	}
 }
 
-fn run_vl008_case(case_id string, test_name string, check_contains bool) {
+fn run_build_comptime_case(case_id string, test_name string, check_contains bool) {
 	res := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'vlint-rules-build'
 		test:     'vlint.rules.build_rules_test#${test_name}'
@@ -86,17 +86,17 @@ fn run_vl008_case(case_id string, test_name string, check_contains bool) {
 		src_name := ctx.when_str(case_id, 'source')!
 		enterprise_decl := 'module demo\n@[if enterprise_mode]\nfn enterprise_only() int { return 42 }\n'
 		decl_src, caller_src := match src_name {
-			'vl008_bad_pair' {
+			'build-comptime-guard-mismatch_bad_pair' {
 				enterprise_decl, 'module demo\nfn entry() int {\n\treturn enterprise_only()\n}\n'
 			}
-			'vl008_good_pair' {
+			'build-comptime-guard-mismatch_good_pair' {
 				enterprise_decl, 'module demo\nfn entry() int {\n\t\$if enterprise_mode ? {\n\t\treturn enterprise_only()\n\t}\n\treturn 0\n}\n'
 			}
-			'vl008_void_at_if_good_pair' {
+			'build-comptime-guard-mismatch_void_at_if_good_pair' {
 				'module demo\n@[if debug_trace ?]\nfn trace(msg string) {}\n', "module demo\nfn entry() { trace('ok') }\n"
 			}
 			else {
-				return error('unknown VL008 source: ${src_name}')
+				return error('unknown comptime guard fixture: ${src_name}')
 			}
 		}
 		units := [
@@ -120,28 +120,28 @@ fn run_vl008_case(case_id string, test_name string, check_contains bool) {
 	assert res == 'passed'
 }
 
-fn build_file_fixture(name string) string {
+fn build_file_fixture(name string) !string {
 	return match name {
-		'Makefile.vl010_bad' {
+		'Makefile.build-vet-stdout-unchecked_bad' {
 			'export V_C_ERROR_BUG_REPORT_DISABLED := 1\nvet:\n\tv vet src\n'
 		}
-		'Makefile.vl010_good' {
+		'Makefile.build-vet-stdout-unchecked_good' {
 			'export V_C_ERROR_BUG_REPORT_DISABLED := 1\nvet:\n\t@out=\$\$(v vet src 2>&1); test -z "\$\$out"\n'
 		}
-		'Makefile.vl012_bad' {
+		'Makefile.build-prod-fp-contract-hazard_bad' {
 			'export V_C_ERROR_BUG_REPORT_DISABLED := 1\nrelease:\n\tv -prod -gc none -o app cmd/app\n'
 		}
-		'Makefile.vl012_good' {
+		'Makefile.build-prod-fp-contract-hazard_good' {
 			'export V_C_ERROR_BUG_REPORT_DISABLED := 1\nrelease:\n\tv -prod -cflags -ffp-contract=off -gc none -o app cmd/app\n'
 		}
-		'Makefile.vl046_bad' {
+		'Makefile.build-fast-math-fp-conflict_bad' {
 			'release:\n\tv -prod -cflags "-ffp-contract=off -ffast-math" -gc none -o app cmd/app\n'
 		}
-		'Makefile.vl046_good' {
+		'Makefile.build-fast-math-fp-conflict_good' {
 			'release:\n\tv -prod -cflags -ffp-contract=off -gc none -o app cmd/app\n'
 		}
 		else {
-			''
+			return error('unknown build file fixture: ${name}')
 		}
 	}
 }
@@ -154,7 +154,7 @@ fn run_build_file_case(case_id string, test_name string, check_contains bool) {
 		level:    'unit'
 	}, fn [case_id, check_contains] (mut ctx drift_v.DriftContext) ! {
 		src_name := ctx.when_str(case_id, 'source')!
-		content := build_file_fixture(src_name)
+		content := build_file_fixture(src_name)!
 		findings := check_build_file('Makefile', content, build_policy())
 		check_build_observation(mut ctx, case_id, findings)!
 		if check_contains {
@@ -164,52 +164,52 @@ fn run_build_file_case(case_id string, test_name string, check_contains bool) {
 	assert res == 'passed'
 }
 
-fn test_vl008_flags_asymmetric_comptime_call() {
-	run_vl008_case('vl008-flags-asymmetric-comptime-call',
-		'test_vl008_flags_asymmetric_comptime_call', true)
+fn test_build_comptime_flags_asymmetric_call() {
+	run_build_comptime_case('build-comptime-guard-mismatch-flags-asymmetric-comptime-call',
+		'test_build_comptime_flags_asymmetric_call', true)
 }
 
-fn test_vl008_allows_symmetric_comptime_call() {
-	run_vl008_case('vl008-allows-symmetric-comptime-call',
-		'test_vl008_allows_symmetric_comptime_call', false)
+fn test_build_comptime_allows_symmetric_call() {
+	run_build_comptime_case('build-comptime-guard-mismatch-allows-symmetric-comptime-call',
+		'test_build_comptime_allows_symmetric_call', false)
 }
 
-fn test_vl008_allows_void_at_if_elided_call() {
-	run_vl008_case('vl008-allows-void-at-if-elided-call',
-		'test_vl008_allows_void_at_if_elided_call', false)
+fn test_build_comptime_allows_void_at_if_elided_call() {
+	run_build_comptime_case('build-comptime-guard-mismatch-allows-void-at-if-elided-call',
+		'test_build_comptime_allows_void_at_if_elided_call', false)
 }
 
-fn test_vl010_flags_v_vet_relying_on_exit_code() {
-	run_build_file_case('vl010-flags-v-vet-relying-on-exit-code',
-		'test_vl010_flags_v_vet_relying_on_exit_code', true)
+fn test_build_vet_flags_relying_on_exit_code() {
+	run_build_file_case('build-vet-stdout-unchecked-flags-v-vet-relying-on-exit-code',
+		'test_build_vet_flags_relying_on_exit_code', true)
 }
 
-fn test_vl010_allows_v_vet_with_stdout_check() {
-	run_build_file_case('vl010-allows-v-vet-with-stdout-check',
-		'test_vl010_allows_v_vet_with_stdout_check', false)
+fn test_build_vet_allows_stdout_check() {
+	run_build_file_case('build-vet-stdout-unchecked-allows-v-vet-with-stdout-check',
+		'test_build_vet_allows_stdout_check', false)
 }
 
-fn test_vl012_flags_prod_build_without_ffp_contract_off() {
-	run_build_file_case('vl012-flags-prod-build-without-ffp-contract-off',
-		'test_vl012_flags_prod_build_without_ffp_contract_off', true)
+fn test_build_prod_fp_flags_missing_ffp_contract_off() {
+	run_build_file_case('build-prod-fp-contract-hazard-flags-prod-build-without-ffp-contract-off',
+		'test_build_prod_fp_flags_missing_ffp_contract_off', true)
 }
 
-fn test_vl012_allows_prod_build_with_ffp_contract_off() {
-	run_build_file_case('vl012-allows-prod-build-with-ffp-contract-off',
-		'test_vl012_allows_prod_build_with_ffp_contract_off', false)
+fn test_build_prod_fp_allows_ffp_contract_off() {
+	run_build_file_case('build-prod-fp-contract-hazard-allows-prod-build-with-ffp-contract-off',
+		'test_build_prod_fp_allows_ffp_contract_off', false)
 }
 
-fn test_vl046_flags_fast_math_in_build_recipe() {
-	run_build_file_case('vl046-flags-fast-math-in-build-recipe',
-		'test_vl046_flags_fast_math_in_build_recipe', true)
+fn test_build_fast_math_flags_build_recipe() {
+	run_build_file_case('build-fast-math-fp-conflict-flags-fast-math-in-build-recipe',
+		'test_build_fast_math_flags_build_recipe', true)
 }
 
-fn test_vl046_allows_strict_fp_prod_recipe() {
-	run_build_file_case('vl046-allows-strict-fp-prod-recipe',
-		'test_vl046_allows_strict_fp_prod_recipe', false)
+fn test_build_fast_math_allows_strict_fp_prod_recipe() {
+	run_build_file_case('build-fast-math-fp-conflict-allows-strict-fp-prod-recipe',
+		'test_build_fast_math_allows_strict_fp_prod_recipe', false)
 }
 
-fn test_vl008_nested_and_compound_guards() {
+fn test_build_comptime_nested_and_compound_guards() {
 	src := 'module demo
 \$if feature ? {
 	fn optional_fn() {}
@@ -230,7 +230,7 @@ fn calls() {
 	assert findings.map(it.line) == [9, 10]
 }
 
-fn test_vl008_void_functions_still_require_their_enclosing_guard() {
+fn test_build_comptime_void_functions_still_require_their_enclosing_guard() {
 	mut scratch := arena.new()
 	defer { scratch.free() }
 	scratch.push()
@@ -255,15 +255,15 @@ fn calls() {
 	assert findings.map(it.line) == [9, 10]
 }
 
-fn test_vl010_vet_redirection_alone_does_not_check_output() {
+fn test_build_vet_redirection_alone_does_not_check_output() {
 	src := 'vet:\n\t"$(V)" vet src 2>&1\n'
 	findings := check_build_file('Makefile', src, build_policy())
 	assert findings.len == 1
-	assert findings[0].rule_id == 'VL010'
+	assert findings[0].rule_id == 'build-vet-stdout-unchecked'
 	assert findings[0].message.contains('combined output')
 }
 
-fn test_vl008_resolves_c_functions_methods_and_import_aliases_separately() {
+fn test_build_comptime_resolves_c_functions_methods_and_import_aliases_separately() {
 	mut scratch := arena.new()
 	defer { scratch.free() }
 	scratch.push()
@@ -303,7 +303,7 @@ fn use(d storage.DB) {
 	assert findings[3].file == 'caller.v' && findings[3].line == 13
 }
 
-fn test_vl008_fallback_is_scoped_and_can_come_from_another_file() {
+fn test_build_comptime_fallback_is_scoped_and_can_come_from_another_file() {
 	mut scratch := arena.new()
 	defer { scratch.free() }
 	scratch.push()
@@ -337,7 +337,7 @@ fn optional_only() {}
 	assert findings[0].line == 12
 }
 
-fn test_vl008_proves_spaced_negation_and_preserves_nested_else_polarity() {
+fn test_build_comptime_proves_spaced_negation_and_preserves_nested_else_polarity() {
 	mut scratch := arena.new()
 	defer { scratch.free() }
 	scratch.push()
@@ -368,7 +368,7 @@ fn calls() {
 	assert findings.map(it.line) == [14, 17, 18]
 }
 
-fn test_vl008_complementary_nested_branches_still_require_the_outer_guard() {
+fn test_build_comptime_complementary_nested_branches_still_require_the_outer_guard() {
 	mut scratch := arena.new()
 	defer { scratch.free() }
 	scratch.push()
@@ -388,7 +388,7 @@ fn calls() {
 	assert findings.map(it.line) == [7]
 }
 
-fn test_vl012_ffp_contract_off_does_not_escape_recipe_scope() {
+fn test_build_prod_fp_ffp_contract_off_does_not_escape_recipe_scope() {
 	mut scratch := arena.new()
 	defer { scratch.free() }
 	scratch.push()
@@ -396,7 +396,7 @@ fn test_vl012_ffp_contract_off_does_not_escape_recipe_scope() {
 	src := 'good:\n\tv -prod \\\n\t  -cflags -ffp-contract=off .\nbad:\n\tv -prod .\n'
 	findings := check_build_file('Makefile', src, build_policy())
 	assert findings.len == 1
-	assert findings[0].rule_id == 'VL012' && findings[0].line == 5
+	assert findings[0].rule_id == 'build-prod-fp-contract-hazard' && findings[0].line == 5
 	for global in ['CFLAGS += -ffp-contract=off\n', 'VFLAGS := -cflags -ffp-contract=off\n']! {
 		assert check_build_file('Makefile', global + src, build_policy()).len == 0
 	}
@@ -404,7 +404,7 @@ fn test_vl012_ffp_contract_off_does_not_escape_recipe_scope() {
 	assert check_build_file('Makefile', scoped, build_policy()).map(it.line) == [5]
 }
 
-fn test_vl046_global_and_recipe_scoped_flags() {
+fn test_build_fast_math_global_and_recipe_scoped_flags() {
 	mut scratch := arena.new()
 	defer { scratch.free() }
 	scratch.push()
@@ -416,7 +416,7 @@ fn test_vl046_global_and_recipe_scoped_flags() {
 	]! {
 		findings := check_build_file('Makefile', global, build_policy())
 		assert findings.len == 1
-		assert findings[0].rule_id == 'VL046' && findings[0].line == 3
+		assert findings[0].rule_id == 'build-fast-math-fp-conflict' && findings[0].line == 3
 	}
 	scoped := 'FAST_FLAGS := -cflags -ffast-math\nfast:\n\tv \$(FAST_FLAGS) .\nstrict:\n\tv .\n'
 	assert check_build_file('Makefile', scoped, build_policy()).map(it.line) == [3]
@@ -424,10 +424,11 @@ fn test_vl046_global_and_recipe_scoped_flags() {
 	assert check_build_file('Makefile', target, build_policy()).map(it.line) == [3]
 }
 
-fn test_vl046_compiler_flag_order() {
+fn test_build_fast_math_compiler_flag_order() {
 	policy := config.Policy{
-		rules: {
-			'VL046': config.Severity.error
+		version: 2
+		rules:   {
+			'build-fast-math-fp-conflict': config.Severity.error
 		}
 	}
 	src := 'FLAGS = -ffast-math\nFLAGS += -fno-fast-math\nbuild:\n\tv -cflags "-ffast-math -fno-fast-math" .\n\tcc -ffinite-math-only -fno-finite-math-only -c app.c\n\tv \$(FLAGS) .\n\tv -cflags -ffast-math -cflags -ffp-contract=off .\n\tcc -fno-fast-math -Ofast -c app.c\n\tcl /fp:fast app.c\n\tcc -fast-math -c app.c\n\tcc \\\n\t\t-ffinite-math-only -c app.c\nfast: FLAGS += -ffast-math\nfast:\n\tv \$(FLAGS) .\n'
@@ -444,63 +445,15 @@ fn test_vl046_compiler_flag_order() {
 	expected := [7, 8, 9, 10, 11, 15]!
 	assert findings.len == expected.len
 	for i, line in expected {
-		assert findings[i].rule_id == 'VL046' && findings[i].line == line
+		assert findings[i].rule_id == 'build-fast-math-fp-conflict' && findings[i].line == line
 	}
 }
 
-fn test_vl046_ignores_comments_substrings_and_non_build_commands() {
+fn test_build_fast_math_ignores_comments_substrings_and_non_build_commands() {
 	mut scratch := arena.new()
 	defer { scratch.free() }
 	scratch.push()
 	defer { scratch.pop() }
 	src := '# do not use -ffast-math\nCFLAGS = -O2 # do not use -Ofast\nbuild:\n\t# do not use -ffast-math\n\tv . # do not use -ffast-math\n\tcc -Dfoo=-ffast-math -o /tmp/-fast-math -Ofast-not-a-flag app.c\n\t@echo -ffast-math\n\tv version && echo -ffast-math\n'
 	assert check_build_file('Makefile', src, build_policy()).len == 0
-}
-
-fn run_vl056_case(case_id string, test_name string, check_contains bool) {
-	mut scratch := arena.new()
-	defer { scratch.free() }
-	scratch.push()
-	defer { scratch.pop() }
-	res := drift_v.run_drift_case(drift_v.RunOptions{
-		contract: 'vlint-rules-build'
-		test:     'vlint.rules.build_rules_test#${test_name}'
-		cases:    [case_id]
-		level:    'unit'
-	}, fn [case_id, check_contains] (mut ctx drift_v.DriftContext) ! {
-		src_name := ctx.when_str(case_id, 'source')!
-		src := if src_name == 'vl056_bad' {
-			'module demo\nimport math\nimport math.bits as mbits\nimport kernels.bytes as kbytes\nfn ok() {}\n'
-		} else {
-			'module demo\nimport kernels.arith\nimport kernels.bytes as kbytes\nimport time\nfn ok() {}\n'
-		}
-		shadowed := {
-			'math':  true
-			'bytes': true
-		}
-		pol := config.Policy{
-			version: 1
-			include: ['**/*.v']
-			rules:   {
-				'VL056': config.Severity.error
-			}
-		}
-		findings := check_vlib_shadowing_with_dirs('demo.v', src, parse_build_fixture('demo.v', src),
-			pol, shadowed)
-		check_build_observation(mut ctx, case_id, findings)!
-		if check_contains {
-			build_require_nonempty_contains(mut ctx, case_id, 'rule_ids')!
-		}
-	}) or { panic(err) }
-	assert res == 'passed'
-}
-
-fn test_vl056_flags_bare_import_shadowed_by_root_dir() {
-	run_vl056_case('vl056-flags-bare-import-shadowed-by-root-dir',
-		'test_vl056_flags_bare_import_shadowed_by_root_dir', true)
-}
-
-fn test_vl056_allows_qualified_and_unshadowed_imports() {
-	run_vl056_case('vl056-allows-qualified-and-unshadowed-imports',
-		'test_vl056_allows_qualified_and_unshadowed_imports', false)
 }

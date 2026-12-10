@@ -1,0 +1,43 @@
+module config
+
+const memory_collections_family = FamilyInfo{'memory', 'memory_collections', 'vlint-rules-memory-collections'}
+
+const memory_collections_catalogue = [
+	RuleMeta{
+		...describe_rule('mem-generic-fixed-array-leak', memory_collections_family, 'correctness', 'high',
+			true, '0.5.3', 'A generic struct with a fixed-size array field and mut methods heap-promotes stack locals via memdup under V 0.5.3 -gc none.',
+			'Replace the fixed-size array field with explicit scalar fields or explicit heap backing storage.')
+		exact_version_pin: true
+		origin:            .compiler_bug
+		upstream_issue:    'https://github.com/vlang/v/issues/33697'
+	},
+	RuleMeta{
+		...describe_rule('mem-iterator-receiver-leak', memory_collections_family, 'correctness',
+			'medium', true, 'all', 'A method returning a struct literal that captures its &Container receiver risks heap escape or dangling references under -gc none.',
+			'Capture the internal backing pointer and metadata fields rather than &Container.')
+		template_severity: .warn
+	},
+	RuleMeta{
+		...describe_rule('mem-narrow-result-leak', memory_collections_family, 'correctness',
+			'medium', true, '0.5.3', 'Unwrapping a narrow-scalar Result (!) alongside stack-owned deferred resources can trigger V 0.5.3 memdup heap-promotion leaks.',
+			'Isolate narrow-scalar Result checks in a helper function taking mut &T or &T.')
+		exact_version_pin: true
+		template_severity: .warn
+		origin:            .compiler_bug
+		upstream_issue:    'https://github.com/vlang/v/issues/33658'
+	},
+	RuleMeta{
+		...describe_rule('mem-or-discard-codegen-bug', memory_collections_family, 'correctness', 'high',
+			false, '0.5.3', 'Blank-discard `_ = call() or { ... }` with a non-diverging or-block can lower as multi-return and emit invalid C under V 0.5.3 GCC when an unrelated same-named method returns a tuple.',
+			'Rewrite as `if _ := call() {} else { ... }` or diverge from the or-block.')
+		exact_version_pin: true
+		origin:            .compiler_bug
+		upstream_issue:    'https://github.com/vlang/v/issues/33698'
+	},
+	describe_rule('mem-vcalloc-unchecked', memory_collections_family, 'safety', 'high', true, 'all',
+		'vcalloc/vcalloc_noscan uses an unchecked size multiplication or omits a nil check under -gc none.',
+		'Validate the byte product in u64 against max_int and check the returned pointer against nil.'),
+	describe_rule('mem-unsigned-add-overflow', memory_collections_family, 'safety', 'high', false,
+		'all', 'Adding two non-constant unsigned integers inside a ceiling comparison (a + b > max) can wrap around.',
+		'Validate b <= max and compare remaining headroom (a > max - b) instead.'),
+]!

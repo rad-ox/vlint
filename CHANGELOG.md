@@ -4,14 +4,23 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
-- Add `VL047` for leaked `string.to_wide()` buffers and free both buffers in the Windows baseline rename.
-- Add opt-in `VL048` for the libc `stat`/`lstat` heap promotion in V 0.5.3 under `-gc none`.
+- **Breaking: anti-collision rule overhaul.** Policy now requires `version = 2`
+  and `vlint init` emits category tables `[rules.build]`, `[rules.ffi]`, and
+  `[rules.memory]`. All 61 rules in the `VL001`–`VL062` range now have
+  machine-enforced semantic IDs of the form
+  `<category>-<subject>[-<qualifier>]-<defect>`. Update policies, overrides,
+  inline suppressions, and baselines; legacy IDs are not aliases.
+- Partition catalogue entries, tests, and DRIFT contracts by rule family.
+  Engine rule dispatch and preparation now use rule metadata, so adding a rule
+  to an existing family does not require changes to shared dispatch code.
+- Add `mem-to-wide-buf-leak` for leaked `string.to_wide()` buffers and free both buffers in the Windows baseline rename.
+- Add opt-in `mem-posix-stat-leak` for the libc `stat`/`lstat` heap promotion in V 0.5.3 under `-gc none`.
 - Use explicitly owned libc stat buffers when classifying linter inputs under the pinned compiler.
-- Add `VL049` for C11 aligned size and allocator/deallocator mismatches; extend `VL043` to check `_aligned_malloc` alignment.
-- Add `VL050` (`anon-slice-arg-leak`), `VL051` (`owned-alloc-leak-on-error-return`), and `VL052` (`signed-int-add-bounds-overflow`) under memory rules, and add rollback `defer` cleanup in `cmd/vlint/main.v` and `vlint/config/config.v` plus remaining-length bounds in `vlint/rules/build_rules.v`.
-- Add `VL053` (`float-product-sign-check`), `VL054` (`unchecked-div64-hi`), and `VL055` (`local-c-header-portability-hazard` for unguarded ISA intrinsics and Win32 Vista+/Win7+ APIs unsupported by bundled `tcc`) under FFI rules.
-- Add `VL056` (`submodule-shadows-vlib`) under build rules to flag bare `vlib` imports shadowed by top-level submodule directories.
-- Add `VL057` (`generic-fixed-array-memdup`, `vlang/v#33697`), `VL058` (`iterator-captures-receiver-ref`), `VL059` (`narrow-result-unwrap-with-owned-locals`, `vlang/v#33658`), `VL060` (`or-block-discard-void-codegen`, `vlang/v#33698`), `VL061` (`unchecked-vcalloc-alloc`), and `VL062` (`unsigned-ceiling-add-overflow`) under memory rules, and recognize `destroy_error(err)` as valid `IError` disposal in `VL006`.
+- Add `ffi-aligned-alloc-hazard` for C11 aligned size and allocator/deallocator mismatches; extend `ffi-const-align-abi` to check `_aligned_malloc` alignment.
+- Add `mem-anon-slice-arg-leak`, `mem-error-return-leak`, and `mem-signed-add-overflow`, and add rollback `defer` cleanup in `cmd/vlint/main.v` and `vlint/config/config.v` plus remaining-length bounds in `vlint/rules/build_rules.v`.
+- Add `ffi-float-product-sign-bug`, `ffi-div64-hi-unchecked`, and `ffi-local-header-hazard` (for unguarded ISA intrinsics and Win32 Vista+/Win7+ APIs unsupported by bundled `tcc`).
+- Add `build-submodule-vlib-conflict` to flag bare `vlib` imports shadowed by top-level submodule directories.
+- Add `mem-generic-fixed-array-leak` (`vlang/v#33697`), `mem-iterator-receiver-leak`, `mem-narrow-result-leak` (`vlang/v#33658`), `mem-or-discard-codegen-bug` (`vlang/v#33698`), `mem-vcalloc-unchecked`, and `mem-unsigned-add-overflow`, and recognize `destroy_error(err)` as valid `IError` disposal in `mem-or-err-leak`.
 
 ## 0.2.1 — 2026-12-08
 

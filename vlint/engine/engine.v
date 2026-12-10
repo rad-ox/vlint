@@ -625,7 +625,7 @@ fn lint_v_files(root string, paths []string, sources map[string]string, prefs &p
 		if !prove_storage && rules.needs_storage_prepare(pol, path) {
 			prove_storage = true
 		}
-		if check_comptime && !prove_comptime && pol.effective_severity('VL008', path) != .off {
+		if check_comptime && !prove_comptime && pol.any_rule_needs_comptime_for(path) {
 			prove_comptime = true
 		}
 		cache_bytes += sources[path].len
@@ -648,7 +648,11 @@ fn lint_v_files(root string, paths []string, sources map[string]string, prefs &p
 
 	mut float_guards := map[string]bool{}
 	mut guarded := rules.ComptimeDecls{}
-	shadowed_vlib := rules.collect_shadowed_vlib_dirs(root)
+	shadowed_vlib := if pol.any_rule_needs_vlib_shadowing() {
+		rules.collect_shadowed_vlib_dirs(root)
+	} else {
+		map[string]bool{}
+	}
 	defer {
 		guarded.free()
 		unsafe { shadowed_vlib.free() }
@@ -821,19 +825,6 @@ fn (mut shard LintShard) prepare(root string, v_sources map[string]string, prefs
 	}
 }
 
-fn needs_memory_lowering(pol config.Policy, path string) bool {
-	for id in ['VL002', 'VL003', 'VL006', 'VL009', 'VL013', 'VL014', 'VL015', 'VL016', 'VL017',
-		'VL018', 'VL019', 'VL020', 'VL021', 'VL022', 'VL023', 'VL024', 'VL025', 'VL026', 'VL027',
-		'VL028', 'VL029', 'VL030', 'VL032', 'VL033', 'VL034', 'VL035', 'VL036', 'VL037', 'VL038',
-		'VL039', 'VL040', 'VL041', 'VL042', 'VL044', 'VL047', 'VL048', 'VL050', 'VL051', 'VL052',
-		'VL057', 'VL058', 'VL059', 'VL060', 'VL061', 'VL062']! {
-		if pol.effective_severity(id, path) != .off {
-			return true
-		}
-	}
-	return false
-}
-
 fn (mut shard LintShard) lint(root string, v_sources map[string]string, prefs &pref.Preferences, pol config.Policy, prepared bool, float_guards map[string]bool, guarded rules.ComptimeDecls, shadowed_vlib map[string]bool) []config.Finding {
 	shard.scope.push()
 	defer { shard.scope.pop() }
@@ -865,7 +856,7 @@ fn (mut shard LintShard) lint(root string, v_sources map[string]string, prefs &p
 		} else {
 			payload = flat.swap_payload_scope(cached.payload)
 		}
-		memory := if needs_memory_lowering(pol, path) {
+		memory := if pol.any_rule_requires_lowering(path) {
 			rules.check_file_memory(path, src, a, pol, mut shard.storage)
 		} else {
 			[]config.Finding{}

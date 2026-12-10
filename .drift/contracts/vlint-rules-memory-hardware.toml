@@ -1,0 +1,102 @@
+drift = "0.3"
+id = "vlint-rules-memory-hardware"
+intent = "Detect arena protocol and lifetime violations, production-erased direct-array guards and out-of-bounds offsets, and slice views invalidated by freeing their owner."
+
+[use]
+profile = "vlint-cli@1"
+
+[scope]
+surface = "vlint.rules.memory_hardware"
+writes = ["RULE_FINDINGS#memory-hardware"]
+reads = ["POLICY_MODEL", "V_SOURCE"]
+indirect = "none"
+out = ["RULE_FINDINGS#memory-hardware"]
+
+[bind]
+code = ["vlint/rules/memory_hardware_rules.v"]
+
+[cases.mem-arena-protocol-hazard-flags-arena-protocol-violations]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-arena-protocol-hazard_bad.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-arena-protocol-hazard"] }
+then.diagnostic_count = { min = 2 }
+
+[cases.mem-arena-protocol-hazard-allows-balanced-nested-arena-protocol]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-arena-protocol-hazard_good.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-arena-reset-uaf-flags-arena-payload-after-reset-or-outer-growth]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-arena-reset-uaf_bad.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-arena-reset-uaf"] }
+then.diagnostic_count = { min = 2 }
+
+[cases.mem-arena-reset-uaf-allows-pop-use-then-reset]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-arena-reset-uaf_good.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-direct-array-oob-flags-direct-array-access-prod-erased-guard-and-oob-offset]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-direct-array-oob_bad.v"
+when.gc_none = false
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-direct-array-oob"] }
+then.diagnostic_count = { min = 2 }
+
+[cases.mem-direct-array-oob-allows-durable-if-guard-and-bounded-offset]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-direct-array-oob_good.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-view-owner-free-uaf-flags-owner-free-invalidating-live-slice-view]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-view-owner-free-uaf_bad.v"
+when.gc_none = true
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-view-owner-free-uaf"] }
+then.diagnostic_count = { min = 2 }
+
+[cases.mem-view-owner-free-uaf-allows-post-view-owner-free]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-view-owner-free-uaf_good.v"
+when.gc_none = true
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[approval]
+behavior_ref = "dr2b:275310240fb2"
+assurance_ref = "dr2a:fbf961c0c181"
+by = "Lukasz Radkiewicz"
+at = 2026-12-10T15:50:06Z

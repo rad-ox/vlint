@@ -1,0 +1,79 @@
+drift = "0.3"
+id = "vlint-rules-memory-lifetime"
+intent = "Detect push-then-free use-after-free, invalid deep frees of borrowed string slices, and element frees followed by a deep free."
+
+[use]
+profile = "vlint-cli@1"
+
+[scope]
+surface = "vlint.rules.memory_lifetime"
+writes = ["RULE_FINDINGS#memory-lifetime"]
+reads = ["POLICY_MODEL", "V_SOURCE"]
+indirect = "none"
+out = ["RULE_FINDINGS#memory-lifetime"]
+
+[bind]
+code = ["vlint/rules/memory_lifetime_rules.v"]
+
+[cases.mem-push-free-uaf-flags-push-then-free-uaf]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-push-free-uaf_bad.v"
+when.gc_none = true
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-push-free-uaf"] }
+then.diagnostic_count = { min = 1 }
+
+[cases.mem-push-free-uaf-allows-exclusive-branch-free]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-push-free-uaf_good.v"
+when.gc_none = true
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-borrowed-slice-uaf-flags-borrowed-string-slice-free]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-borrowed-slice-uaf_bad.v"
+when.gc_none = true
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-borrowed-slice-uaf"] }
+then.diagnostic_count = { min = 1 }
+
+[cases.mem-borrowed-slice-uaf-allows-backing-free-or-owned-ctor]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-borrowed-slice-uaf_good.v"
+when.gc_none = true
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-elem-deep-free-uaf-flags-elem-free-then-deep-free]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-elem-deep-free-uaf_bad.v"
+when.gc_none = true
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-elem-deep-free-uaf"] }
+then.diagnostic_count = { min = 1 }
+
+[cases.mem-elem-deep-free-uaf-allows-elem-free-then-backing-free]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-elem-deep-free-uaf_good.v"
+when.gc_none = true
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[approval]
+behavior_ref = "dr2b:7c74c610ea2d"
+assurance_ref = "dr2a:9be820b1a5cf"
+by = "Lukasz Radkiewicz"
+at = 2026-12-10T15:50:06Z

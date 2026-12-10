@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5d87bf.svg)
-[![45 rules](https://img.shields.io/badge/rules-45-2ea44f.svg)](#rule-catalogue)
+[![61 rules](https://img.shields.io/badge/rules-61-2ea44f.svg)](#rule-catalogue)
 [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-rad--ox-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/rad-ox)
 
 Incremental AST and policy linter for V repositories, written in zero-dependency
@@ -10,25 +10,23 @@ V (`-gc none`). Missing or invalid project policy fails closed.
 
 ## Why vlint?
 
-**Default GC:** 27 rules are GC-independent. They cover C interop, portability,
+**Default GC:** 35 rules are GC-independent. They cover C interop, portability,
 build recipes, correctness, and avoidable work. Which rules run still depends on
 the configured severities and target V version.
 
-**Manual memory:** `[profile] gc_none = true` makes 18 additional rules eligible:
-`VL002`, `VL006`, `VL013`, `VL016`, `VL017`, `VL018`, `VL019`, `VL021`,
-`VL022`, `VL023`, `VL024`, `VL025`, `VL026`, `VL032`, `VL033`, `VL034`,
-`VL039`, `VL044`, and `VL047`. These checks cover leaks, ownership, and lifetime hazards.
-Enable them in `[rules]` or start with the `gc-none-v053` template.
-That template also enables the `VL048` advisory for direct libc-backed
+**Manual memory:** `[profile] gc_none = true` makes 26 additional rules eligible,
+subject to severity and version gates. They cover leaks, ownership, and lifetime
+hazards. Enable them in `[rules.memory]` or start with the `gc-none-v053` template.
+That template also enables the `mem-posix-stat-leak` advisory for direct libc-backed
 `os.stat` and `os.lstat` calls targeting exactly V 0.5.3.
-`VL047` recognizes common C/Win32 wide-string borrowers. Use
+`mem-to-wide-buf-leak` recognizes common C/Win32 wide-string borrowers. Use
 `[profile].non_owning_string_sinks` for additional verified C borrowers
 (for example, `"C.read_wide"`); unknown calls are not assumed to borrow.
 
 ### What it catches
 
-**`VL004` · Unterminated C string.** `tos` sets the V view's length but does not
-add a NUL; `strlen` can read past the buffer.
+**`ffi-tos-c-call-hazard` · Unterminated C string.** `tos` sets the V view's
+length but does not add a NUL; `strlen` can read past the buffer.
 
 ```v
 fn c_length(buf &u8, n int) usize {
@@ -37,8 +35,8 @@ fn c_length(buf &u8, n int) usize {
 }
 ```
 
-**`VL037` · Copy into a zero-length destination.** Reserving capacity does not
-set length, so `arrays.copy` copies nothing.
+**`mem-copy-zero-len-bug` · Copy into a zero-length destination.** Reserving
+capacity does not set length, so `arrays.copy` copies nothing.
 
 ```v
 import arrays
@@ -48,8 +46,8 @@ fn copy_items(src []int) {
 }
 ```
 
-**`VL032` · Use-after-free under `-gc none`.** The slice retains the string's
-pointer after its storage is freed.
+**`mem-push-free-uaf` · Use-after-free under `-gc none`.** The slice retains the
+string's pointer after its storage is freed.
 
 ```v
 fn store(mut items []string, src string) {
@@ -85,11 +83,11 @@ From the root of the V project you want to lint:
 vlint init --template gc-default-v053
 vlint check-config
 vlint .
-vlint explain VL004
+vlint explain ffi-tos-c-call-hazard
 ```
 
-Use `gc-none-v053` for manual-memory projects or `minimal` to start with six
-checks. If `vlint.toml` already exists, skip `init`.
+Use `gc-none-v053` for manual-memory projects or `minimal` for a small starter
+set. If `vlint.toml` already exists, skip `init`.
 
 ## CLI reference
 
@@ -97,7 +95,7 @@ checks. If `vlint.toml` already exists, skip `init`.
 vlint [options] [root_dir]
 vlint check-config [--config <vlint.toml>] [root_dir]
 vlint explain-path [--config <vlint.toml>] <rel_path> [root_dir]
-vlint explain <VLNNN>
+vlint explain <rule-id>
 vlint init --template <name> [--out <vlint.toml>]
 vlint --list-rules [--verbose|-v|--markdown]
 vlint --version|-V
@@ -138,10 +136,10 @@ to lint the index.
 
 ### Rule and policy inspection
 
-- `--list-rules` prints one bare rule ID per line. `--verbose` (`-v`) adds names,
+- `--list-rules` prints one bare rule ID per line. `--verbose` (`-v`) adds
   applicability, contract IDs, and origin metadata; `--markdown` emits the [catalogue](#rule-catalogue).
   These two output modifiers are mutually exclusive.
-- `explain <VLNNN>` (alias `--explain <VLNNN>`) shows applicability, rationale,
+- `explain <rule-id>` (alias `--explain <rule-id>`) shows applicability, rationale,
   origin, an upstream issue when known, and a fix hint offline. Unknown IDs fail with `VL-E002`.
 - `check-config` validates the policy strictly, including unknown keys. It
   reports the compiler profile, counts of enabled, version-gated and disabled
@@ -169,16 +167,50 @@ maintenance refuses to trust a scan containing `VL000` and exits `2`.
 ## Policy, suppressions, and baseline
 
 Use the repository's [`vlint.toml`](vlint.toml) as a worked example. Policy
-requires `version = 1`, `[profile].gc_none`, a nonempty `[paths].include`, and
-the `[rules]` table.
+requires `version = 2`, `[profile].gc_none`, a nonempty `[paths].include`, and
+at least one rule table.
 
 | Section | Purpose |
 | --- | --- |
 | `[profile]` | Set `gc_none` and optionally `v_version`. |
 | `[paths]` | `include` and `exclude` select V files. `build_files` names build inputs explicitly. |
 | `[baseline]` | `path` points to a JSONL baseline relative to the lint root (or by absolute path). An empty path disables it. |
-| `[rules]` | Set base severities: `error`, `warn`, or `off`. Unlisted rules start off. |
+| `[rules.build]`, `[rules.ffi]`, `[rules.memory]` | Set base severities for rules in that category: `error`, `warn`, or `off`. A flat `[rules]` table can contain rules from any category. Unlisted rules start off. |
 | `[[override]]` | Set path-specific severities with `glob` and `rules`. For a given rule, the last matching override that specifies it wins. |
+
+```toml
+version = 2
+
+[profile]
+gc_none = true
+
+[paths]
+include = ["**/*.v"]
+build_files = ["Makefile"]
+
+[rules.build]
+build-fast-math-fp-conflict = "error"
+
+[rules.ffi]
+ffi-tos-c-call-hazard = "error"
+
+[rules.memory]
+mem-anon-slice-arg-leak = "error"
+mem-loop-alloc = "warn"
+
+[[override]]
+glob = "**/*_test.v"
+rules = { mem-anon-slice-arg-leak = "off" }
+```
+
+Overrides also accept `[override.rules]` or `[override.rules.<category>]`.
+Unknown IDs, category mismatches, and duplicate rule definitions across tables
+at the same scope fail with `VL-E002`.
+
+**Migrating to v2:** The 61 numbered rules in the `VL001`–`VL062` range were
+replaced with semantic IDs. Update policy keys, overrides, inline suppressions,
+and baseline entries. There are no legacy aliases, and v1 policies are rejected
+with `VL-E003`.
 
 Optional profile lists describe known vlib C symbols (`vlib_c_symbols`),
 functions that return `[]string` with individually owned elements
@@ -189,14 +221,14 @@ taking ownership (`non_owning_string_sinks`).
 `"0.5.3"`, `">=0.5.3"`, `"<=0.5.2"`, or `"0.5.2..0.5.3"`. Invalid or inverted
 ranges fail with `VL-E003`. An absent version is unscoped and conservative.
 Version-gated rules generally apply when their ranges overlap the target;
-`VL048` requires an exact 0.5.3 pin. Exemptions
+`mem-posix-stat-leak` requires an exact 0.5.3 pin. Exemptions
 based on optimizations introduced in V 0.5.3 only apply when the entire target
 range is at least 0.5.3.
 
-For intentional exceptions, place `// vlint:allow(VLNNN): <reason>` on the
-diagnostic line or the line immediately before it. Give a nonempty reason
-specific to the exception. `--check-suppressions` reports stale directives for
-applicable rules.
+For intentional exceptions, place a directive such as
+`// vlint:allow(mem-loop-alloc): bounded cold path` on the diagnostic line or
+the line immediately before it. Give a nonempty reason specific to the
+exception. `--check-suppressions` reports stale directives for applicable rules.
 
 ### Baseline ratchet
 
@@ -323,73 +355,82 @@ git config merge.drift.driver "drift merge %O %A %B"
 
 ## Rule Catalogue
 
-Generated by `vlint --list-rules --markdown`. `VL011` was retired during the
-V 0.5.3 migration; its ID is not reused. Origin distinguishes code invariants
-from compiler or vlib bugs without changing a rule's category or applicability.
+### Rule ID Naming Grammar
 
-| Rule | Name | Impact | Risk | Contract | Origin | Upstream issue |
-| --- | --- | --- | --- | --- | --- | --- |
-| `VL001` | `unscoped-c-flag` | `portability` | `high` | `vlint-rules-ffi` | `code_invariant` | - |
-| `VL002` | `alloc-in-loop` | `performance` | `high` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL003` | `append-without-cap` | `performance` | `high` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL004` | `tos-to-c-call` | `safety` | `critical` | `vlint-rules-ffi` | `code_invariant` | - |
-| `VL005` | `c-fn-vlib-collision` | `correctness` | `high` | `vlint-rules-ffi` | `code_invariant` | - |
-| `VL006` | `or-block-err-leak` | `correctness` | `high` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL007` | `unchecked-float-cast` | `safety` | `high` | `vlint-rules-ffi` | `code_invariant` | - |
-| `VL008` | `asymmetric-comptime-flag` | `correctness` | `high` | `vlint-rules-build` | `code_invariant` | - |
-| `VL009` | `unconditional-clone-in-loop` | `performance` | `high` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL010` | `v-vet-unchecked-stdout` | `correctness` | `high` | `vlint-rules-build` | `code_invariant` | - |
-| `VL012` | `prod-missing-ffp-contract-off` | `correctness` | `high` | `vlint-rules-build` | `code_invariant` | - |
-| `VL013` | `bytestr-buffer-leak` | `correctness` | `high` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL014` | `map-keys-in-for` | `performance` | `medium` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL015` | `linear-in-growing-slice` | `performance` | `medium` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL016` | `typed-array-free-uaf` | `safety` | `critical` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL017` | `builder-buffer-leak` | `correctness` | `high` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL018` | `string-concat-in-loop` | `performance` | `medium` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL019` | `map-values-alloc-pred` | `performance` | `medium` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL020` | `loop-defer-hazard` | `safety` | `high` | `vlint-rules-memory` | `compiler_bug` | - |
-| `VL021` | `chained-array-alloc` | `performance` | `medium` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL022` | `case-conv-in-loop` | `performance` | `medium` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL023` | `sorted-copy-in-for` | `performance` | `medium` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL024` | `builder-str-anon-leak` | `correctness` | `medium` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL025` | `string-bytes-alloc-pred` | `performance` | `medium` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL026` | `split-or-fields-index` | `performance` | `medium` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL027` | `discarded-owned-range-result` | `correctness` | `high` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL028` | `temporary-string-range-probe` | `performance` | `high` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL029` | `loop-invariant-alloc-call` | `performance` | `medium` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL030` | `join-in-sort-comparator` | `performance` | `medium` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL031` | `c-ffi-int-ptr-abi` | `safety` | `critical` | `vlint-rules-ffi` | `code_invariant` | - |
-| `VL032` | `push-then-free-uaf` | `safety` | `critical` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL033` | `borrowed-string-slice-free` | `safety` | `critical` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL034` | `elem-free-then-deep-free` | `safety` | `critical` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL035` | `double-map-lookup` | `performance` | `medium` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL036` | `slice-delete-zero-in-loop` | `performance` | `medium` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL037` | `arrays-copy-into-zero-len-cap` | `correctness` | `high` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL038` | `string-range-prefix-suffix-alloc` | `performance` | `high` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL039` | `runes-alloc-in-loop` | `performance` | `medium` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL040` | `arena-protocol-violation` | `safety` | `critical` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL041` | `arena-payload-after-reset` | `safety` | `critical` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL042` | `direct-array-access-oob` | `safety` | `critical` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL043` | `invalid-const-alignment-api` | `safety` | `critical` | `vlint-rules-ffi` | `code_invariant` | - |
-| `VL044` | `owner-free-invalidates-slice-view` | `safety` | `critical` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL045` | `isa-header-or-tu-flag-hazard` | `portability` | `critical` | `vlint-rules-ffi` | `code_invariant` | - |
-| `VL046` | `build-fast-math-strict-fp-conflict` | `correctness` | `high` | `vlint-rules-build` | `code_invariant` | - |
-| `VL047` | `to-wide-buffer-leak` | `correctness` | `high` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL048` | `gc-none-posix-stat-promotion` | `correctness` | `medium` | `vlint-rules-memory` | `compiler_bug` | https://github.com/vlang/v/issues/33522 |
-| `VL049` | `aligned-alloc-portability-hazard` | `portability` | `high` | `vlint-rules-ffi` | `code_invariant` | - |
-| `VL050` | `anon-slice-arg-leak` | `correctness` | `high` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL051` | `owned-alloc-leak-on-error-return` | `correctness` | `high` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL052` | `signed-int-add-bounds-overflow` | `safety` | `high` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL053` | `float-product-sign-check` | `correctness` | `medium` | `vlint-rules-ffi` | `code_invariant` | - |
-| `VL054` | `unchecked-div64-hi` | `safety` | `high` | `vlint-rules-ffi` | `code_invariant` | - |
-| `VL055` | `local-c-header-portability-hazard` | `portability` | `high` | `vlint-rules-ffi` | `code_invariant` | - |
-| `VL056` | `submodule-shadows-vlib` | `portability` | `high` | `vlint-rules-build` | `code_invariant` | - |
-| `VL057` | `generic-fixed-array-memdup` | `correctness` | `high` | `vlint-rules-memory` | `compiler_bug` | https://github.com/vlang/v/issues/33697 |
-| `VL058` | `iterator-captures-receiver-ref` | `correctness` | `medium` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL059` | `narrow-result-unwrap-with-owned-locals` | `correctness` | `medium` | `vlint-rules-memory` | `compiler_bug` | https://github.com/vlang/v/issues/33658 |
-| `VL060` | `or-block-discard-void-codegen` | `correctness` | `high` | `vlint-rules-memory` | `compiler_bug` | https://github.com/vlang/v/issues/33698 |
-| `VL061` | `unchecked-vcalloc-alloc` | `safety` | `high` | `vlint-rules-memory` | `code_invariant` | - |
-| `VL062` | `unsigned-ceiling-add-overflow` | `safety` | `high` | `vlint-rules-memory` | `code_invariant` | - |
+Rule IDs follow `<category>-<subject>[-<qualifier>]-<defect>`, for example
+`mem-loop-alloc`. The prefix is `build`, `ffi`, or `mem` (for `memory`).
+The final token must be one of `leak`, `alloc`, `uaf`, `oob`, `overflow`,
+`perf`, `bug`, `hazard`, `unchecked`, `abi`, `conflict`, or `mismatch`.
+IDs must be unique. `vlint` forbids sequential rule numbers so independent
+branches do not compete for the next number, and the ID describes the finding.
+
+The table below is generated by `vlint --list-rules --markdown`. Origin
+distinguishes code invariants from compiler or vlib bugs without changing a
+rule's category or applicability.
+
+| Rule | Category | Family | Impact | Risk | Contract | Origin | Upstream issue |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `build-comptime-guard-mismatch` | `build` | `build` | `correctness` | `high` | `vlint-rules-build` | `code_invariant` | - |
+| `build-fast-math-fp-conflict` | `build` | `build` | `correctness` | `high` | `vlint-rules-build` | `code_invariant` | - |
+| `build-prod-fp-contract-hazard` | `build` | `build` | `correctness` | `high` | `vlint-rules-build` | `code_invariant` | - |
+| `build-submodule-vlib-conflict` | `build` | `build_shadow` | `portability` | `high` | `vlint-rules-build-shadow` | `code_invariant` | - |
+| `build-vet-stdout-unchecked` | `build` | `build` | `correctness` | `high` | `vlint-rules-build` | `code_invariant` | - |
+| `ffi-aligned-alloc-hazard` | `ffi` | `ffi` | `portability` | `high` | `vlint-rules-ffi` | `code_invariant` | - |
+| `ffi-c-flag-hazard` | `ffi` | `ffi` | `portability` | `high` | `vlint-rules-ffi` | `code_invariant` | - |
+| `ffi-c-fn-vlib-conflict` | `ffi` | `ffi` | `correctness` | `high` | `vlint-rules-ffi` | `code_invariant` | - |
+| `ffi-const-align-abi` | `ffi` | `ffi` | `safety` | `critical` | `vlint-rules-ffi` | `code_invariant` | - |
+| `ffi-div64-hi-unchecked` | `ffi` | `ffi_numeric` | `safety` | `high` | `vlint-rules-ffi-numeric` | `code_invariant` | - |
+| `ffi-float-cast-unchecked` | `ffi` | `ffi` | `safety` | `high` | `vlint-rules-ffi` | `code_invariant` | - |
+| `ffi-float-product-sign-bug` | `ffi` | `ffi_numeric` | `correctness` | `medium` | `vlint-rules-ffi-numeric` | `code_invariant` | - |
+| `ffi-int-ptr-abi` | `ffi` | `ffi` | `safety` | `critical` | `vlint-rules-ffi` | `code_invariant` | - |
+| `ffi-isa-header-hazard` | `ffi` | `ffi` | `portability` | `critical` | `vlint-rules-ffi` | `code_invariant` | - |
+| `ffi-local-header-hazard` | `ffi` | `ffi_numeric` | `portability` | `high` | `vlint-rules-ffi-numeric` | `code_invariant` | - |
+| `ffi-tos-c-call-hazard` | `ffi` | `ffi` | `safety` | `critical` | `vlint-rules-ffi` | `code_invariant` | - |
+| `mem-anon-slice-arg-leak` | `memory` | `memory_kernels` | `correctness` | `high` | `vlint-rules-memory-kernels` | `code_invariant` | - |
+| `mem-append-uncapped-alloc` | `memory` | `memory_core` | `performance` | `high` | `vlint-rules-memory-core` | `code_invariant` | - |
+| `mem-arena-protocol-hazard` | `memory` | `memory_hardware` | `safety` | `critical` | `vlint-rules-memory-hardware` | `code_invariant` | - |
+| `mem-arena-reset-uaf` | `memory` | `memory_hardware` | `safety` | `critical` | `vlint-rules-memory-hardware` | `code_invariant` | - |
+| `mem-borrowed-slice-uaf` | `memory` | `memory_lifetime` | `safety` | `critical` | `vlint-rules-memory-lifetime` | `code_invariant` | - |
+| `mem-builder-buf-leak` | `memory` | `memory_alloc` | `correctness` | `high` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-builder-str-leak` | `memory` | `memory_alloc` | `correctness` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-bytestr-buf-leak` | `memory` | `memory_alloc` | `correctness` | `high` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-chained-array-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-copy-zero-len-bug` | `memory` | `memory_alloc` | `correctness` | `high` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-direct-array-oob` | `memory` | `memory_hardware` | `safety` | `critical` | `vlint-rules-memory-hardware` | `code_invariant` | - |
+| `mem-double-map-perf` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-elem-deep-free-uaf` | `memory` | `memory_lifetime` | `safety` | `critical` | `vlint-rules-memory-lifetime` | `code_invariant` | - |
+| `mem-error-return-leak` | `memory` | `memory_kernels` | `correctness` | `high` | `vlint-rules-memory-kernels` | `code_invariant` | - |
+| `mem-for-sorted-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-generic-fixed-array-leak` | `memory` | `memory_collections` | `correctness` | `high` | `vlint-rules-memory-collections` | `compiler_bug` | https://github.com/vlang/v/issues/33697 |
+| `mem-iterator-receiver-leak` | `memory` | `memory_collections` | `correctness` | `medium` | `vlint-rules-memory-collections` | `code_invariant` | - |
+| `mem-linear-slice-perf` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-loop-alloc` | `memory` | `memory_core` | `performance` | `high` | `vlint-rules-memory-core` | `code_invariant` | - |
+| `mem-loop-case-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-loop-clone-alloc` | `memory` | `memory_core` | `performance` | `high` | `vlint-rules-memory-core` | `code_invariant` | - |
+| `mem-loop-concat-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-loop-defer-hazard` | `memory` | `memory_alloc` | `safety` | `high` | `vlint-rules-memory-alloc` | `compiler_bug` | - |
+| `mem-loop-invariant-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-loop-runes-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-map-keys-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-map-values-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-narrow-result-leak` | `memory` | `memory_collections` | `correctness` | `medium` | `vlint-rules-memory-collections` | `compiler_bug` | https://github.com/vlang/v/issues/33658 |
+| `mem-or-discard-codegen-bug` | `memory` | `memory_collections` | `correctness` | `high` | `vlint-rules-memory-collections` | `compiler_bug` | https://github.com/vlang/v/issues/33698 |
+| `mem-or-err-leak` | `memory` | `memory_core` | `correctness` | `high` | `vlint-rules-memory-core` | `code_invariant` | - |
+| `mem-posix-stat-leak` | `memory` | `memory_core` | `correctness` | `medium` | `vlint-rules-memory-core` | `compiler_bug` | https://github.com/vlang/v/issues/33522 |
+| `mem-push-free-uaf` | `memory` | `memory_lifetime` | `safety` | `critical` | `vlint-rules-memory-lifetime` | `code_invariant` | - |
+| `mem-range-affix-alloc` | `memory` | `memory_alloc` | `performance` | `high` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-range-probe-alloc` | `memory` | `memory_alloc` | `performance` | `high` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-range-result-leak` | `memory` | `memory_alloc` | `correctness` | `high` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-signed-add-overflow` | `memory` | `memory_kernels` | `safety` | `high` | `vlint-rules-memory-kernels` | `code_invariant` | - |
+| `mem-slice-delete-zero-perf` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-sort-join-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-split-index-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-string-bytes-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-to-wide-buf-leak` | `memory` | `memory_core` | `correctness` | `high` | `vlint-rules-memory-core` | `code_invariant` | - |
+| `mem-typed-array-uaf` | `memory` | `memory_alloc` | `safety` | `critical` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-unsigned-add-overflow` | `memory` | `memory_collections` | `safety` | `high` | `vlint-rules-memory-collections` | `code_invariant` | - |
+| `mem-vcalloc-unchecked` | `memory` | `memory_collections` | `safety` | `high` | `vlint-rules-memory-collections` | `code_invariant` | - |
+| `mem-view-owner-free-uaf` | `memory` | `memory_hardware` | `safety` | `critical` | `vlint-rules-memory-hardware` | `code_invariant` | - |
 
 ## Support and contributions
 

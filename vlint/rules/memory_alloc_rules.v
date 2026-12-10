@@ -56,25 +56,25 @@ struct AllocChecker {
 	file_path         string
 	src               string
 	pol               config.Policy
-	sev_vl002         config.Severity
-	sev_vl013         config.Severity
-	sev_vl014         config.Severity
-	sev_vl015         config.Severity
-	sev_vl016         config.Severity
-	sev_vl017         config.Severity
-	sev_vl018         config.Severity
-	sev_vl019         config.Severity
-	sev_vl020         config.Severity
-	sev_vl021         config.Severity
-	sev_vl022         config.Severity
-	sev_vl023         config.Severity
-	sev_vl024         config.Severity
-	sev_vl025         config.Severity
-	sev_vl026         config.Severity
+	sev_loop_alloc    config.Severity
+	sev_bytestr_buf   config.Severity
+	sev_map_keys      config.Severity
+	sev_linear_slice  config.Severity
+	sev_typed_array   config.Severity
+	sev_builder_buf   config.Severity
+	sev_loop_concat   config.Severity
+	sev_map_values    config.Severity
+	sev_loop_defer    config.Severity
+	sev_chained_array config.Severity
+	sev_loop_case     config.Severity
+	sev_for_sorted    config.Severity
+	sev_builder_str   config.Severity
+	sev_string_bytes  config.Severity
+	sev_split_index   config.Severity
 mut:
 	loop_depth              int
 	in_cold_exit            bool
-	in_vl021_chain          bool
+	in_array_chain          bool
 	byte_bufs               map[string]ByteBufState
 	deep_arrays             map[string]DeepArrayState
 	local_temp_slices       map[string]LocalTempSliceState
@@ -82,8 +82,8 @@ mut:
 	builders                map[string]BuilderState
 	case_conv_vars          map[string]CaseConvVarState
 	case_conv_exempt_pos    map[int]bool
-	vl023_sorted_pos        map[int]bool
-	vl024_emitted_pos       map[int]bool
+	for_sorted_pos          map[int]bool
+	builder_str_emitted_pos map[int]bool
 	rune_loop_vars          map[string]bool
 	map_vars                map[string]bool
 	string_key_maps         map[string]bool
@@ -132,11 +132,15 @@ mut:
 
 fn check_hot_path_rules(file string, src string, tree &MemFlatTree, pol config.Policy) []config.Finding {
 	sev := [
-		pol.effective_severity('VL035', file),
-		pol.effective_severity('VL036', file),
-		pol.effective_severity('VL037', file),
-		pol.effective_severity('VL038', file),
-		if pol.gc_none { pol.effective_severity('VL039', file) } else { config.Severity.off },
+		pol.effective_severity('mem-double-map-perf', file),
+		pol.effective_severity('mem-slice-delete-zero-perf', file),
+		pol.effective_severity('mem-copy-zero-len-bug', file),
+		pol.effective_severity('mem-range-affix-alloc', file),
+		if pol.gc_none {
+			pol.effective_severity('mem-loop-runes-alloc', file)
+		} else {
+			config.Severity.off
+		},
 	]!
 	if sev[0] == .off && sev[1] == .off && sev[2] == .off && sev[3] == .off && sev[4] == .off {
 		return []config.Finding{}
@@ -195,14 +199,14 @@ fn check_hot_path_rules(file string, src string, tree &MemFlatTree, pol config.P
 			}
 		}
 		if !changed {
-			c.report_finding('VL037', sev[2], copy.pos,
+			c.report_finding('mem-copy-zero-len-bug', sev[2], copy.pos,
 				'arrays.copy() into []T{cap: ...} with len == 0 copies zero elements; allocate with len: or populate with <<')
 		}
 	}
 	for pos in c.hot.runes {
 		binding := c.hot.rune_bindings[pos.pos] or { pos.pos }
 		if binding !in c.hot.rune_disposed {
-			c.report_finding('VL039', sev[4], pos,
+			c.report_finding('mem-loop-runes-alloc', sev[4], pos,
 				'string .runes() allocates a temporary []rune inside loop under -gc none; scan UTF-8 bytes directly or hoist and free')
 		}
 	}
@@ -337,7 +341,7 @@ fn (mut c ScopedAllocChecker) hot_finish_lookups(first int) {
 	for i := first; i < c.hot.lookups.len; i++ {
 		guard := c.hot.lookups[i]
 		if !guard.modified && !isnil(guard.read) {
-			c.report_finding('VL035', c.hot.severity[0], guard.read.pos,
+			c.report_finding('mem-double-map-perf', c.hot.severity[0], guard.read.pos,
 				'map lookup after membership check hashes the key twice; use if v := m[k] { ... }')
 		}
 	}
@@ -459,14 +463,14 @@ fn (mut c ScopedAllocChecker) hot_call(call &MemFlatNode, root int) {
 			arg := unwrap_par_expr(call.args[0].expr)
 			if arg.kind == .integer_literal && arg.val == '0'
 				&& c.hot_collection(recv, 12) == .array {
-				c.report_finding('VL036', c.hot.severity[1], call.pos,
+				c.report_finding('mem-slice-delete-zero-perf', c.hot.severity[1], call.pos,
 					'array .delete(0) inside loop shifts remaining elements O(N) per iteration; use a head index or ring buffer')
 			}
 		}
 		if c.hot.severity[3] != .off && call.name in ['starts_with', 'ends_with']
 			&& call.args.len == 1 && recv.kind == .index_expr && recv.index.kind == .range_expr
 			&& scoped_is_string(c.hot_type(recv.left)) {
-			c.report_finding('VL038', c.hot.severity[3], call.pos,
+			c.report_finding('mem-range-affix-alloc', c.hot.severity[3], call.pos,
 				'range slice before .starts_with()/.ends_with() allocates a temporary string; compare bytes at offset directly')
 		}
 		if c.hot.severity[4] != .off {
@@ -506,31 +510,31 @@ fn (mut c ScopedAllocChecker) hot_call(call &MemFlatNode, root int) {
 
 fn check_alloc_tree(file_path string, src string, tree &MemFlatTree, pol config.Policy) []config.Finding {
 	hot := check_hot_path_rules(file_path, src, tree, pol)
-	sev_vl002 := pol.effective_severity('VL002', file_path)
-	sev_vl013 := pol.effective_severity('VL013', file_path)
-	sev_vl014 := pol.effective_severity('VL014', file_path)
-	sev_vl015 := pol.effective_severity('VL015', file_path)
-	sev_vl016 := pol.effective_severity('VL016', file_path)
-	sev_vl017 := pol.effective_severity('VL017', file_path)
-	sev_vl018 := pol.effective_severity('VL018', file_path)
-	sev_vl019 := pol.effective_severity('VL019', file_path)
-	sev_vl020 := pol.effective_severity('VL020', file_path)
-	sev_vl021 := pol.effective_severity('VL021', file_path)
-	sev_vl022 := pol.effective_severity('VL022', file_path)
-	sev_vl023 := pol.effective_severity('VL023', file_path)
-	sev_vl024 := pol.effective_severity('VL024', file_path)
-	sev_vl025 := pol.effective_severity('VL025', file_path)
-	sev_vl026 := pol.effective_severity('VL026', file_path)
-	if sev_vl013 == .off && sev_vl014 == .off && sev_vl015 == .off && sev_vl016 == .off
-		&& sev_vl017 == .off && sev_vl018 == .off && sev_vl019 == .off && sev_vl020 == .off
-		&& sev_vl021 == .off && sev_vl022 == .off && sev_vl023 == .off && sev_vl024 == .off
-		&& sev_vl025 == .off && sev_vl026 == .off {
+	sev_loop_alloc := pol.effective_severity('mem-loop-alloc', file_path)
+	sev_bytestr_buf := pol.effective_severity('mem-bytestr-buf-leak', file_path)
+	sev_map_keys := pol.effective_severity('mem-map-keys-alloc', file_path)
+	sev_linear_slice := pol.effective_severity('mem-linear-slice-perf', file_path)
+	sev_typed_array := pol.effective_severity('mem-typed-array-uaf', file_path)
+	sev_builder_buf := pol.effective_severity('mem-builder-buf-leak', file_path)
+	sev_loop_concat := pol.effective_severity('mem-loop-concat-alloc', file_path)
+	sev_map_values := pol.effective_severity('mem-map-values-alloc', file_path)
+	sev_loop_defer := pol.effective_severity('mem-loop-defer-hazard', file_path)
+	sev_chained_array := pol.effective_severity('mem-chained-array-alloc', file_path)
+	sev_loop_case := pol.effective_severity('mem-loop-case-alloc', file_path)
+	sev_for_sorted := pol.effective_severity('mem-for-sorted-alloc', file_path)
+	sev_builder_str := pol.effective_severity('mem-builder-str-leak', file_path)
+	sev_string_bytes := pol.effective_severity('mem-string-bytes-alloc', file_path)
+	sev_split_index := pol.effective_severity('mem-split-index-alloc', file_path)
+	if sev_bytestr_buf == .off && sev_map_keys == .off && sev_linear_slice == .off && sev_typed_array == .off
+		&& sev_builder_buf == .off && sev_loop_concat == .off && sev_map_values == .off && sev_loop_defer == .off
+		&& sev_chained_array == .off && sev_loop_case == .off && sev_for_sorted == .off && sev_builder_str == .off
+		&& sev_string_bytes == .off && sev_split_index == .off {
 		return hot
 	}
 	mut ac := AllocChecker{
 		arena_allocations:       if pol.gc_none && pol.v_range.min_at_least(config.VVersion{0, 5, 3})
 			&& tree.hw_imports_arena() && src.contains('push')
-			&& (sev_vl013 != .off || sev_vl017 != .off || sev_vl024 != .off) {
+			&& (sev_bytestr_buf != .off || sev_builder_buf != .off || sev_builder_str != .off) {
 			hardware_arena_allocations(tree)
 		} else {
 			map[int]bool{}
@@ -539,21 +543,21 @@ fn check_alloc_tree(file_path string, src string, tree &MemFlatTree, pol config.
 		file_path:               file_path
 		src:                     src
 		pol:                     pol
-		sev_vl002:               sev_vl002
-		sev_vl013:               sev_vl013
-		sev_vl014:               sev_vl014
-		sev_vl015:               sev_vl015
-		sev_vl016:               sev_vl016
-		sev_vl017:               sev_vl017
-		sev_vl018:               sev_vl018
-		sev_vl019:               sev_vl019
-		sev_vl020:               sev_vl020
-		sev_vl021:               sev_vl021
-		sev_vl022:               sev_vl022
-		sev_vl023:               sev_vl023
-		sev_vl024:               sev_vl024
-		sev_vl025:               sev_vl025
-		sev_vl026:               sev_vl026
+		sev_loop_alloc:          sev_loop_alloc
+		sev_bytestr_buf:         sev_bytestr_buf
+		sev_map_keys:            sev_map_keys
+		sev_linear_slice:        sev_linear_slice
+		sev_typed_array:         sev_typed_array
+		sev_builder_buf:         sev_builder_buf
+		sev_loop_concat:         sev_loop_concat
+		sev_map_values:          sev_map_values
+		sev_loop_defer:          sev_loop_defer
+		sev_chained_array:       sev_chained_array
+		sev_loop_case:           sev_loop_case
+		sev_for_sorted:          sev_for_sorted
+		sev_builder_str:         sev_builder_str
+		sev_string_bytes:        sev_string_bytes
+		sev_split_index:         sev_split_index
 		byte_bufs:               map[string]ByteBufState{}
 		deep_arrays:             map[string]DeepArrayState{}
 		local_temp_slices:       map[string]LocalTempSliceState{}
@@ -561,8 +565,8 @@ fn check_alloc_tree(file_path string, src string, tree &MemFlatTree, pol config.
 		builders:                map[string]BuilderState{}
 		case_conv_vars:          map[string]CaseConvVarState{}
 		case_conv_exempt_pos:    map[int]bool{}
-		vl023_sorted_pos:        map[int]bool{}
-		vl024_emitted_pos:       map[int]bool{}
+		for_sorted_pos:          map[int]bool{}
+		builder_str_emitted_pos: map[int]bool{}
 		rune_loop_vars:          map[string]bool{}
 		map_vars:                map[string]bool{}
 		string_key_maps:         map[string]bool{}
@@ -586,8 +590,8 @@ fn check_alloc_tree(file_path string, src string, tree &MemFlatTree, pol config.
 		ac.builders.free()
 		ac.case_conv_vars.free()
 		ac.case_conv_exempt_pos.free()
-		ac.vl023_sorted_pos.free()
-		ac.vl024_emitted_pos.free()
+		ac.for_sorted_pos.free()
+		ac.builder_str_emitted_pos.free()
 		ac.rune_loop_vars.free()
 		ac.map_vars.free()
 		ac.string_key_maps.free()
@@ -645,9 +649,9 @@ fn (mut ac AllocChecker) flush_deep_array(name string) {
 		return
 	}
 	st := ac.deep_arrays[name]
-	if ac.pol.gc_none && ac.sev_vl016 != .off && st.has_uncleared_free
+	if ac.pol.gc_none && ac.sev_typed_array != .off && st.has_uncleared_free
 		&& (st.elem_freed || ac.deep_array_has_unsafe_escape(st)) {
-		ac.emit('VL016', ac.sev_vl016, st.free_line0, st.free_col0,
+		ac.emit('mem-typed-array-uaf', ac.sev_typed_array, st.free_line0, st.free_col0,
 			'typed array .free() deep-frees elements already freed or moved without .clear()')
 	}
 	unsafe { st.elem_moved_targets.free() }
@@ -659,8 +663,8 @@ fn (mut ac AllocChecker) flush_builder(name string) {
 		return
 	}
 	st := ac.builders[name]
-	if ac.pol.gc_none && ac.sev_vl017 != .off && !st.arena_owned && !st.freed && !st.escaped {
-		ac.emit('VL017', ac.sev_vl017, st.decl_line0, st.decl_col0,
+	if ac.pol.gc_none && ac.sev_builder_buf != .off && !st.arena_owned && !st.freed && !st.escaped {
+		ac.emit('mem-builder-buf-leak', ac.sev_builder_buf, st.decl_line0, st.decl_col0,
 			'strings.new_builder() buffer is never freed under -gc none')
 	}
 	ac.builders.delete(name)
@@ -671,8 +675,8 @@ fn (mut ac AllocChecker) flush_case_conv_var(name string) {
 		return
 	}
 	st := ac.case_conv_vars[name]
-	if ac.pol.gc_none && ac.sev_vl022 != .off && !st.freed && !st.escaped {
-		ac.emit('VL022', ac.sev_vl022, st.line0, st.col0,
+	if ac.pol.gc_none && ac.sev_loop_case != .off && !st.freed && !st.escaped {
+		ac.emit('mem-loop-case-alloc', ac.sev_loop_case, st.line0, st.col0,
 			'case conversion allocates a heap string inside loop under -gc none; bind to a local and free it or hoist if loop-invariant')
 	}
 	ac.case_conv_vars.delete(name)
@@ -720,8 +724,8 @@ fn (mut ac AllocChecker) walk_stmt(stmt &MemFlatNode, mut cleared_in_block map[s
 			mut saved_builders := ac.builders.clone()
 			mut saved_cc_vars := ac.case_conv_vars.clone()
 			mut saved_cc_ex := ac.case_conv_exempt_pos.clone()
-			mut saved_vl023 := ac.vl023_sorted_pos.clone()
-			mut saved_vl024 := ac.vl024_emitted_pos.clone()
+			mut saved_sorted_pos := ac.for_sorted_pos.clone()
+			mut saved_builder_str_pos := ac.builder_str_emitted_pos.clone()
 			mut saved_runes := ac.rune_loop_vars.clone()
 			mut saved_maps := ac.map_vars.clone()
 			mut saved_smaps := ac.string_key_maps.clone()
@@ -732,7 +736,7 @@ fn (mut ac AllocChecker) walk_stmt(stmt &MemFlatNode, mut cleared_in_block map[s
 			mut saved_resets := ac.current_loop_reset_vars.clone()
 			saved_depth := ac.loop_depth
 			saved_cold := ac.in_cold_exit
-			saved_chain := ac.in_vl021_chain
+			saved_chain := ac.in_array_chain
 			ac.byte_bufs = map[string]ByteBufState{}
 			ac.deep_arrays = map[string]DeepArrayState{}
 			ac.local_temp_slices = map[string]LocalTempSliceState{}
@@ -740,8 +744,8 @@ fn (mut ac AllocChecker) walk_stmt(stmt &MemFlatNode, mut cleared_in_block map[s
 			ac.builders = map[string]BuilderState{}
 			ac.case_conv_vars = map[string]CaseConvVarState{}
 			ac.case_conv_exempt_pos = map[int]bool{}
-			ac.vl023_sorted_pos = map[int]bool{}
-			ac.vl024_emitted_pos = map[int]bool{}
+			ac.for_sorted_pos = map[int]bool{}
+			ac.builder_str_emitted_pos = map[int]bool{}
 			ac.rune_loop_vars = map[string]bool{}
 			ac.map_vars = map[string]bool{}
 			ac.string_key_maps = map[string]bool{}
@@ -752,7 +756,7 @@ fn (mut ac AllocChecker) walk_stmt(stmt &MemFlatNode, mut cleared_in_block map[s
 			ac.current_loop_reset_vars = map[string]bool{}
 			ac.loop_depth = 0
 			ac.in_cold_exit = false
-			ac.in_vl021_chain = false
+			ac.in_array_chain = false
 			for p in stmt.params {
 				ac.var_decl_depth[p.name] = 0
 				if param_is_map(p) {
@@ -766,27 +770,27 @@ fn (mut ac AllocChecker) walk_stmt(stmt &MemFlatNode, mut cleared_in_block map[s
 				}
 			}
 			ac.walk_stmts(stmt.stmts)
-			if ac.pol.gc_none && ac.sev_vl013 != .off {
+			if ac.pol.gc_none && ac.sev_bytestr_buf != .off {
 				for _, st in ac.byte_bufs {
 					if st.bytestr_called && !st.freed && !st.escaped {
-						ac.emit('VL013', ac.sev_vl013, st.bytestr_line0, st.bytestr_col0,
+						ac.emit('mem-bytestr-buf-leak', ac.sev_bytestr_buf, st.bytestr_line0, st.bytestr_col0,
 							'local []u8 buffer converted with .bytestr() without .free() under -gc none')
 					}
 				}
 			}
-			if ac.pol.gc_none && ac.sev_vl016 != .off {
+			if ac.pol.gc_none && ac.sev_typed_array != .off {
 				for _, st in ac.deep_arrays {
 					if st.has_uncleared_free
 						&& (st.elem_freed || ac.deep_array_has_unsafe_escape(st)) {
-						ac.emit('VL016', ac.sev_vl016, st.free_line0, st.free_col0,
+						ac.emit('mem-typed-array-uaf', ac.sev_typed_array, st.free_line0, st.free_col0,
 							'typed array .free() deep-frees elements already freed or moved without .clear()')
 					}
 				}
 			}
-			if ac.pol.gc_none && ac.sev_vl017 != .off {
+			if ac.pol.gc_none && ac.sev_builder_buf != .off {
 				for _, st in ac.builders {
 					if !st.arena_owned && !st.freed && !st.escaped {
-						ac.emit('VL017', ac.sev_vl017, st.decl_line0, st.decl_col0,
+						ac.emit('mem-builder-buf-leak', ac.sev_builder_buf, st.decl_line0, st.decl_col0,
 							'strings.new_builder() buffer is never freed under -gc none')
 					}
 				}
@@ -813,12 +817,12 @@ fn (mut ac AllocChecker) walk_stmt(stmt &MemFlatNode, mut cleared_in_block map[s
 			unsafe { ac.case_conv_exempt_pos.free() }
 			ac.case_conv_exempt_pos = saved_cc_ex.move()
 			unsafe { saved_cc_ex.free() }
-			unsafe { ac.vl023_sorted_pos.free() }
-			ac.vl023_sorted_pos = saved_vl023.move()
-			unsafe { saved_vl023.free() }
-			unsafe { ac.vl024_emitted_pos.free() }
-			ac.vl024_emitted_pos = saved_vl024.move()
-			unsafe { saved_vl024.free() }
+			unsafe { ac.for_sorted_pos.free() }
+			ac.for_sorted_pos = saved_sorted_pos.move()
+			unsafe { saved_sorted_pos.free() }
+			unsafe { ac.builder_str_emitted_pos.free() }
+			ac.builder_str_emitted_pos = saved_builder_str_pos.move()
+			unsafe { saved_builder_str_pos.free() }
 			unsafe { ac.rune_loop_vars.free() }
 			ac.rune_loop_vars = saved_runes.move()
 			unsafe { saved_runes.free() }
@@ -845,10 +849,10 @@ fn (mut ac AllocChecker) walk_stmt(stmt &MemFlatNode, mut cleared_in_block map[s
 			unsafe { saved_resets.free() }
 			ac.loop_depth = saved_depth
 			ac.in_cold_exit = saved_cold
-			ac.in_vl021_chain = saved_chain
+			ac.in_array_chain = saved_chain
 		}
 		.assign_stmt {
-			if ac.pol.gc_none && ac.sev_vl018 != .off && stmt.op == .plus_assign
+			if ac.pol.gc_none && ac.sev_loop_concat != .off && stmt.op == .plus_assign
 				&& ac.loop_depth > 0 && !ac.in_cold_exit && stmt.lefts.len == 1
 				&& stmt.rights.len == 1 {
 				lhs0 := stmt.lefts[0]
@@ -858,7 +862,7 @@ fn (mut ac AllocChecker) walk_stmt(stmt &MemFlatNode, mut cleared_in_block map[s
 						if decl_d < ac.loop_depth && lhs_name !in ac.current_loop_reset_vars {
 							if lhs_name in ac.str_vars
 								|| top_level_rhs_is_string_concat(stmt.rights[0]) {
-								ac.emit('VL018', ac.sev_vl018, stmt.pos.line_nr, stmt.pos.col,
+								ac.emit('mem-loop-concat-alloc', ac.sev_loop_concat, stmt.pos.line_nr, stmt.pos.col,
 									"string '+=' inside loop leaks intermediate heap strings under -gc none")
 							}
 						}
@@ -988,17 +992,17 @@ fn (mut ac AllocChecker) walk_stmt(stmt &MemFlatNode, mut cleared_in_block map[s
 			}
 		}
 		.for_in_stmt {
-			if ac.sev_vl014 != .off && stmt.key_var == '' {
-				ac.check_vl014_for_in(stmt)
+			if ac.sev_map_keys != .off && stmt.key_var == '' {
+				ac.check_map_keys_for_in(stmt)
 			}
-			if ac.pol.gc_none && ac.sev_vl019 != .off && stmt.key_var == '' {
-				ac.check_vl019_for_in(stmt)
+			if ac.pol.gc_none && ac.sev_map_values != .off && stmt.key_var == '' {
+				ac.check_map_values_for_in(stmt)
 			}
-			if ac.pol.gc_none && ac.sev_vl023 != .off {
-				ac.check_vl023_for_in(stmt)
+			if ac.pol.gc_none && ac.sev_for_sorted != .off {
+				ac.check_sorted_for_in(stmt)
 			}
-			if ac.pol.gc_none && ac.sev_vl025 != .off && !stmt.val_is_mut {
-				ac.check_vl025_for_in(stmt)
+			if ac.pol.gc_none && ac.sev_string_bytes != .off && !stmt.val_is_mut {
+				ac.check_string_bytes_for_in(stmt)
 			}
 			ac.walk_expr(stmt.cond, mut cleared_in_block)
 			ac.walk_for_in_body(stmt)
@@ -1034,12 +1038,12 @@ fn (mut ac AllocChecker) walk_stmt(stmt &MemFlatNode, mut cleared_in_block map[s
 			}
 		}
 		.defer_stmt {
-			if ac.sev_vl020 != .off && ac.loop_depth > 0 && stmt.mode == .function {
+			if ac.sev_loop_defer != .off && ac.loop_depth > 0 && stmt.mode == .function {
 				if !ac.pol.v_caps().loop_defer_fn_multi_run {
-					ac.emit('VL020', ac.sev_vl020, stmt.pos.line_nr, stmt.pos.col,
+					ac.emit('mem-loop-defer-hazard', ac.sev_loop_defer, stmt.pos.line_nr, stmt.pos.col,
 						'defer(fn) inside loop runs only once at function exit with a hoisted capture, leaking iterations 0..N-2')
 				} else if stmt.captures_loop_local {
-					ac.emit('VL020', ac.sev_vl020, stmt.pos.line_nr, stmt.pos.col,
+					ac.emit('mem-loop-defer-hazard', ac.sev_loop_defer, stmt.pos.line_nr, stmt.pos.col,
 						'defer(fn) inside loop captures loop-local variable in shared function-scoped slot, causing repeated free/leak across iterations')
 				}
 			}
@@ -1196,7 +1200,7 @@ fn (mut ac AllocChecker) walk_anon_fn(expr &MemFlatNode) {
 	mut saved_vdepths := ac.var_decl_depth.clone()
 	saved_depth := ac.loop_depth
 	saved_cold := ac.in_cold_exit
-	saved_chain := ac.in_vl021_chain
+	saved_chain := ac.in_array_chain
 	mut saved_runes := ac.rune_loop_vars.clone()
 	mut saved_appended := ac.current_loop_appended.clone()
 	mut saved_resets := ac.current_loop_reset_vars.clone()
@@ -1205,7 +1209,7 @@ fn (mut ac AllocChecker) walk_anon_fn(expr &MemFlatNode) {
 	ac.var_decl_depth = map[string]int{}
 	ac.loop_depth = 0
 	ac.in_cold_exit = false
-	ac.in_vl021_chain = false
+	ac.in_array_chain = false
 	ac.rune_loop_vars = map[string]bool{}
 	ac.current_loop_appended = map[string]bool{}
 	ac.current_loop_reset_vars = map[string]bool{}
@@ -1229,7 +1233,7 @@ fn (mut ac AllocChecker) walk_anon_fn(expr &MemFlatNode) {
 	unsafe { ac.rune_loop_vars.free() }
 	ac.rune_loop_vars = saved_runes.move()
 	unsafe { saved_runes.free() }
-	ac.in_vl021_chain = saved_chain
+	ac.in_array_chain = saved_chain
 	ac.in_cold_exit = saved_cold
 	ac.loop_depth = saved_depth
 	unsafe { ac.var_decl_depth.free() }
@@ -1243,17 +1247,17 @@ fn (mut ac AllocChecker) walk_anon_fn(expr &MemFlatNode) {
 fn (mut ac AllocChecker) walk_expr(expr &MemFlatNode, mut cleared_in_block map[string]bool) {
 	match expr.kind {
 		.call_expr {
-			mut entered_vl021_chain := false
-			if ac.pol.gc_none && ac.sev_vl019 != .off && expr.is_method
+			mut entered_array_chain := false
+			if ac.pol.gc_none && ac.sev_map_values != .off && expr.is_method
 				&& (expr.name == 'any' || expr.name == 'all' || expr.name == 'filter') {
 				left_u := unwrap_par_expr(expr.left)
 				if left_u.kind == .call_expr && left_u.is_method && left_u.name == 'values'
 					&& left_u.args.len == 0 && ac.receiver_is_map(left_u.left) {
-					ac.emit('VL019', ac.sev_vl019, expr.pos.line_nr, expr.pos.col,
+					ac.emit('mem-map-values-alloc', ac.sev_map_values, expr.pos.line_nr, expr.pos.col,
 						'values() allocates a temporary array under -gc none; if receiver is a map, iterate directly with for _, v in m')
 				}
 			}
-			if ac.pol.gc_none && ac.sev_vl025 != .off && expr.is_method
+			if ac.pol.gc_none && ac.sev_string_bytes != .off && expr.is_method
 				&& (expr.name == 'any' || expr.name == 'all' || expr.name == 'filter') {
 				left_u := unwrap_par_expr(expr.left)
 				if left_u.kind == .call_expr && left_u.is_method && left_u.name == 'bytes'
@@ -1261,43 +1265,43 @@ fn (mut ac AllocChecker) walk_expr(expr &MemFlatNode, mut cleared_in_block map[s
 					recv_u := unwrap_par_expr(left_u.left)
 					if recv_u.kind != .char_literal {
 						if expr.name == 'filter' {
-							if !(ac.sev_vl002 != .off && ac.loop_depth > 0 && !ac.in_cold_exit) {
-								ac.emit('VL025', ac.sev_vl025, expr.pos.line_nr, expr.pos.col,
+							if !(ac.sev_loop_alloc != .off && ac.loop_depth > 0 && !ac.in_cold_exit) {
+								ac.emit('mem-string-bytes-alloc', ac.sev_string_bytes, expr.pos.line_nr, expr.pos.col,
 									'bytes().filter(...) allocates two temporary []u8 slices under -gc none; if receiver is a string, filter bytes directly into a preallocated []u8')
 							}
 						} else if !ac.is_v053_fused_bytes_pred(expr, left_u) {
-							ac.emit('VL025', ac.sev_vl025, expr.pos.line_nr, expr.pos.col,
+							ac.emit('mem-string-bytes-alloc', ac.sev_string_bytes, expr.pos.line_nr, expr.pos.col,
 								'bytes() heap-copies into a temporary []u8 under -gc none; if receiver is a string, scan bytes directly with for i := 0; i < s.len; i++')
 						}
 					}
 				}
 			}
-			if ac.pol.gc_none && ac.sev_vl026 != .off && expr.is_method && expr.args.len == 0
+			if ac.pol.gc_none && ac.sev_split_index != .off && expr.is_method && expr.args.len == 0
 				&& (expr.name == 'first' || expr.name == 'last') {
 				left_u := unwrap_par_expr(expr.left)
-				if ac.is_vl026_split_call(left_u)
-					&& !ac.vl026_suppressed_by_vl002(left_u.name) {
-					ac.emit('VL026', ac.sev_vl026, expr.pos.line_nr, expr.pos.col, vl026_message(left_u,
+				if ac.is_split_index_call(left_u)
+					&& !ac.split_index_suppressed_by_loop_alloc(left_u.name) {
+					ac.emit('mem-split-index-alloc', ac.sev_split_index, expr.pos.line_nr, expr.pos.col, split_index_alloc_message(left_u,
 						true))
 				}
 			}
-			if ac.pol.gc_none && ac.sev_vl021 != .off && ac.loop_depth > 0 && !ac.in_cold_exit
-				&& !ac.in_vl021_chain && expr.pos.pos !in ac.vl023_sorted_pos && expr.is_method
-				&& is_vl021_outer_array_helper(expr.name) {
+			if ac.pol.gc_none && ac.sev_chained_array != .off && ac.loop_depth > 0 && !ac.in_cold_exit
+				&& !ac.in_array_chain && expr.pos.pos !in ac.for_sorted_pos && expr.is_method
+				&& is_outer_array_chain_helper(expr.name) {
 				left_u := unwrap_par_expr(expr.left)
 				if left_u.kind == .call_expr && left_u.is_method
-					&& is_vl021_inner_array_helper(left_u.name) {
-					ac.emit('VL021', ac.sev_vl021, expr.pos.line_nr, expr.pos.col,
+					&& is_inner_array_chain_helper(left_u.name) {
+					ac.emit('mem-chained-array-alloc', ac.sev_chained_array, expr.pos.line_nr, expr.pos.col,
 						'chained array helper allocates an anonymous temporary slice in loop under -gc none; use an explicit loop or strings.Builder')
-					entered_vl021_chain = true
+					entered_array_chain = true
 				}
 			}
-			if ac.pol.gc_none && ac.sev_vl024 != .off && expr.is_method {
-				ac.check_vl024_builder_str_expr(expr.left)
+			if ac.pol.gc_none && ac.sev_builder_str != .off && expr.is_method {
+				ac.check_builder_str_expr(expr.left)
 			}
-			if ac.pol.gc_none && ac.sev_vl022 != .off && ac.loop_depth > 0 && !ac.in_cold_exit
+			if ac.pol.gc_none && ac.sev_loop_case != .off && ac.loop_depth > 0 && !ac.in_cold_exit
 				&& expr.pos.pos !in ac.case_conv_exempt_pos && ac.is_alloc_case_conv_call(expr) {
-				ac.emit('VL022', ac.sev_vl022, expr.pos.line_nr, expr.pos.col,
+				ac.emit('mem-loop-case-alloc', ac.sev_loop_case, expr.pos.line_nr, expr.pos.col,
 					'case conversion allocates a heap string inside loop under -gc none; bind to a local and free it or hoist if loop-invariant')
 			}
 			backing := array_backing_free_target(expr, ac.tree.empty)
@@ -1379,19 +1383,19 @@ fn (mut ac AllocChecker) walk_expr(expr &MemFlatNode, mut cleared_in_block map[s
 					}
 				}
 			}
-			prev_chain := ac.in_vl021_chain
-			if entered_vl021_chain {
-				ac.in_vl021_chain = true
+			prev_chain := ac.in_array_chain
+			if entered_array_chain {
+				ac.in_array_chain = true
 			}
 			if backing.kind != .ident {
 				ac.walk_expr(expr.left, mut cleared_in_block)
 			}
-			ac.in_vl021_chain = prev_chain
-			is_non_owning_sink := ac.pol.gc_none && ac.sev_vl024 != .off
-				&& is_vl024_non_owning_sink(expr.name, ac.pol)
+			ac.in_array_chain = prev_chain
+			is_non_owning_sink := ac.pol.gc_none && ac.sev_builder_str != .off
+				&& is_builder_str_non_owning_sink(expr.name, ac.pol)
 			for arg in expr.args {
 				if is_non_owning_sink {
-					ac.check_vl024_builder_str_expr(arg.expr)
+					ac.check_builder_str_expr(arg.expr)
 				}
 				if !arg.is_mut {
 					ac.mark_escape_if_bare_ident(arg.expr)
@@ -1405,16 +1409,16 @@ fn (mut ac AllocChecker) walk_expr(expr &MemFlatNode, mut cleared_in_block map[s
 			}
 		}
 		.infix_expr {
-			if ac.sev_vl022 != .off && ac.pol.gc_none && ac.loop_depth > 0
+			if ac.sev_loop_case != .off && ac.pol.gc_none && ac.loop_depth > 0
 				&& ac.pol.v_caps().fused_lower_ascii_lit_eq {
 				if fused := ac.tree.fused_literal_comparison_call(expr, 'to_lower_ascii') {
 					ac.case_conv_exempt_pos[fused.pos.pos] = true
 				}
 			}
-			if ac.pol.gc_none && ac.sev_vl024 != .off
+			if ac.pol.gc_none && ac.sev_builder_str != .off
 				&& expr.op in [.eq, .ne, .plus, .key_in, .not_in] {
-				ac.check_vl024_builder_str_expr(expr.left)
-				ac.check_vl024_builder_str_expr(expr.right)
+				ac.check_builder_str_expr(expr.left)
+				ac.check_builder_str_expr(expr.right)
 			}
 			if expr.op == .left_shift {
 				ac.mark_escape_if_bare_ident(expr.right)
@@ -1433,12 +1437,12 @@ fn (mut ac AllocChecker) walk_expr(expr &MemFlatNode, mut cleared_in_block map[s
 					ac.mark_deep_elem_escape_expr_to(expr.right, '', false)
 				}
 			}
-			if ac.sev_vl015 != .off && ac.loop_depth > 0
+			if ac.sev_linear_slice != .off && ac.loop_depth > 0
 				&& (expr.op == .key_in || expr.op == .not_in) {
 				if expr.right.kind == .ident {
 					sname := expr.right.name
 					if sname in ac.growable_slices && sname in ac.current_loop_appended {
-						ac.emit('VL015', ac.sev_vl015, expr.pos.line_nr, expr.pos.col,
+						ac.emit('mem-linear-slice-perf', ac.sev_linear_slice, expr.pos.line_nr, expr.pos.col,
 							'linear in/!in membership check on slice growing in the same loop')
 					}
 				}
@@ -1511,35 +1515,35 @@ fn (mut ac AllocChecker) walk_expr(expr &MemFlatNode, mut cleared_in_block map[s
 		}
 		.selector_expr {
 			mut entered_len_chain := false
-			if ac.pol.gc_none && ac.sev_vl024 != .off {
-				ac.check_vl024_builder_str_expr(expr.expr)
+			if ac.pol.gc_none && ac.sev_builder_str != .off {
+				ac.check_builder_str_expr(expr.expr)
 			}
-			if ac.pol.gc_none && ac.sev_vl021 != .off && expr.field_name == 'len' {
+			if ac.pol.gc_none && ac.sev_chained_array != .off && expr.field_name == 'len' {
 				inner := unwrap_par_expr(expr.expr)
 				if inner.kind == .call_expr && inner.is_method && inner.name == 'filter' {
-					ac.emit('VL021', ac.sev_vl021, expr.pos.line_nr, expr.pos.col,
+					ac.emit('mem-chained-array-alloc', ac.sev_chained_array, expr.pos.line_nr, expr.pos.col,
 						'filter(...).len allocates and leaks a temporary slice under -gc none; use any(...) or count(...)')
 					entered_len_chain = true
 				}
 			}
-			prev_chain := ac.in_vl021_chain
+			prev_chain := ac.in_array_chain
 			if entered_len_chain {
-				ac.in_vl021_chain = true
+				ac.in_array_chain = true
 			}
 			ac.walk_expr(expr.expr, mut cleared_in_block)
-			ac.in_vl021_chain = prev_chain
+			ac.in_array_chain = prev_chain
 			if expr.or_block.kind == .block {
 				ac.walk_stmts(expr.or_block.stmts)
 			}
 		}
 		.index_expr {
-			if ac.pol.gc_none && ac.sev_vl026 != .off && expr.index.kind != .range_expr {
+			if ac.pol.gc_none && ac.sev_split_index != .off && expr.index.kind != .range_expr {
 				left_u := unwrap_par_expr(expr.left)
-				if ac.is_vl026_split_call(left_u)
-					&& !ac.vl026_suppressed_by_vl002(left_u.name) {
+				if ac.is_split_index_call(left_u)
+					&& !ac.split_index_suppressed_by_loop_alloc(left_u.name) {
 					idx_u := unwrap_par_expr(expr.index)
 					is_zero := idx_u.kind == .integer_literal && idx_u.val == '0'
-					ac.emit('VL026', ac.sev_vl026, expr.pos.line_nr, expr.pos.col, vl026_message(left_u,
+					ac.emit('mem-split-index-alloc', ac.sev_split_index, expr.pos.line_nr, expr.pos.col, split_index_alloc_message(left_u,
 						is_zero))
 				}
 			}
@@ -1561,8 +1565,8 @@ fn (mut ac AllocChecker) walk_expr(expr &MemFlatNode, mut cleared_in_block map[s
 		}
 		.string_inter_literal {
 			for ex in expr.exprs {
-				if ac.pol.gc_none && ac.sev_vl024 != .off {
-					ac.check_vl024_builder_str_expr(ex)
+				if ac.pol.gc_none && ac.sev_builder_str != .off {
+					ac.check_builder_str_expr(ex)
 				}
 				ac.walk_expr(ex, mut cleared_in_block)
 			}
@@ -1647,11 +1651,11 @@ fn (mut ac AllocChecker) mark_deep_elem_escape_expr_to(expr &MemFlatNode, target
 	}
 }
 
-fn (mut ac AllocChecker) check_vl023_for_in(stmt &MemFlatNode) {
+fn (mut ac AllocChecker) check_sorted_for_in(stmt &MemFlatNode) {
 	cond := unwrap_par_expr(stmt.cond)
 	if cond.kind == .call_expr && cond.is_method
 		&& (cond.name == 'sorted' || cond.name == 'sorted_with_compare') {
-		ac.vl023_sorted_pos[cond.pos.pos] = true
+		ac.for_sorted_pos[cond.pos.pos] = true
 		recv := unwrap_par_expr(cond.left)
 		is_temp := match recv.kind {
 			.call_expr, .or_expr { true }
@@ -1660,33 +1664,33 @@ fn (mut ac AllocChecker) check_vl023_for_in(stmt &MemFlatNode) {
 			else { false }
 		}
 		if is_temp {
-			ac.emit('VL023', ac.sev_vl023, stmt.pos.line_nr, stmt.pos.col,
+			ac.emit('mem-for-sorted-alloc', ac.sev_for_sorted, stmt.pos.line_nr, stmt.pos.col,
 				'.sorted() on temporary allocates and leaks two arrays in for-in under -gc none; bind to mut local, call .sort(), and defer free (use .clear() before .free() if elements escape)')
 		} else {
-			ac.emit('VL023', ac.sev_vl023, stmt.pos.line_nr, stmt.pos.col,
+			ac.emit('mem-for-sorted-alloc', ac.sev_for_sorted, stmt.pos.line_nr, stmt.pos.col,
 				'.sorted() deep-clones into an anonymous temporary in for-in under -gc none; bind to mut local and defer free (do not mutate caller slice)')
 		}
 	}
 }
 
-fn (mut ac AllocChecker) check_vl024_builder_str_expr(expr &MemFlatNode) {
+fn (mut ac AllocChecker) check_builder_str_expr(expr &MemFlatNode) {
 	inner := unwrap_par_expr(expr)
 	if inner.kind == .call_expr && inner.is_method && inner.name == 'str' && inner.args.len == 0 {
 		recv := unwrap_par_expr(inner.left)
-		if recv.kind == .ident && inner.pos.pos !in ac.vl024_emitted_pos {
+		if recv.kind == .ident && inner.pos.pos !in ac.builder_str_emitted_pos {
 			if builder := ac.builders[recv.name] {
 				if builder.arena_owned && inner.pos.pos in ac.arena_allocations {
 					return
 				}
-				ac.vl024_emitted_pos[inner.pos.pos] = true
-				ac.emit('VL024', ac.sev_vl024, inner.pos.line_nr, inner.pos.col,
+				ac.builder_str_emitted_pos[inner.pos.pos] = true
+				ac.emit('mem-builder-str-leak', ac.sev_builder_str, inner.pos.line_nr, inner.pos.col,
 					'builder .str() passed to non-owning sink or expression leaks materialized string under -gc none; bind to local and free')
 			}
 		}
 	}
 }
 
-fn is_vl024_non_owning_sink(fn_name string, pol config.Policy) bool {
+fn is_builder_str_non_owning_sink(fn_name string, pol config.Policy) bool {
 	sname := short_fn_name(fn_name)
 	if sname == 'write_string' || sname == 'writeln' || sname == 'write_file' || sname == 'hexhash'
 		|| sname == 'println' || sname == 'print' || sname == 'eprintln' || sname == 'eprint' {
@@ -1695,13 +1699,13 @@ fn is_vl024_non_owning_sink(fn_name string, pol config.Policy) bool {
 	return pol.is_non_owning_string_sink(sname)
 }
 
-fn (mut ac AllocChecker) check_vl025_for_in(stmt &MemFlatNode) {
+fn (mut ac AllocChecker) check_string_bytes_for_in(stmt &MemFlatNode) {
 	cond := unwrap_par_expr(stmt.cond)
 	if cond.kind == .call_expr && cond.is_method && cond.name == 'bytes' && cond.args.len == 0 {
 		recv_u := unwrap_par_expr(cond.left)
 		if recv_u.kind != .char_literal
 			&& !(recv_u.kind == .string_literal && ac.pol.v_caps().fused_string_bytes_pred) {
-			ac.emit('VL025', ac.sev_vl025, stmt.pos.line_nr, stmt.pos.col,
+			ac.emit('mem-string-bytes-alloc', ac.sev_string_bytes, stmt.pos.line_nr, stmt.pos.col,
 				'bytes() heap-copies into a temporary []u8 under -gc none; if receiver is a string, scan bytes directly with for i := 0; i < s.len; i++')
 		}
 	}
@@ -1773,7 +1777,7 @@ fn (ac &AllocChecker) receiver_is_map(raw &MemFlatNode) bool {
 		|| (typ.idx() == '' && recv.kind == .ident && recv.name in ac.map_vars)
 }
 
-fn (ac &AllocChecker) is_vl026_split_call(call &MemFlatNode) bool {
+fn (ac &AllocChecker) is_split_index_call(call &MemFlatNode) bool {
 	if call.kind != .call_expr || !call.is_method
 		|| call.name !in ['fields', 'split', 'split_into_lines', 'split_any'] {
 		return false
@@ -1787,12 +1791,12 @@ fn (ac &AllocChecker) is_vl026_split_call(call &MemFlatNode) bool {
 		|| call.name != 'fields'
 }
 
-fn (ac &AllocChecker) vl026_suppressed_by_vl002(inner_name string) bool {
-	return (inner_name == 'split' || inner_name == 'split_into_lines') && ac.sev_vl002 != .off
+fn (ac &AllocChecker) split_index_suppressed_by_loop_alloc(inner_name string) bool {
+	return (inner_name == 'split' || inner_name == 'split_into_lines') && ac.sev_loop_alloc != .off
 		&& ac.loop_depth > 0 && !ac.in_cold_exit
 }
 
-fn vl026_message(inner &MemFlatNode, is_first_or_last bool) string {
+fn split_index_alloc_message(inner &MemFlatNode, is_first_or_last bool) string {
 	if inner.name == 'split' && inner.args.len == 1 && is_first_or_last {
 		arg0 := unwrap_par_expr(inner.args[0].expr)
 		if arg0.kind == .string_literal && arg0.val.len > 0 {
@@ -1875,12 +1879,12 @@ fn is_case_conv_method(name string) bool {
 		|| name == 'to_upper_ascii'
 }
 
-fn is_vl021_outer_array_helper(name string) bool {
+fn is_outer_array_chain_helper(name string) bool {
 	return name == 'filter' || name == 'map' || name == 'sorted' || name == 'join' || name == 'any'
 		|| name == 'all'
 }
 
-fn is_vl021_inner_array_helper(name string) bool {
+fn is_inner_array_chain_helper(name string) bool {
 	return name == 'filter' || name == 'map' || name == 'sorted'
 }
 
@@ -2059,14 +2063,14 @@ fn top_level_rhs_is_string_concat(expr &MemFlatNode) bool {
 	return false
 }
 
-fn (mut ac AllocChecker) check_vl014_for_in(stmt &MemFlatNode) {
+fn (mut ac AllocChecker) check_map_keys_for_in(stmt &MemFlatNode) {
 	cond := unwrap_par_expr(stmt.cond)
 	if cond.kind == .call_expr {
 		if cond.is_method && cond.name == 'keys' && cond.args.len == 0 {
 			recv := unwrap_par_expr(cond.left)
 			if recv.kind == .ident && recv.name in ac.map_vars {
-				if !for_body_disallows_vl014(stmt.stmts, recv.name) {
-					ac.emit('VL014', ac.sev_vl014, stmt.pos.line_nr, stmt.pos.col,
+				if !for_body_disallows_direct_map_iteration(stmt.stmts, recv.name) {
+					ac.emit('mem-map-keys-alloc', ac.sev_map_keys, stmt.pos.line_nr, stmt.pos.col,
 						'for-in iterates over map.keys() allocating a temporary slice; iterate map directly')
 				}
 			}
@@ -2074,13 +2078,13 @@ fn (mut ac AllocChecker) check_vl014_for_in(stmt &MemFlatNode) {
 	}
 }
 
-fn (mut ac AllocChecker) check_vl019_for_in(stmt &MemFlatNode) {
+fn (mut ac AllocChecker) check_map_values_for_in(stmt &MemFlatNode) {
 	cond := unwrap_par_expr(stmt.cond)
 	if cond.kind == .call_expr {
 		if cond.is_method && cond.name == 'values' && cond.args.len == 0 && ac.receiver_is_map(cond.left) {
 			recv_name := base_ident_name(cond.left)
-			if recv_name == '' || !for_body_disallows_vl014(stmt.stmts, recv_name) {
-				ac.emit('VL019', ac.sev_vl019, stmt.pos.line_nr, stmt.pos.col,
+			if recv_name == '' || !for_body_disallows_direct_map_iteration(stmt.stmts, recv_name) {
+				ac.emit('mem-map-values-alloc', ac.sev_map_values, stmt.pos.line_nr, stmt.pos.col,
 					'values() allocates a temporary array under -gc none; if receiver is a map, iterate directly with for _, v in m')
 			}
 		}
@@ -2177,16 +2181,16 @@ fn expr_is_direct_ident(expr &MemFlatNode, target string) bool {
 	return false
 }
 
-fn for_body_disallows_vl014(stmts []&MemFlatNode, m_name string) bool {
+fn for_body_disallows_direct_map_iteration(stmts []&MemFlatNode, m_name string) bool {
 	for stmt in stmts {
-		if stmt_disallows_vl014(stmt, m_name) {
+		if stmt_disallows_direct_map_iteration(stmt, m_name) {
 			return true
 		}
 	}
 	return false
 }
 
-fn stmt_disallows_vl014(stmt &MemFlatNode, m_name string) bool {
+fn stmt_disallows_direct_map_iteration(stmt &MemFlatNode, m_name string) bool {
 	match stmt.kind {
 		.assign_stmt {
 			for lhs in stmt.lefts {
@@ -2195,57 +2199,57 @@ fn stmt_disallows_vl014(stmt &MemFlatNode, m_name string) bool {
 				}
 			}
 			for rhs in stmt.rights {
-				if expr_disallows_vl014(rhs, m_name) {
+				if expr_disallows_direct_map_iteration(rhs, m_name) {
 					return true
 				}
 			}
 		}
 		.expr_stmt {
-			return expr_disallows_vl014(stmt.expr, m_name)
+			return expr_disallows_direct_map_iteration(stmt.expr, m_name)
 		}
 		.return_stmt {
 			for ex in stmt.exprs {
-				if expr_disallows_vl014(ex, m_name) {
+				if expr_disallows_direct_map_iteration(ex, m_name) {
 					return true
 				}
 			}
 		}
 		.block {
-			return for_body_disallows_vl014(stmt.stmts, m_name)
+			return for_body_disallows_direct_map_iteration(stmt.stmts, m_name)
 		}
 		.defer_stmt {
-			return for_body_disallows_vl014(stmt.stmts, m_name)
+			return for_body_disallows_direct_map_iteration(stmt.stmts, m_name)
 		}
 		.for_in_stmt {
-			if expr_disallows_vl014(stmt.cond, m_name) {
+			if expr_disallows_direct_map_iteration(stmt.cond, m_name) {
 				return true
 			}
-			return for_body_disallows_vl014(stmt.stmts, m_name)
+			return for_body_disallows_direct_map_iteration(stmt.stmts, m_name)
 		}
 		.for_stmt {
-			if expr_disallows_vl014(stmt.cond, m_name) {
+			if expr_disallows_direct_map_iteration(stmt.cond, m_name) {
 				return true
 			}
-			return for_body_disallows_vl014(stmt.stmts, m_name)
+			return for_body_disallows_direct_map_iteration(stmt.stmts, m_name)
 		}
 		.for_c_stmt {
-			if stmt.has_init && stmt_disallows_vl014(stmt.init, m_name) {
+			if stmt.has_init && stmt_disallows_direct_map_iteration(stmt.init, m_name) {
 				return true
 			}
-			if stmt.has_cond && expr_disallows_vl014(stmt.cond, m_name) {
+			if stmt.has_cond && expr_disallows_direct_map_iteration(stmt.cond, m_name) {
 				return true
 			}
-			return for_body_disallows_vl014(stmt.stmts, m_name)
+			return for_body_disallows_direct_map_iteration(stmt.stmts, m_name)
 		}
 		.assert_stmt {
-			return expr_disallows_vl014(stmt.expr, m_name)
+			return expr_disallows_direct_map_iteration(stmt.expr, m_name)
 		}
 		else {}
 	}
 	return false
 }
 
-fn expr_disallows_vl014(expr &MemFlatNode, m_name string) bool {
+fn expr_disallows_direct_map_iteration(expr &MemFlatNode, m_name string) bool {
 	match expr.kind {
 		.anon_fn {
 			return true
@@ -2254,90 +2258,90 @@ fn expr_disallows_vl014(expr &MemFlatNode, m_name string) bool {
 			if base_ident_name(expr.expr) == m_name {
 				return true
 			}
-			return expr_disallows_vl014(expr.expr, m_name)
+			return expr_disallows_direct_map_iteration(expr.expr, m_name)
 		}
 		.infix_expr {
 			if expr.op == .left_shift && base_ident_name(expr.left) == m_name {
 				return true
 			}
-			return expr_disallows_vl014(expr.left, m_name)
-				|| expr_disallows_vl014(expr.right, m_name)
+			return expr_disallows_direct_map_iteration(expr.left, m_name)
+				|| expr_disallows_direct_map_iteration(expr.right, m_name)
 		}
 		.call_expr {
 			if expr.is_method && base_ident_name(expr.left) == m_name && expr.name != 'len' {
 				return true
 			}
-			if expr_disallows_vl014(expr.left, m_name) {
+			if expr_disallows_direct_map_iteration(expr.left, m_name) {
 				return true
 			}
 			for arg in expr.args {
 				if expr_is_direct_ident(arg.expr, m_name) {
 					return true
 				}
-				if expr_disallows_vl014(arg.expr, m_name) {
+				if expr_disallows_direct_map_iteration(arg.expr, m_name) {
 					return true
 				}
 			}
-			if expr.or_block.kind == .block && for_body_disallows_vl014(expr.or_block.stmts, m_name) {
+			if expr.or_block.kind == .block && for_body_disallows_direct_map_iteration(expr.or_block.stmts, m_name) {
 				return true
 			}
 		}
 		.if_expr {
 			for br in expr.branches {
-				if expr_disallows_vl014(br.cond, m_name) {
+				if expr_disallows_direct_map_iteration(br.cond, m_name) {
 					return true
 				}
-				if for_body_disallows_vl014(br.stmts, m_name) {
+				if for_body_disallows_direct_map_iteration(br.stmts, m_name) {
 					return true
 				}
 			}
 		}
 		.match_expr {
-			if expr_disallows_vl014(expr.cond, m_name) {
+			if expr_disallows_direct_map_iteration(expr.cond, m_name) {
 				return true
 			}
 			for br in expr.branches {
-				if for_body_disallows_vl014(br.stmts, m_name) {
+				if for_body_disallows_direct_map_iteration(br.stmts, m_name) {
 					return true
 				}
 			}
 		}
 		.par_expr {
-			return expr_disallows_vl014(expr.expr, m_name)
+			return expr_disallows_direct_map_iteration(expr.expr, m_name)
 		}
 		.selector_expr {
-			return expr_disallows_vl014(expr.expr, m_name)
+			return expr_disallows_direct_map_iteration(expr.expr, m_name)
 		}
 		.index_expr {
-			return expr_disallows_vl014(expr.left, m_name)
-				|| expr_disallows_vl014(expr.index, m_name)
+			return expr_disallows_direct_map_iteration(expr.left, m_name)
+				|| expr_disallows_direct_map_iteration(expr.index, m_name)
 		}
 		.prefix_expr {
-			return expr_disallows_vl014(expr.right, m_name)
+			return expr_disallows_direct_map_iteration(expr.right, m_name)
 		}
 		.cast_expr {
-			return expr_disallows_vl014(expr.expr, m_name)
+			return expr_disallows_direct_map_iteration(expr.expr, m_name)
 		}
 		.unsafe_expr {
-			return expr_disallows_vl014(expr.expr, m_name)
+			return expr_disallows_direct_map_iteration(expr.expr, m_name)
 		}
 		.array_init {
 			for ex in expr.exprs {
-				if expr_disallows_vl014(ex, m_name) {
+				if expr_disallows_direct_map_iteration(ex, m_name) {
 					return true
 				}
 			}
 		}
 		.struct_init {
 			for f in expr.init_fields {
-				if expr_disallows_vl014(f.expr, m_name) {
+				if expr_disallows_direct_map_iteration(f.expr, m_name) {
 					return true
 				}
 			}
 		}
 		.string_inter_literal {
 			for ex in expr.exprs {
-				if expr_disallows_vl014(ex, m_name) {
+				if expr_disallows_direct_map_iteration(ex, m_name) {
 					return true
 				}
 			}
@@ -2367,7 +2371,7 @@ fn (mut c ScopedAllocChecker) note_bucket_append(raw &MemFlatNode) {
 	}
 }
 
-// Keep indexed buckets separate from the existing bare-slice VL015 check.
+// Keep indexed buckets separate from the existing bare-slice mem-linear-slice-perf check.
 // A read only counts if the same loop subsequently appends the tested value
 // to the same bucket, not just somewhere else in the map.
 fn (mut c ScopedAllocChecker) note_bucket_use(expr &MemFlatNode) {

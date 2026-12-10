@@ -51,7 +51,7 @@ fn print_usage() {
 	println('usage: vlint [options] [root_dir]
        vlint check-config [--config <vlint.toml>] [root_dir]
        vlint explain-path [--config <vlint.toml>] <rel_path> [root_dir]
-       vlint explain <VLNNN>  (alias: --explain)
+       vlint explain <rule-id>  (alias: --explain)
        vlint init --template <name> [--out <vlint.toml>]
        vlint --list-rules [--verbose|-v|--markdown]
        vlint --version|-V
@@ -501,7 +501,9 @@ fn run_cli(args []string) int {
 			} else if cli.markdown {
 				print(config.format_rules_markdown())
 			} else {
-				for id in config.known_rules {
+				ids := config.known_rule_ids()
+				defer { unsafe { (&array(&ids)).free() } }
+				for id in ids {
 					println(id)
 				}
 			}

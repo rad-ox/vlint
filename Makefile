@@ -73,7 +73,7 @@ vet: pin
 	if [ -n "$$out" ]; then echo "$$out" >&2; exit 1; fi
 
 test-unit: pin $(FLAT_DIR)/ready
-	VJOBS=1 '$(V)' $(V_PATH) -W -gc none test vlint/engine/lifetime_test.v vlint/rules/memory_alloc_rules_test.v
+	VJOBS=1 '$(V)' $(V_PATH) -W -gc none test vlint/config/anticollision_invariants_test.v vlint/engine/lifetime_test.v vlint/rules/memory_alloc_rules_test.v
 	VJOBS=1 VMODULES="$(CURDIR)/bridges" '$(V)' -W -gc none test bridges/drift_v/drift_checks_test.v
 
 test: pin $(FLAT_DIR)/ready

@@ -5,11 +5,14 @@ import v.flat
 import v.token
 import vlint.config
 
-// check_float_product_sign evaluates VL053 on relational comparisons (>, >=, <, <=)
+// check_float_product_sign evaluates ffi-float-product-sign-bug on relational comparisons (>, >=, <, <=)
 // between a product of two non-constant floats and zero.
 fn (mut fc FfiChecker) check_float_product_sign(n &flat.Node, vars &FfiBindings) {
-	if fc.sev_vl053 == .off || n.kind != .infix || n.op !in [.gt, .ge, .lt, .le]
-		|| n.children_count < 2 {
+	if n.kind != .infix || n.op !in [.gt, .ge, .lt, .le] || n.children_count < 2 {
+		return
+	}
+	sev := fc.severity('ffi-float-product-sign-bug')
+	if sev == .off {
 		return
 	}
 	a := fc.ast
@@ -29,7 +32,7 @@ fn (mut fc FfiChecker) check_float_product_sign(n &flat.Node, vars &FfiBindings)
 	mr := unwrap_ffi_expr(a, a.child_node(prod, 1))
 	if expr_is_float(a, ml, vars.float_vars) && expr_is_float(a, mr, vars.float_vars)
 		&& finite_float_constant(a, ml) == none && finite_float_constant(a, mr) == none {
-		fc.emit('VL053', fc.sev_vl053, n.pos,
+		fc.emit('ffi-float-product-sign-bug', sev, n.pos,
 			'multiplying two floats to check sign can underflow to 0.0 or overflow; compare operand signs directly')
 	}
 }
@@ -163,8 +166,12 @@ fn (fc &FfiChecker) record_div64_guards_from_if(cond &flat.Node, want_less bool,
 }
 
 fn (mut fc FfiChecker) check_div64_call(call &flat.Node, callee &flat.Node, vars &FfiBindings) {
-	if fc.sev_vl054 == .off || call.children_count != 4
+	if call.children_count != 4
 		|| !is_math_bits_div64_call(fc.ast, callee, fc.float_guards.import_aliases) {
+		return
+	}
+	sev := fc.severity('ffi-div64-hi-unchecked')
+	if sev == .off {
 		return
 	}
 	a := fc.ast
@@ -183,7 +190,7 @@ fn (mut fc FfiChecker) check_div64_call(call &flat.Node, callee &flat.Node, vars
 			return
 		}
 	}
-	fc.emit('VL054', fc.sev_vl054, call.pos,
+	fc.emit('ffi-div64-hi-unchecked', sev, call.pos,
 		'math.bits.div_64(hi, lo, y) panics with hardware #DE when hi >= y; prove hi < y before calling')
 }
 
@@ -280,7 +287,7 @@ fn header_guard_summary(stack []HeaderGuardFrame) (bool, bool, bool, bool) {
 	return arch, msvc, tcc, winnt
 }
 
-// check_local_c_header_source scans the text of a local C header included at pos for VL055 hazards.
+// check_local_c_header_source scans the text of a local C header included at pos for ffi-local-header-hazard.
 pub fn check_local_c_header_source(file_path string, src string, pos token.Pos, ast &flat.FlatAst, header_src string, sev config.Severity) []config.Finding {
 	if sev == .off || header_src == '' {
 		return []config.Finding{}
@@ -368,10 +375,10 @@ pub fn check_local_c_header_source(file_path string, src string, pos token.Pos, 
 				file:        file_path
 				line:        line0 + 1
 				col:         col0 + 1
-				rule_id:     'VL055'
+				rule_id:     'ffi-local-header-hazard'
 				severity:    sev
 				message:     'included local C header pulls in an ISA intrinsic header without an architecture #if guard'
-				fingerprint: config.make_fingerprint(file_path, 'VL055', line_text)
+				fingerprint: config.make_fingerprint(file_path, 'ffi-local-header-hazard', line_text)
 			}
 			unsafe { line_text.free() }
 		}
@@ -383,10 +390,10 @@ pub fn check_local_c_header_source(file_path string, src string, pos token.Pos, 
 				file:        file_path
 				line:        line0 + 1
 				col:         col0 + 1
-				rule_id:     'VL055'
+				rule_id:     'ffi-local-header-hazard'
 				severity:    sev
 				message:     'included local C header uses Win32 Vista+/Win7+ API without !defined(__TINYC__) and _WIN32_WINNT guard'
-				fingerprint: config.make_fingerprint(file_path, 'VL055', line_text)
+				fingerprint: config.make_fingerprint(file_path, 'ffi-local-header-hazard', line_text)
 			}
 			unsafe { line_text.free() }
 		}
@@ -431,9 +438,9 @@ fn resolve_local_header_path(root string, file_path string, directive string) st
 	return os.join_path(dir, raw)
 }
 
-// check_local_c_headers evaluates VL055 on local quoted C headers included by ast.
+// check_local_c_headers evaluates ffi-local-header-hazard on local quoted C headers included by ast.
 pub fn check_local_c_headers(root string, file_path string, src string, ast &flat.FlatAst, pol config.Policy) []config.Finding {
-	sev := pol.effective_severity('VL055', file_path)
+	sev := pol.effective_severity('ffi-local-header-hazard', file_path)
 	if sev == .off || root == '' {
 		return []config.Finding{}
 	}

@@ -32,16 +32,6 @@ struct FfiChecker {
 	src                string
 	ast                &flat.FlatAst
 	pol                config.Policy
-	sev_vl001          config.Severity
-	sev_vl004          config.Severity
-	sev_vl005          config.Severity
-	sev_vl007          config.Severity
-	sev_vl031          config.Severity
-	sev_vl043          config.Severity
-	sev_vl045          config.Severity
-	sev_vl049          config.Severity
-	sev_vl053          config.Severity
-	sev_vl054          config.Severity
 	local_memdup_align bool
 	float_guards       FloatGuardScope
 mut:
@@ -145,23 +135,13 @@ pub fn check_ffi_rules_with_guards(file_path string, src string, ast &flat.FlatA
 	collect_file_float_guard_helpers(ast, mut helpers)
 	import_aliases := ffi_import_aliases(ast)
 	defer { unsafe { import_aliases.free() } }
-	sev_vl043 := pol.effective_severity('VL043', file_path)
 	mut fc := FfiChecker{
 		file_path:          file_path
 		src:                src
 		ast:                ast
 		pol:                pol
-		sev_vl001:          pol.effective_severity('VL001', file_path)
-		sev_vl004:          pol.effective_severity('VL004', file_path)
-		sev_vl005:          pol.effective_severity('VL005', file_path)
-		sev_vl007:          pol.effective_severity('VL007', file_path)
-		sev_vl031:          pol.effective_severity('VL031', file_path)
-		sev_vl043:          sev_vl043
-		sev_vl045:          pol.effective_severity('VL045', file_path)
-		sev_vl049:          pol.effective_severity('VL049', file_path)
-		sev_vl053:          pol.effective_severity('VL053', file_path)
-		sev_vl054:          pol.effective_severity('VL054', file_path)
-		local_memdup_align: sev_vl043 != .off && file_declares_memdup_align(ast)
+		local_memdup_align: pol.effective_severity('ffi-const-align-abi', file_path) != .off
+			&& file_declares_memdup_align(ast)
 		float_guards:       FloatGuardScope{
 			module_name:    ffi_module_name(ast)
 			import_aliases: import_aliases
@@ -182,19 +162,23 @@ pub fn check_ffi_rules_with_guards(file_path string, src string, ast &flat.FlatA
 			fc.aliases.free()
 		}
 	}
-	if fc.sev_vl031 != .off {
+	if fc.severity('ffi-int-ptr-abi') != .off {
 		for raw_id in ast.file_node_ids {
 			fc.collect_abi_aliases(ast.node(flat.NodeId(raw_id)))
 		}
 	}
 	scope := FfiDirectiveScope{
-		os:   fc.sev_vl001 != .off && is_os_scoped_v_file(file_path)
-		arch: fc.sev_vl045 != .off && is_arch_scoped_v_file(file_path)
+		os:   fc.severity('ffi-c-flag-hazard') != .off && is_os_scoped_v_file(file_path)
+		arch: fc.severity('ffi-isa-header-hazard') != .off && is_arch_scoped_v_file(file_path)
 	}
 	for raw_id in ast.file_node_ids {
 		fc.walk(flat.NodeId(raw_id), scope, mut vars)
 	}
-	return check_pointer_pairs(file_path, src, ast, fc.sev_vl049, fc.findings)
+	return check_pointer_pairs(file_path, src, ast, fc.severity('ffi-aligned-alloc-hazard'), fc.findings)
+}
+
+fn (fc &FfiChecker) severity(rule_id string) config.Severity {
+	return fc.pol.effective_severity(rule_id, fc.file_path)
 }
 
 fn (mut fc FfiChecker) emit(rule_id string, sev config.Severity, pos token.Pos, msg string) {
@@ -226,30 +210,35 @@ fn (mut fc FfiChecker) walk(id flat.NodeId, scope FfiDirectiveScope, mut vars Ff
 			fc.check_directive(n, scope)
 		}
 		.struct_decl {
-			if fc.sev_vl031 != .off && n.value.starts_with('C.') {
-				fc.check_c_fields(n)
+			if n.value.starts_with('C.') {
+				sev := fc.severity('ffi-int-ptr-abi')
+				if sev != .off {
+					fc.check_c_fields(n, sev)
+				}
 			}
 		}
 		.c_fn_decl {
 			if n.value.starts_with('C:') && fc.pol.is_vlib_c_symbol(short_fn_name(n.value)) {
-				fc.emit('VL005', fc.sev_vl005, n.pos,
+				fc.emit('ffi-c-fn-vlib-conflict', fc.severity('ffi-c-fn-vlib-conflict'), n.pos,
 					'C function declaration collides with policy vlib_c_symbols')
 			}
-			if fc.sev_vl031 != .off && n.value.starts_with('C:') {
+			abi_sev := fc.severity('ffi-int-ptr-abi')
+			if abi_sev != .off && n.value.starts_with('C:') {
 				for child in a.children_of(n) {
 					p := a.node(child)
 					if p.kind == .param && fc.is_unsafe_c_signature_type(p.typ_text()) {
-						fc.emit('VL031', fc.sev_vl031, p.pos,
+						fc.emit('ffi-int-ptr-abi', abi_sev, p.pos,
 							'C parameter must use fixed-width integers instead of word-sized aliases or pointers')
 					}
 				}
 				if fc.is_unsafe_c_signature_type(n.typ_text()) {
-					fc.emit('VL031', fc.sev_vl031, n.pos,
+					fc.emit('ffi-int-ptr-abi', abi_sev, n.pos,
 						'C return type must use fixed-width integers instead of word-sized aliases or pointers')
 				}
 			}
 		}
 		.fn_decl, .fn_literal {
+			abi_sev := fc.severity('ffi-int-ptr-abi')
 			old_start := fc.arrays_start
 			fc.arrays_start = fc.arrays.len
 			mut locals := FfiBindings{}
@@ -259,7 +248,7 @@ fn (mut fc FfiChecker) walk(id flat.NodeId, scope FfiDirectiveScope, mut vars Ff
 					if is_float_type(p.typ_text()) {
 						locals.float_vars[p.value] = true
 					}
-					if fc.sev_vl031 != .off && p.value != '' {
+					if abi_sev != .off && p.value != '' {
 						fc.arrays << AbiBinding{p.value, fc.is_word_array(p.typ_text())}
 					}
 				} else {
@@ -272,7 +261,7 @@ fn (mut fc FfiChecker) walk(id flat.NodeId, scope FfiDirectiveScope, mut vars Ff
 		}
 		.block, .for_stmt, .for_in_stmt, .match_branch, .defer_stmt {
 			mark := fc.arrays.len
-			if fc.sev_vl007 != .off {
+			if fc.severity('ffi-float-cast-unchecked') != .off {
 				before := vars.guarded_float_vars.clone()
 				defer { unsafe { before.free() } }
 				fc.walk_children(n, scope, mut vars)
@@ -286,25 +275,24 @@ fn (mut fc FfiChecker) walk(id flat.NodeId, scope FfiDirectiveScope, mut vars Ff
 			for i in 0 .. 2 {
 				taken := i == 0
 				branch_scope := FfiDirectiveScope{
-					os:   scope.os || (fc.sev_vl001 != .off
+					os:   scope.os || (fc.severity('ffi-c-flag-hazard') != .off
 						&& is_scoped_comptime_condition(n.value, taken, is_os_tag))
-					arch: scope.arch || (fc.sev_vl045 != .off
+					arch: scope.arch || (fc.severity('ffi-isa-header-hazard') != .off
 						&& is_scoped_comptime_condition(n.value, taken, is_arch_tag))
 				}
 				fc.walk(a.child(n, i), branch_scope, mut vars)
 			}
 		}
 		.if_expr {
-			if fc.sev_vl007 != .off || fc.sev_vl054 != .off {
+			if fc.severity('ffi-float-cast-unchecked') != .off
+				|| fc.severity('ffi-div64-hi-unchecked') != .off {
 				fc.walk_float_if(n, scope, mut vars)
 			} else {
 				fc.walk_children(n, scope, mut vars)
 			}
 		}
 		.infix {
-			if fc.sev_vl053 != .off {
-				fc.check_float_product_sign(n, vars)
-			}
+			fc.check_float_product_sign(n, vars)
 			fc.walk_children(n, scope, mut vars)
 		}
 		.assign, .decl_assign {
@@ -313,29 +301,33 @@ fn (mut fc FfiChecker) walk(id flat.NodeId, scope FfiDirectiveScope, mut vars Ff
 		}
 		.call {
 			callee := a.child_node(n, 0)
-			if fc.sev_vl043 != .off {
-				fc.check_alignment(n, callee)
+			align_sev := fc.severity('ffi-const-align-abi')
+			if align_sev != .off {
+				fc.check_alignment(n, callee, align_sev)
 			}
-			if fc.sev_vl054 != .off {
-				fc.check_div64_call(n, callee, vars)
-			}
-			if fc.sev_vl049 != .off && callee.kind == .selector && callee.value == 'aligned_alloc'
+			fc.check_div64_call(n, callee, vars)
+			if callee.kind == .selector && callee.value == 'aligned_alloc'
 				&& n.children_count == 3 && a.child_node(callee, 0).kind == .ident
 				&& a.child_node(callee, 0).value == 'C' {
-				fc.check_aligned_alloc_size(n)
+				sev := fc.severity('ffi-aligned-alloc-hazard')
+				if sev != .off {
+					fc.check_aligned_alloc_size(n, sev)
+				}
 			}
 			if callee.kind == .selector && a.child_node(callee, 0).value == 'C'
 				&& a.child_node(callee, 0).kind == .ident {
+				tos_sev := fc.severity('ffi-tos-c-call-hazard')
+				abi_sev := fc.severity('ffi-int-ptr-abi')
 				for i in 1 .. n.children_count {
 					arg := a.child_node(n, i)
-					if fc.sev_vl004 != .off
+					if tos_sev != .off
 						&& !c_arg_has_explicit_length(callee.value, i - 1, n.children_count - 1)
 						&& fc.expr_is_tos_view_or_ptr(arg, vars) {
-						fc.emit('VL004', fc.sev_vl004, n.pos,
+						fc.emit('ffi-tos-c-call-hazard', tos_sev, n.pos,
 							'non-NUL-terminated tos view passed directly to C function')
 					}
-					if fc.sev_vl031 != .off && fc.expr_is_word_array_ptr(arg) {
-						fc.emit('VL031', fc.sev_vl031, arg.pos,
+					if abi_sev != .off && fc.expr_is_word_array_ptr(arg) {
+						fc.emit('ffi-int-ptr-abi', abi_sev, arg.pos,
 							'C array pointer argument must use fixed-width integer elements instead of int or uint')
 					}
 				}
@@ -365,6 +357,8 @@ fn (mut fc FfiChecker) track_assignment(n &flat.Node, mut vars FfiBindings) {
 	a := fc.ast
 	lhs_count := if n.value != '' { n.value.int() } else { 1 }
 	mark := fc.arrays.len
+	div64_enabled := fc.severity('ffi-div64-hi-unchecked') != .off
+	track_abi := n.kind == .decl_assign && fc.severity('ffi-int-ptr-abi') != .off
 	for i in 0 .. lhs_count {
 		lhs := a.child_node(n, i)
 		if lhs.kind != .ident || lhs.value == '_' {
@@ -373,7 +367,7 @@ fn (mut fc FfiChecker) track_assignment(n &flat.Node, mut vars FfiBindings) {
 		rhs := a.child_node(n, lhs_count + i)
 		vars.guarded_float_vars.delete(lhs.value)
 		vars.div64_safe_hi.delete(lhs.value)
-		if fc.sev_vl054 != .off {
+		if div64_enabled {
 			mod_div := ffi_mod_divisor_key(a, rhs)
 			if mod_div != '' {
 				vars.div64_safe_hi[lhs.value] = mod_div
@@ -385,23 +379,23 @@ fn (mut fc FfiChecker) track_assignment(n &flat.Node, mut vars FfiBindings) {
 		if expr_is_float(a, rhs, vars.float_vars) {
 			vars.float_vars[lhs.value] = true
 		}
-		if fc.sev_vl031 != .off && n.kind == .decl_assign {
+		if track_abi {
 			fc.arrays << AbiBinding{lhs.value, fc.expr_is_word_array(rhs, mark)}
 		}
 	}
 }
 
-fn (mut fc FfiChecker) check_c_fields(n &flat.Node) {
+fn (mut fc FfiChecker) check_c_fields(n &flat.Node, sev config.Severity) {
 	for id in fc.ast.children_of(n) {
 		field := fc.ast.node(id)
 		if field.kind == .field_decl {
 			typ := field.typ_text()
 			if fc.resolves_word_integer(strip_abi_pointers(typ)) || fc.is_word_array(typ) {
-				fc.emit('VL031', fc.sev_vl031, field.pos,
+				fc.emit('ffi-int-ptr-abi', sev, field.pos,
 					'C struct field must use fixed-width integers instead of int or uint')
 			}
 		} else if field.kind in [.block, .comptime_if] {
-			fc.check_c_fields(field)
+			fc.check_c_fields(field, sev)
 		}
 	}
 }
@@ -609,7 +603,7 @@ fn declares_memdup_align(a &flat.FlatAst, n &flat.Node) bool {
 	return false
 }
 
-fn (mut fc FfiChecker) check_alignment(call &flat.Node, callee &flat.Node) {
+fn (mut fc FfiChecker) check_alignment(call &flat.Node, callee &flat.Node, sev config.Severity) {
 	a := fc.ast
 	mut min_alignment := u64(1)
 	mut arg := 0
@@ -639,12 +633,12 @@ fn (mut fc FfiChecker) check_alignment(call &flat.Node, callee &flat.Node) {
 	alignment := a.child_node(call, arg)
 	value := ffi_int_constant(a, alignment) or { return }
 	if !value.valid_alignment(min_alignment) {
-		fc.emit('VL043', fc.sev_vl043, alignment.pos,
+		fc.emit('ffi-const-align-abi', sev, alignment.pos,
 			'alignment argument must be a positive power of two')
 	}
 }
 
-fn (mut fc FfiChecker) check_aligned_alloc_size(call &flat.Node) {
+fn (mut fc FfiChecker) check_aligned_alloc_size(call &flat.Node, sev config.Severity) {
 	a := fc.ast
 	alignment := ffi_int_constant(a, a.child_node(call, 1)) or { return }
 	if !alignment.valid_alignment(1) {
@@ -653,7 +647,7 @@ fn (mut fc FfiChecker) check_aligned_alloc_size(call &flat.Node) {
 	size_expr := a.child_node(call, 2)
 	size := ffi_int_constant(a, size_expr) or { return }
 	if size.magnitude % alignment.magnitude != 0 {
-		fc.emit('VL049', fc.sev_vl049, size_expr.pos,
+		fc.emit('ffi-aligned-alloc-hazard', sev, size_expr.pos,
 			'C.aligned_alloc size must be a multiple of the alignment')
 	}
 }
@@ -773,18 +767,22 @@ fn ffi_int_narrow(value FfiInteger, bits int, signed bool) FfiInteger {
 }
 
 fn (mut fc FfiChecker) check_directive(n &flat.Node, scope FfiDirectiveScope) {
+	isa_sev := fc.severity('ffi-isa-header-hazard')
 	if n.value == 'flag' {
-		if fc.sev_vl045 != .off && flag_raises_isa(n.typ_text()) {
-			fc.emit('VL045', fc.sev_vl045, n.pos,
+		if isa_sev != .off && flag_raises_isa(n.typ_text()) {
+			fc.emit('ffi-isa-header-hazard', isa_sev, n.pos,
 				'ISA-raising #flag applies to the entire translation unit and can cause SIGILL before runtime CPU dispatch; confine to a dedicated kernel or [[override]]')
-		} else if fc.sev_vl001 != .off && !scope.os
-			&& !flag_starts_with_os_qualifier(n.typ_text()) && !flag_is_portable(n.typ_text()) {
-			fc.emit('VL001', fc.sev_vl001, n.pos,
-				'#flag directive must be OS-scoped (e.g. linux, darwin, windows)')
+		} else {
+			flag_sev := fc.severity('ffi-c-flag-hazard')
+			if flag_sev != .off && !scope.os && !flag_starts_with_os_qualifier(n.typ_text())
+				&& !flag_is_portable(n.typ_text()) {
+				fc.emit('ffi-c-flag-hazard', flag_sev, n.pos,
+					'#flag directive must be OS-scoped (e.g. linux, darwin, windows)')
+			}
 		}
-	} else if n.value == 'include' && fc.sev_vl045 != .off && !scope.arch
+	} else if n.value == 'include' && isa_sev != .off && !scope.arch
 		&& is_isa_include(n.typ_text()) {
-		fc.emit('VL045', fc.sev_vl045, n.pos,
+		fc.emit('ffi-isa-header-hazard', isa_sev, n.pos,
 			'ISA-specific C header include must be guarded by an architecture \$if or arch filename suffix')
 	}
 }
@@ -1082,13 +1080,17 @@ fn is_finite_bound(a &flat.FlatAst, expr &flat.Node) bool {
 }
 
 fn (mut fc FfiChecker) check_cast(target string, arg &flat.Node, pos token.Pos, vars &FfiBindings) {
-	if fc.sev_vl007 != .off && is_int_type_name(target) && expr_is_float(fc.ast, arg, vars.float_vars) {
+	if !is_int_type_name(target) {
+		return
+	}
+	sev := fc.severity('ffi-float-cast-unchecked')
+	if sev != .off && expr_is_float(fc.ast, arg, vars.float_vars) {
 		if _ := finite_float_constant(fc.ast, arg) {
 			return
 		}
 		found, guarded := scan_cast_float_idents(fc.ast, arg, vars)
 		if !found || !guarded {
-			fc.emit('VL007', fc.sev_vl007, pos,
+			fc.emit('ffi-float-cast-unchecked', sev, pos,
 				'unchecked float-to-integer cast without is_nan/is_inf or range guard')
 		}
 	}
@@ -1244,6 +1246,8 @@ fn block_ends_in_return(a &flat.FlatAst, n &flat.Node) bool {
 
 fn (mut fc FfiChecker) walk_float_if(n &flat.Node, scope FfiDirectiveScope, mut vars FfiBindings) {
 	a := fc.ast
+	float_cast_enabled := fc.severity('ffi-float-cast-unchecked') != .off
+	div64_enabled := fc.severity('ffi-div64-hi-unchecked') != .off
 	cond := a.child_node(n, 0)
 	fc.walk(a.child(n, 0), scope, mut vars)
 	before := vars.guarded_float_vars.clone()
@@ -1255,10 +1259,10 @@ fn (mut fc FfiChecker) walk_float_if(n &flat.Node, scope FfiDirectiveScope, mut 
 		}
 	}
 
-	if fc.sev_vl007 != .off {
+	if float_cast_enabled {
 		fc.record_if_float_guards(cond, true, mut vars)
 	}
-	if fc.sev_vl054 != .off {
+	if div64_enabled {
 		fc.record_div64_guards_from_if(cond, true, mut vars.div64_safe_hi)
 	}
 	fc.walk(a.child(n, 1), scope, mut vars)
@@ -1273,10 +1277,10 @@ fn (mut fc FfiChecker) walk_float_if(n &flat.Node, scope FfiDirectiveScope, mut 
 
 	vars.guarded_float_vars = before.clone()
 	vars.div64_safe_hi = before_div64.clone()
-	if fc.sev_vl007 != .off {
+	if float_cast_enabled {
 		fc.record_if_float_guards(cond, false, mut vars)
 	}
-	if fc.sev_vl054 != .off {
+	if div64_enabled {
 		fc.record_div64_guards_from_if(cond, false, mut vars.div64_safe_hi)
 	}
 	fc.walk(a.child(n, 2), scope, mut vars)

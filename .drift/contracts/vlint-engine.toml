@@ -9,14 +9,16 @@ profile = "vlint-cli@1"
 surface = "vlint.engine"
 writes = ["LINT_REPORT"]
 reads = [
-  "POLICY_MODEL", "V_SOURCE", "BASELINE_FILE", "RULE_FINDINGS#memory", "RULE_FINDINGS#ffi",
-  "RULE_FINDINGS#build",
+  "POLICY_MODEL", "V_SOURCE", "BASELINE_FILE", "RULE_FINDINGS#build", "RULE_FINDINGS#build-shadow",
+  "RULE_FINDINGS#ffi", "RULE_FINDINGS#ffi-numeric", "RULE_FINDINGS#memory-core",
+  "RULE_FINDINGS#memory-alloc", "RULE_FINDINGS#memory-lifetime", "RULE_FINDINGS#memory-hardware",
+  "RULE_FINDINGS#memory-kernels", "RULE_FINDINGS#memory-collections",
 ]
 indirect = "none"
 out = ["LINT_REPORT"]
 
 [bind]
-code = ["vlint/engine/**", "cmd/vlint/**"]
+code = ["vlint/engine/**", "cmd/vlint/**", "vlint/rules/prepare.v"]
 
 [cases.clean-source-exits-zero]
 at = ["unit"]
@@ -172,7 +174,7 @@ options.jsonl = { does = "One sorted JSON line per legacy finding for clean git 
 options.toml = { does = "TOML array-of-tables [[finding]] file; readable but noisier diffs on large baselines.", complexity = "1/4", effort_h = 2.0, risk = "1/4", undo = "easy" }
 
 [approval]
-behavior_ref = "dr2b:f0197c22c4cf"
+behavior_ref = "dr2b:efa5060d9ab5"
 assurance_ref = "dr2a:0be6378de4bc"
 by = "Lukasz Radkiewicz"
-at = 2026-12-08T10:47:08Z
+at = 2026-12-10T15:50:06Z

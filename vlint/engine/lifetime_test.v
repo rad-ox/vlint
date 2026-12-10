@@ -2,18 +2,18 @@ module engine
 
 import vlint.config
 
-fn test_collections_rules_vl057_to_vl062_state_is_reclaimed_between_runs() {
+fn test_collections_rule_state_is_reclaimed_between_runs() {
 	policy := config.Policy{
 		gc_none:   true
 		v_version: '0.5.3'
 		v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
 		rules:     {
-			'VL057': config.Severity.error
-			'VL058': config.Severity.error
-			'VL059': config.Severity.warn
-			'VL060': config.Severity.error
-			'VL061': config.Severity.error
-			'VL062': config.Severity.error
+			'mem-generic-fixed-array-leak': config.Severity.error
+			'mem-iterator-receiver-leak':   config.Severity.error
+			'mem-narrow-result-leak':       config.Severity.warn
+			'mem-or-discard-codegen-bug':   config.Severity.error
+			'mem-vcalloc-unchecked':        config.Severity.error
+			'mem-unsigned-add-overflow':    config.Severity.error
 		}
 	}
 	sources := {
@@ -61,15 +61,15 @@ fn probe(cur u64, delta u64, max u64, n int) !&u8 {
 	}
 }
 
-fn test_kernels_rules_vl050_to_vl056_state_is_reclaimed_between_runs() {
+fn test_kernel_and_numeric_rule_state_is_reclaimed_between_runs() {
 	policy := config.Policy{
 		gc_none: true
 		rules:   {
-			'VL050': config.Severity.error
-			'VL051': config.Severity.error
-			'VL052': config.Severity.error
-			'VL053': config.Severity.warn
-			'VL054': config.Severity.error
+			'mem-anon-slice-arg-leak':    config.Severity.error
+			'mem-error-return-leak':      config.Severity.error
+			'mem-signed-add-overflow':    config.Severity.error
+			'ffi-float-product-sign-bug': config.Severity.warn
+			'ffi-div64-hi-unchecked':     config.Severity.error
 		}
 	}
 	sources := {
@@ -107,8 +107,8 @@ fn test_pointer_rule_state_is_reclaimed_between_runs() {
 	policy := config.Policy{
 		gc_none: true
 		rules:   {
-			'VL047': config.Severity.error
-			'VL049': config.Severity.error
+			'mem-to-wide-buf-leak':     config.Severity.error
+			'ffi-aligned-alloc-hazard': config.Severity.error
 		}
 	}
 	sources := {
@@ -134,8 +134,8 @@ fn probe(path string, retry bool) {
 		report := run_on_memory(policy, sources, build, '')
 		defer { release_lifetime_findings(report.findings) }
 		assert report.findings.len == 2
-		assert report.findings[0].rule_id == 'VL047'
-		assert report.findings[1].rule_id == 'VL049'
+		assert report.findings[0].rule_id == 'mem-to-wide-buf-leak'
+		assert report.findings[1].rule_id == 'ffi-aligned-alloc-hazard'
 	}
 }
 
@@ -143,7 +143,7 @@ fn test_file_arenas_do_not_reclaim_an_earlier_report() {
 	policy := config.Policy{
 		gc_none: true
 		rules:   {
-			'VL008': config.Severity.warn
+			'build-comptime-guard-mismatch': config.Severity.warn
 		}
 	}
 	sources := {
@@ -178,16 +178,16 @@ fn test_file_arenas_do_not_reclaim_an_earlier_report() {
 		release_lifetime_findings(report.findings)
 	}
 	assert first.findings[0].rule_id == 'VL000'
-	assert first.findings[1].rule_id == 'VL008'
+	assert first.findings[1].rule_id == 'build-comptime-guard-mismatch'
 }
 
 fn test_lifetime_rule_state_is_reclaimed_between_runs() {
 	policy := config.Policy{
 		gc_none: true
 		rules:   {
-			'VL032': config.Severity.error
-			'VL033': config.Severity.error
-			'VL034': config.Severity.error
+			'mem-push-free-uaf':      config.Severity.error
+			'mem-borrowed-slice-uaf': config.Severity.error
+			'mem-elem-deep-free-uaf': config.Severity.error
 		}
 	}
 	sources := {
@@ -224,9 +224,9 @@ fn work(s string, borrowed []string, flag bool, mut out []string) {
 		assert report.findings == first.findings
 		release_lifetime_findings(report.findings)
 	}
-	assert first.findings[0].rule_id == 'VL032'
-	assert first.findings[1].rule_id == 'VL033'
-	assert first.findings[2].rule_id == 'VL034'
+	assert first.findings[0].rule_id == 'mem-push-free-uaf'
+	assert first.findings[1].rule_id == 'mem-borrowed-slice-uaf'
+	assert first.findings[2].rule_id == 'mem-elem-deep-free-uaf'
 }
 
 fn test_split_siblings_keep_target_ast_and_resolve_storage_until_ambiguous() {
@@ -235,7 +235,7 @@ fn test_split_siblings_keep_target_ast_and_resolve_storage_until_ambiguous() {
 			config.PathOverride{
 				glob:  'target.v'
 				rules: {
-					'VL029': config.Severity.warn
+					'mem-loop-invariant-alloc': config.Severity.warn
 				}
 			},
 		]
@@ -261,7 +261,7 @@ fn work(entries []string) {
 		'forward.v': 'module demo\nfn forward(paths []string, mut ctx Holder) { copy_first(paths, mut ctx) }\n'
 		'copy.v':    'module demo\nfn copy_first(paths []string, mut ctx Holder) { ctx.paths = [paths[0]] }\n'
 		'broken.v':  'module demo\nfn broken( { return }\n'
-		'allow.v':   'module demo\n// vlint:allow(VL029)\n'
+		'allow.v':   'module demo\n// vlint:allow(mem-loop-invariant-alloc)\n'
 		'a.v':       'module demo\n'
 		'b.v':       'module demo\n'
 		'c.v':       'module demo\n'
@@ -288,7 +288,7 @@ fn work(entries []string) {
 	defer { release_lifetime_findings(first.findings) }
 	assert first.findings.len == 1
 	assert first.findings[0].file == 'target.v'
-	assert first.findings[0].rule_id == 'VL029'
+	assert first.findings[0].rule_id == 'mem-loop-invariant-alloc'
 	sources['duplicate.v'] = sources['copy.v']
 	second := run_on_memory_filtered(policy, sources, build, '', true, targets)
 	defer { release_lifetime_findings(second.findings) }

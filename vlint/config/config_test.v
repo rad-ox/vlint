@@ -24,24 +24,24 @@ fn test_string_slice_ownership_policy() {
 	defer { scratch.free() }
 	scratch.push()
 	defer { scratch.pop() }
-	base := 'version = 1
+	base := 'version = 2
 [profile]
 gc_none = true
 [paths]
 include = ["**/*.v"]
 [rules]
-VL032 = "error"
-VL033 = "warn"
-VL034 = "off"
+mem-push-free-uaf = "error"
+mem-borrowed-slice-uaf = "warn"
+mem-elem-deep-free-uaf = "off"
 '
 	defaults := parse_policy(base) or { panic(err) }
 	assert defaults.owned_string_slice_ctors.len == 0
 	text := base.replace('gc_none = true', 'gc_none = true\nowned_string_slice_ctors = ["demo.read", "produce"]')
 	pol := parse_policy(text) or { panic(err) }
 	assert pol.owned_string_slice_ctors == ['demo.read', 'produce']
-	assert pol.effective_severity('VL032', 'a.v') == .error
-	assert pol.effective_severity('VL033', 'a.v') == .warn
-	assert pol.effective_severity('VL034', 'a.v') == .off
+	assert pol.effective_severity('mem-push-free-uaf', 'a.v') == .error
+	assert pol.effective_severity('mem-borrowed-slice-uaf', 'a.v') == .warn
+	assert pol.effective_severity('mem-elem-deep-free-uaf', 'a.v') == .off
 }
 
 fn test_version_range_forms_and_inclusive_overlap() {
@@ -79,7 +79,7 @@ fn test_version_caps_and_severity_follow_policy_range() {
 		}
 		pol := parse_policy(text) or { panic(err) }
 		assert pol.v_version == raw
-		assert pol.effective_severity('VL031', 'vlint/a.v') == .error
+		assert pol.effective_severity('ffi-int-ptr-abi', 'vlint/a.v') == .error
 		if raw == '' {
 			assert pol.v_range == VersionRange{}
 		}
@@ -91,20 +91,20 @@ fn test_version_caps_and_severity_follow_policy_range() {
 		assert caps.fused_lower_ascii_lit_eq == expected
 	}
 	legacy := version_fixture_with_target('version-gated-rule', '0.4.12')
-	pol := parse_policy('${legacy}[[override]]\nglob = "vlint/**"\nrules = { VL031 = "warn" }\n') or {
+	pol := parse_policy('${legacy}[[override]]\nglob = "vlint/**"\nrules = { ffi-int-ptr-abi = "warn" }\n') or {
 		panic(err)
 	}
-	assert pol.effective_severity('VL031', 'vlint/a.v') == .off
-	assert pol.effective_severity('VL001', 'vlint/a.v') == .error
+	assert pol.effective_severity('ffi-int-ptr-abi', 'vlint/a.v') == .off
+	assert pol.effective_severity('ffi-c-flag-hazard', 'vlint/a.v') == .error
 }
 
 fn test_rule_catalogue_version_ranges() {
 	v050 := VVersion{0, 5, 0}
 	v053 := VVersion{0, 5, 3}
-	assert rule_version_range('VL031') == VersionRange{ has_min: true, min: v050 }
-	assert rule_version_range('VL040') == VersionRange{ has_min: true, min: v053 }
-	assert rule_version_range('VL001') == VersionRange{}
-	assert rule_version_range('VL020') == VersionRange{}
+	assert rule_version_range('ffi-int-ptr-abi') == VersionRange{ has_min: true, min: v050 }
+	assert rule_version_range('mem-arena-protocol-hazard') == VersionRange{ has_min: true, min: v053 }
+	assert rule_version_range('ffi-c-flag-hazard') == VersionRange{}
+	assert rule_version_range('mem-loop-defer-hazard') == VersionRange{}
 
 	upper := RuleMeta{ version_spec: '<=0.5.3' }.version_range()
 	bounded := RuleMeta{ version_spec: '0.5.0..0.5.3' }.version_range()
@@ -197,7 +197,7 @@ fn observe_ok_policy(pol Policy, override_target string) string {
 	enabled := pol.enabled_rule_ids()
 	mut sevs := []string{cap: 1}
 	if override_target.len > 0 {
-		sevs << pol.effective_severity('VL002', override_target).str()
+		sevs << pol.effective_severity('mem-loop-alloc', override_target).str()
 	}
 	return '{"exit_code":0,"ok":true,"error_code":"","enabled_rules":${json_str_arr(enabled)},"severities":${json_str_arr(sevs)}}'
 }
@@ -213,16 +213,6 @@ fn require_nonempty_contains(mut ctx drift_v.DriftContext, case_id string, key s
 	if c := m['contains'] {
 		if c.as_array().len == 0 {
 			return error('empty contains predicate for ${key}')
-		}
-	}
-}
-
-fn require_contains_count(mut ctx drift_v.DriftContext, case_id string, key string, expected int) ! {
-	raw := ctx.then_any(case_id, key)!
-	m := raw.as_map()
-	if c := m['contains'] {
-		if c.as_array().len != expected {
-			return error('contains predicate for ${key} expected ${expected} entries, got ${c.as_array().len}')
 		}
 	}
 }
@@ -257,22 +247,36 @@ fn observe_policy_file(path string, override_target string) string {
 	return observe_ok_policy(pol, override_target)
 }
 
+const policy_header = 'version = 2\n[profile]\ngc_none = true\n[paths]\ninclude = ["vlint/**/*.v"]\n'
+
 fn fixture_config(name string) string {
 	return match name {
 		'valid-gc-none' {
-			'version = 1\n[profile]\ngc_none = true\n[paths]\ninclude = ["vlint/**/*.v"]\n[rules]\nVL001 = "error"\nVL002 = "error"\n'
+			policy_header + '[rules]\nffi-c-flag-hazard = "error"\nmem-loop-alloc = "error"\n'
 		}
 		'unknown-rule' {
-			'version = 1\n[profile]\ngc_none = true\n[paths]\ninclude = ["vlint/**/*.v"]\n[rules]\nVL999 = "error"\n'
+			policy_header + '[rules]\nVL001 = "error"\n'
 		}
 		'invalid-severity' {
-			'version = 1\n[profile]\ngc_none = true\n[paths]\ninclude = ["vlint/**/*.v"]\n[rules]\nVL001 = "fatal"\n'
+			policy_header + '[rules]\nffi-c-flag-hazard = "fatal"\n'
 		}
 		'empty-include' {
-			'version = 1\n[profile]\ngc_none = true\n[paths]\ninclude = []\n[rules]\nVL001 = "error"\n'
+			'version = 2\n[profile]\ngc_none = true\n[paths]\ninclude = []\n[rules]\nffi-c-flag-hazard = "error"\n'
 		}
 		'with-override' {
-			'version = 1\n[profile]\ngc_none = true\n[paths]\ninclude = ["vlint/**/*.v"]\n[rules]\nVL002 = "error"\n[[override]]\nglob = "vlint/legacy/**"\n[override.rules]\nVL002 = "warn"\n'
+			policy_header + '[rules]\nmem-loop-alloc = "error"\n[[override]]\nglob = "vlint/legacy/**"\n[override.rules.memory]\nmem-loop-alloc = "warn"\n'
+		}
+		'version-1' {
+			fixture_config('unknown-rule').replace('version = 2', 'version = 1')
+		}
+		'category-tables' {
+			policy_header + '[rules.build]\nbuild-comptime-guard-mismatch = "error"\n[rules.ffi]\nffi-c-flag-hazard = "warn"\n[rules.memory]\nmem-loop-alloc = "error"\n'
+		}
+		'category-mismatch' {
+			policy_header + '[rules.memory]\nffi-c-flag-hazard = "error"\n'
+		}
+		'duplicate-rule' {
+			policy_header + '[rules]\nffi-c-flag-hazard = "off"\n[rules.ffi]\nffi-c-flag-hazard = "error"\n'
 		}
 		else {
 			''
@@ -282,28 +286,22 @@ fn fixture_config(name string) string {
 
 fn version_fixture_config(name string, version_value string) string {
 	rules := match name {
-		'valid-v-version-range', 'invalid-v-version' { 'VL001 = "error"' }
-		'version-gated-rule' { 'VL001 = "error"\nVL031 = "error"' }
-		'vl035-to-vl039' {
-			'VL035 = "warn"\nVL036 = "warn"\nVL037 = "error"\nVL038 = "error"\nVL039 = "warn"'
-		}
-		'vl040-to-vl046' {
-			'VL040 = "error"\nVL041 = "error"\nVL042 = "error"\nVL043 = "error"\nVL044 = "error"\nVL045 = "error"\nVL046 = "error"'
-		}
-		'vl047-to-vl049' { 'VL047 = "error"\nVL048 = "warn"\nVL049 = "error"' }
-		'vl050-to-vl056' {
-			'VL050 = "error"\nVL051 = "error"\nVL052 = "error"\nVL053 = "warn"\nVL054 = "error"\nVL055 = "error"\nVL056 = "error"'
-		}
-		'vl057-to-vl062' {
-			'VL057 = "error"\nVL058 = "warn"\nVL059 = "warn"\nVL060 = "error"\nVL061 = "error"\nVL062 = "error"'
+		'valid-v-version-range', 'invalid-v-version' { 'ffi-c-flag-hazard = "error"' }
+		'version-gated-rule' { 'ffi-c-flag-hazard = "error"\nffi-int-ptr-abi = "error"' }
+		'exact-version-pin' {
+			'mem-generic-fixed-array-leak = "error"\nmem-iterator-receiver-leak = "warn"\nmem-narrow-result-leak = "warn"\nmem-or-discard-codegen-bug = "error"\nmem-vcalloc-unchecked = "error"\nmem-unsigned-add-overflow = "error"'
 		}
 		else { return '' }
 	}
-	return 'version = 1\n[profile]\ngc_none = true\n${version_value}[paths]\ninclude = ["vlint/**/*.v"]\n[rules]\n${rules}\n'
+	return 'version = 2\n[profile]\ngc_none = true\n${version_value}[paths]\ninclude = ["vlint/**/*.v"]\n[rules]\n${rules}\n'
 }
 
 fn version_fixture_with_target(name string, version string) string {
 	return version_fixture_config(name, 'v_version = "${version}"\n')
+}
+
+fn target_fixture(text string, version string) string {
+	return text.replace('gc_none = true', 'gc_none = true\nv_version = "${version}"')
 }
 
 fn test_policy_version_contract() {
@@ -315,13 +313,11 @@ fn test_policy_version_contract() {
 		contract: 'vlint-config'
 		test:     'vlint.config.config_test#test_policy_version_contract'
 		cases:    ['valid-v-version-range-loads', 'invalid-v-version-fails-closed',
-			'version-range-gates-out-of-range-rule', 'known-rules-accept-vl035-to-vl039',
-			'known-rules-accept-vl040-to-vl046']
+			'version-range-gates-out-of-range-rule', 'exact-version-pin-excludes-newer-v']
 		level:    'unit'
 	}, fn (mut ctx drift_v.DriftContext) ! {
 		for case_id in ['valid-v-version-range-loads', 'invalid-v-version-fails-closed',
-			'version-range-gates-out-of-range-rule', 'known-rules-accept-vl035-to-vl039',
-			'known-rules-accept-vl040-to-vl046']! {
+			'version-range-gates-out-of-range-rule', 'exact-version-pin-excludes-newer-v']! {
 			cfg_name := ctx.when_str(case_id, 'config')!
 			version := ctx.when_str(case_id, 'v_version')!
 			text := version_fixture_with_target(cfg_name, version)
@@ -346,79 +342,29 @@ fn test_valid_policy_loads() {
 	assert res == 'passed'
 }
 
-fn test_vl047_to_vl049_policy_contract() {
+fn test_policy_v2_schema_contract() {
 	mut scratch := arena.new()
 	defer { scratch.free() }
 	scratch.push()
 	defer { scratch.pop() }
 	res := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'vlint-config'
-		test:     'vlint.config.config_test#test_vl047_to_vl049_policy_contract'
-		cases:    ['vl047-to-vl049-load-on-gc-none-v053', 'vl049-loads-on-gc-default']
+		test:     'vlint.config.config_test#test_policy_v2_schema_contract'
+		cases:    ['version-1-policy-fails-closed', 'category-rule-tables-load',
+			'category-mismatch-in-rules-table-fails-closed', 'duplicate-rule-across-tables-fails-closed']
 		level:    'unit'
 	}, fn (mut ctx drift_v.DriftContext) ! {
-		for case_id in ['vl047-to-vl049-load-on-gc-none-v053', 'vl049-loads-on-gc-default']! {
+		for case_id in ['version-1-policy-fails-closed', 'category-rule-tables-load',
+			'category-mismatch-in-rules-table-fails-closed', 'duplicate-rule-across-tables-fails-closed']! {
 			name := ctx.when_str(case_id, 'config')!
-			version := ctx.when_str(case_id, 'v_version')!
-			gc_none := ctx.when_any(case_id, 'gc_none')!.bool()
-			text := if gc_none {
-				version_fixture_with_target(name, version)
+			base := fixture_config(name)
+			text := if case_id == 'category-rule-tables-load' {
+				version := ctx.when_str(case_id, 'v_version')!
+				assert ctx.when_any(case_id, 'gc_none')!.bool()
+				target_fixture(base, version)
 			} else {
-				policy_template(name)!
+				base
 			}
-			check_policy_observation(mut ctx, case_id, observe_policy_text(text, ''))!
-			if !gc_none {
-				require_nonempty_contains(mut ctx, case_id, 'enabled_rules')!
-			}
-		}
-	}) or { panic(err) }
-	assert res == 'passed'
-}
-
-fn test_vl050_to_vl056_policy_contract() {
-	mut scratch := arena.new()
-	defer { scratch.free() }
-	scratch.push()
-	defer { scratch.pop() }
-	res := drift_v.run_drift_case(drift_v.RunOptions{
-		contract: 'vlint-config'
-		test:     'vlint.config.config_test#test_vl050_to_vl056_policy_contract'
-		cases:    ['vl050-to-vl056-load-on-gc-none-v053', 'vl052-to-vl056-load-on-gc-default']
-		level:    'unit'
-	}, fn (mut ctx drift_v.DriftContext) ! {
-		for case_id in ['vl050-to-vl056-load-on-gc-none-v053', 'vl052-to-vl056-load-on-gc-default']! {
-			name := ctx.when_str(case_id, 'config')!
-			version := ctx.when_str(case_id, 'v_version')!
-			gc_none := ctx.when_any(case_id, 'gc_none')!.bool()
-			text := if gc_none {
-				version_fixture_with_target(name, version)
-			} else {
-				policy_template(name)!
-			}
-			check_policy_observation(mut ctx, case_id, observe_policy_text(text, ''))!
-			if !gc_none {
-				require_contains_count(mut ctx, case_id, 'enabled_rules', 5)!
-			}
-		}
-	}) or { panic(err) }
-	assert res == 'passed'
-}
-
-fn test_vl057_to_vl062_policy_contract() {
-	mut scratch := arena.new()
-	defer { scratch.free() }
-	scratch.push()
-	defer { scratch.pop() }
-	res := drift_v.run_drift_case(drift_v.RunOptions{
-		contract: 'vlint-config'
-		test:     'vlint.config.config_test#test_vl057_to_vl062_policy_contract'
-		cases:    ['vl057-to-vl062-load-on-gc-none-v053', 'vl057-to-vl060-excluded-on-v054']
-		level:    'unit'
-	}, fn (mut ctx drift_v.DriftContext) ! {
-		for case_id in ['vl057-to-vl062-load-on-gc-none-v053', 'vl057-to-vl060-excluded-on-v054']! {
-			name := ctx.when_str(case_id, 'config')!
-			version := ctx.when_str(case_id, 'v_version')!
-			text := version_fixture_with_target(name, version)
 			check_policy_observation(mut ctx, case_id, observe_policy_text(text, ''))!
 		}
 	}) or { panic(err) }
@@ -452,29 +398,6 @@ fn test_unknown_rule_id_fails_closed() {
 		check_policy_observation(mut ctx, 'unknown-rule-id-fails-closed', obs)!
 	}) or { panic(err) }
 	assert res == 'passed'
-}
-
-fn test_policy_registers_new_allocation_rule_ids() {
-	pol := parse_policy('version = 1
-[profile]
-gc_none = true
-[paths]
-include = ["**/*.v"]
-[rules]
-VL027 = "error"
-VL028 = "error"
-VL029 = "warn"
-VL030 = "warn"
-VL031 = "error"
-') or {
-		panic(err)
-	}
-	assert pol.effective_severity('VL027', 'example.v') == .error
-	assert pol.effective_severity('VL028', 'example.v') == .error
-	assert pol.effective_severity('VL029', 'example.v') == .warn
-	assert pol.effective_severity('VL030', 'example.v') == .warn
-	assert pol.effective_severity('VL031', 'example.v') == .error
-	assert !is_known_rule('VL011')
 }
 
 fn test_invalid_severity_fails_closed() {
@@ -549,15 +472,15 @@ fn test_policy_introspection_contract() {
 		assert ctx.when_str(explain_case, 'config')! == 'with-override-and-version'
 		version := ctx.when_str(explain_case, 'v_version')!
 		base := fixture_config('with-override').replace('gc_none = true', 'gc_none = true\nv_version = "${version}"')
-		pol := parse_policy_strict(base.replace('[[override]]', 'VL031 = "error"\n[[override]]'))!.policy
+		pol := parse_policy_strict(base.replace('[[override]]', 'ffi-int-ptr-abi = "error"\n[[override]]'))!.policy
 		exp := pol.explain_path('vlint/legacy/old.v')
 		assert exp.included
 		assert exp.matched_include == 'vlint/**/*.v'
 		assert exp.matched_overrides == ['vlint/legacy/**']
-		assert exp.version_gated_rules == ['VL031']
-		assert exp.effective_rules['VL002'] == .warn
-		assert exp.effective_rules['VL031'] == .off
-		sevs := [exp.effective_rules['VL002'].str()]
+		assert exp.version_gated_rules == ['ffi-int-ptr-abi']
+		assert exp.effective_rules['mem-loop-alloc'] == .warn
+		assert exp.effective_rules['ffi-int-ptr-abi'] == .off
+		sevs := [exp.effective_rules['mem-loop-alloc'].str()]
 		check_policy_observation(mut ctx, explain_case,
 			'{"exit_code":0,"ok":true,"severities":${json_str_arr(sevs)}}')!
 		require_nonempty_contains(mut ctx, explain_case, 'severities')!
@@ -585,28 +508,41 @@ fn test_rule_catalogue_and_spans() {
 	defer { scratch.free() }
 	scratch.push()
 	defer { scratch.pop() }
+	validate_catalogue() or { panic(err) }
+	assert rule_count() == 61
 	metas := all_rule_meta()
-	assert metas.len == 61
-	assert metas.len == known_rules.len
+	ids := known_rule_ids()
+	assert metas.len == rule_count()
+	assert ids.len == rule_count()
+	markdown := format_rules_markdown()
+	verbose := format_rules_verbose()
+	assert markdown.starts_with('| Rule | Category | Family | Impact | Risk | Contract | Origin | Upstream issue |\n')
+	md_rows := markdown.split_into_lines()
+	table_rows := verbose.split_into_lines()
+	assert md_rows.len == rule_count() + 2
+	assert table_rows.len == rule_count() + 1
 	for i, meta in metas {
-		expected := i + if i < 10 { 1 } else { 2 }
-		assert meta.id == known_rules[i]
-		assert meta.id.len == 5 && meta.id.starts_with('VL0')
-		assert meta.id[3] == `0` + u8(expected / 10)
-		assert meta.id[4] == `0` + u8(expected % 10)
+		assert meta.id == ids[i]
+		if i > 0 {
+			assert ids[i - 1] < meta.id
+		}
+		assert is_known_rule(meta.id)
+		assert rule_category(meta.id) == meta.category
+		assert (rule_meta(meta.id) or { panic(err) }) == meta
 		assert meta.impact in ['safety', 'correctness', 'performance', 'portability']
 		assert meta.risk in ['critical', 'high', 'medium']
+		assert md_rows[i + 2].starts_with(rule_markdown_prefix(meta))
+		assert table_rows[i + 1].starts_with(meta.id + ' ')
 	}
-	explanation := format_rule_explanation('VL042') or { panic(err) }
-	assert explanation.contains('direct-array-access-oob')
+	explanation := format_rule_explanation('mem-direct-array-oob') or { panic(err) }
+	assert explanation.starts_with('Rule: mem-direct-array-oob\nCategory: memory\nFamily: memory_hardware\n')
 	assert explanation.contains('Impact: safety')
 	assert explanation.contains('Risk: critical')
-	assert explanation.contains('vlint-rules-memory')
+	assert explanation.contains('Contract: vlint-rules-memory-hardware')
 	unknown := if _ := format_rule_explanation('VL999') { '' } else { err.msg() }
 	assert unknown == 'VL-E002: unknown rule id "VL999"'
-	assert format_rules_markdown().contains('| `VL045` | `isa-header-or-tu-flag-hazard` | `portability` | `critical` | `vlint-rules-ffi` | `code_invariant` | - |')
-	assert format_rules_verbose().contains('>=0.5.0')
-	assert format_rules_verbose().contains('Impact') && format_rules_verbose().contains('Risk')
+	assert verbose.contains('>=0.5.0')
+	assert verbose.contains('Impact') && verbose.contains('Risk')
 
 	point := Finding{ line: 12, col: 8 }
 	assert point.effective_end_line() == 12
@@ -616,25 +552,32 @@ fn test_rule_catalogue_and_spans() {
 	assert span.effective_end_col() == 3
 }
 
+fn rule_markdown_prefix(meta RuleMeta) string {
+	return '| `${meta.id}` | `${meta.category}` | `${meta.family}` |'
+}
+
 fn test_rule_catalogue_origin_metadata() {
+	ids := known_rule_ids()
+	defer { unsafe { (&array(&ids)).free() } }
 	issue := 'https://github.com/vlang/v/issues/33522'
 	issue_33658 := 'https://github.com/vlang/v/issues/33658'
 	issue_33697 := 'https://github.com/vlang/v/issues/33697'
 	issue_33698 := 'https://github.com/vlang/v/issues/33698'
-	for id in known_rules {
+	for id in ids {
 		meta := rule_meta(id) or { panic(err) }
-		assert meta.origin == if id in ['VL020', 'VL048', 'VL057', 'VL059', 'VL060']! {
+		assert meta.origin == if id in ['mem-loop-defer-hazard', 'mem-posix-stat-leak',
+			'mem-generic-fixed-array-leak', 'mem-narrow-result-leak', 'mem-or-discard-codegen-bug']! {
 			RuleOrigin.compiler_bug
 		} else {
 			.code_invariant
 		}
-		assert meta.upstream_issue == if id == 'VL048' {
+		assert meta.upstream_issue == if id == 'mem-posix-stat-leak' {
 			issue
-		} else if id == 'VL057' {
+		} else if id == 'mem-generic-fixed-array-leak' {
 			issue_33697
-		} else if id == 'VL059' {
+		} else if id == 'mem-narrow-result-leak' {
 			issue_33658
-		} else if id == 'VL060' {
+		} else if id == 'mem-or-discard-codegen-bug' {
 			issue_33698
 		} else {
 			''
@@ -647,31 +590,37 @@ fn test_rule_catalogue_origin_metadata() {
 	assert table.contains('all               code_invariant  -\n')
 	assert table.contains('all (0.5.3 caps)  compiler_bug    -\n')
 	assert table.contains(issue)
+	assert table.contains(issue_33697)
+	assert table.contains(issue_33698)
 
 	markdown := format_rules_markdown()
 	defer { unsafe { markdown.free() } }
 	assert markdown.contains('| Contract | Origin | Upstream issue |\n')
 	assert markdown.contains('| `vlint-rules-ffi` | `code_invariant` | - |\n')
-	assert markdown.contains('| `vlint-rules-memory` | `compiler_bug` | - |\n')
-	assert markdown.contains('| `VL048` | `gc-none-posix-stat-promotion` | `correctness` | `medium` | `vlint-rules-memory` | `compiler_bug` | ${issue} |')
+	assert markdown.contains('| `vlint-rules-memory-alloc` | `compiler_bug` | - |\n')
+	expected_row := '| `mem-posix-stat-leak` | `memory` | `memory_core` | `correctness` | `medium` | `vlint-rules-memory-core` | `compiler_bug` | ${issue} |'
+	defer { unsafe { expected_row.free() } }
+	assert markdown.contains(expected_row)
 
-	explanation := format_rule_explanation('VL001') or { panic(err) }
+	explanation := format_rule_explanation('ffi-c-flag-hazard') or { panic(err) }
 	defer { unsafe { explanation.free() } }
 	assert explanation.contains('\nOrigin: code_invariant\n')
 	assert !explanation.contains('Upstream issue:')
-	compiler := format_rule_explanation('VL020') or { panic(err) }
+	compiler := format_rule_explanation('mem-loop-defer-hazard') or { panic(err) }
 	defer { unsafe { compiler.free() } }
 	assert compiler.contains('\nOrigin: compiler_bug\n')
 	assert !compiler.contains('Upstream issue:')
-	stat := format_rule_explanation('VL048') or { panic(err) }
+	stat := format_rule_explanation('mem-posix-stat-leak') or { panic(err) }
 	defer { unsafe { stat.free() } }
 	assert stat.contains('\nOrigin: compiler_bug\n')
-	assert stat.contains('\nUpstream issue: ${issue}\n')
+	expected_issue := '\nUpstream issue: ${issue}\n'
+	defer { unsafe { expected_issue.free() } }
+	assert stat.contains(expected_issue)
 }
 
 fn test_rule_catalogue_renders_upstream_issue() {
 	meta := RuleMeta{
-		id:             'VL999'
+		id:             'ffi-example-abi'
 		origin:         .vlib_bug
 		upstream_issue: 'https://example.com/issues/123'
 	}
@@ -698,21 +647,21 @@ fn test_strict_policy_classifies_rules_and_preserves_permissive_loader() {
 	scratch.push()
 	defer { scratch.pop() }
 	base := version_fixture_with_target('version-gated-rule', '0.4.12')
-	checked := check_policy_strict(base + 'VL002 = "off"\n') or { panic(err) }
-	assert checked.enabled_rules == ['VL001']
-	assert checked.version_gated_rules == ['VL031']
-	assert checked.disabled_rules.len == known_rules.len - 2
-	assert 'VL002' in checked.disabled_rules
-	assert 'VL003' in checked.disabled_rules
+	checked := check_policy_strict(base + 'mem-loop-alloc = "off"\n') or { panic(err) }
+	assert checked.enabled_rules == ['ffi-c-flag-hazard']
+	assert checked.version_gated_rules == ['ffi-int-ptr-abi']
+	assert checked.disabled_rules.len == rule_count() - 2
+	assert 'mem-loop-alloc' in checked.disabled_rules
+	assert 'mem-append-uncapped-alloc' in checked.disabled_rules
 	for invalid in [
 		'typo = true\n${base}',
 		'${base}[unexpected]\n',
 		'${base}[[paths]]\n',
 		'${base}[baseline]\nfile = ""\n',
 		base.replace('[paths]', '[paths]\nbuild_file = []'),
-		'${base}[[override]]\nglob = "**/*.v"\nrules = { VL001 = "warn" }\nglobs = []\n',
+		'${base}[[override]]\nglob = "**/*.v"\nrules = { ffi-c-flag-hazard = "warn" }\nglobs = []\n',
 	] {
-		assert (parse_policy(invalid) or { panic(err) }).rules['VL001'] == .error
+		assert (parse_policy(invalid) or { panic(err) }).rules['ffi-c-flag-hazard'] == .error
 		parse_policy_strict(invalid) or {
 			msg := err.msg()
 			unsafe { err.free() }
@@ -721,10 +670,10 @@ fn test_strict_policy_classifies_rules_and_preserves_permissive_loader() {
 		}
 		assert false, 'strict mode accepted: ${invalid}'
 	}
-	parse_policy_strict(base + '[[override]]\nglob = "**/*.v"\nrules = { VL999 = "off" }\n') or {
+	parse_policy_strict(base + '[[override]]\nglob = "**/*.v"\nrules = { VL001 = "off" }\n') or {
 		msg := err.msg()
 		unsafe { err.free() }
-		assert msg.starts_with('VL-E002: unknown rule id "VL999"')
+		assert msg == 'VL-E002: unknown rule id "VL001"'
 		return
 	}
 	assert false, 'strict mode accepted an unknown override rule'
@@ -736,24 +685,25 @@ fn test_path_explanation_accounts_for_selection_and_ordered_overrides() {
 	scratch.push()
 	defer { scratch.pop() }
 	p := Policy{
+		gc_none:     true
 		include:     ['**/*.v']
 		exclude:     ['**/vendor/**']
 		build_files: ['Makefile']
 		rules:       {
-			'VL001': Severity.error
+			'ffi-c-flag-hazard': Severity.error
 		}
 		overrides:   [
 			PathOverride{
 				glob:  'src/**'
 				rules: {
-					'VL001': Severity.warn
-					'VL002': Severity.error
+					'ffi-c-flag-hazard': Severity.warn
+					'mem-loop-alloc':    Severity.error
 				}
 			},
 			PathOverride{
 				glob:  'src/nested/**'
 				rules: {
-					'VL001': Severity.off
+					'ffi-c-flag-hazard': Severity.off
 				}
 			},
 		]
@@ -761,9 +711,9 @@ fn test_path_explanation_accounts_for_selection_and_ordered_overrides() {
 	exp := p.explain_path('src/nested/file.v')
 	assert exp.included
 	assert exp.matched_overrides == ['src/**', 'src/nested/**']
-	assert exp.enabled_rules == ['VL002']
-	assert exp.effective_rules['VL001'] == .off
-	assert exp.effective_rules['VL002'] == .error
+	assert exp.enabled_rules == ['mem-loop-alloc']
+	assert exp.effective_rules['ffi-c-flag-hazard'] == .off
+	assert exp.effective_rules['mem-loop-alloc'] == .error
 	assert format_path_explanation(exp).contains('Matched overrides: src/** src/nested/**')
 	assert p.explain_path('src/.drift-work/file.v').excluded_by == '.drift-work'
 	assert p.explain_path('src/.git/file.v').excluded_by == '.git'
@@ -783,25 +733,30 @@ fn test_named_templates_create_valid_explicit_policies() {
 		text := policy_template(name) or { panic(err) }
 		checked := parse_policy_strict(text) or { panic(err) }
 		assert checked.policy.v_version == '0.5.3'
-		assert checked.policy.rules['VL048'] == if name == 'gc-none-v053' {
+		assert checked.policy.version == 2
+		assert checked.policy.rules['mem-posix-stat-leak'] == if name == 'gc-none-v053' {
 			Severity.warn
 		} else {
 			.off
 		}
 		if name == 'minimal' {
 			assert !checked.policy.gc_none
-			assert checked.enabled_rules.len < 10
+			assert checked.enabled_rules.len == 6
+			assert !text.contains('[rules.build]')
 		} else {
-			assert checked.policy.rules.len == known_rules.len
+			assert text.contains('[rules.build]')
+			assert checked.policy.rules.len == rule_count()
 			assert checked.policy.gc_none == (name == 'gc-none-v053')
-			assert (checked.policy.rules['VL002'] == .off) == (name == 'gc-default-v053')
-			assert checked.policy.rules['VL049'] == .error
-			assert checked.policy.rules['VL047'] == if name == 'gc-none-v053' {
+			assert (checked.policy.rules['mem-loop-alloc'] == .off) == (name == 'gc-default-v053')
+			assert checked.policy.rules['ffi-aligned-alloc-hazard'] == .error
+			assert checked.policy.rules['mem-to-wide-buf-leak'] == if name == 'gc-none-v053' {
 				Severity.error
 			} else {
 				.off
 			}
 		}
+		assert text.contains('[rules.ffi]')
+		assert text.contains('[rules.memory]')
 	}
 	unknown_template_msg := if _ := policy_template('unknown') { '' } else { err.msg() }
 	assert unknown_template_msg.starts_with('VL-E003: unknown template "unknown"')
@@ -809,7 +764,7 @@ fn test_named_templates_create_valid_explicit_policies() {
 	write_init_template('minimal', path) or { panic(err) }
 	defer { os.rm(path) or {} }
 	p := load_policy_strict(path) or { panic(err) }
-	assert p.policy.rules['VL042'] == .error
+	assert p.policy.rules['mem-direct-array-oob'] == .error
 	$if !windows {
 		link_path := '${path}.link'
 		absent_path := '${path}.absent'
@@ -823,5 +778,331 @@ fn test_named_templates_create_valid_explicit_policies() {
 			return
 		}
 		assert false, 'init replaced a dangling symlink'
+	}
+}
+
+fn test_invalid_rule_id_grammar() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	for id in ['ffi-ab-uaf', 'mem-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-alloc']! {
+		category := if id.starts_with('ffi-') { 'ffi' } else { 'memory' }
+		validate_rule_id(RuleMeta{ id: id, category: category }) or { panic(err) }
+	}
+	invalid := [
+		'VL001',
+		'vl12345678',
+		'mem-Loop-alloc',
+		'mem-loop_scan-alloc',
+		'mem-lóop-alloc',
+		'mem--loop-alloc',
+		'-mem-loop-alloc',
+		'mem-loop-alloc-',
+		'0mem-loop-alloc',
+		'ffi-loop-alloc',
+		'mem-mem-alloc',
+		'mem-loop-free',
+		'mem-allocation',
+		'mem-a-b-c-d-alloc',
+		'mem-a-uaf',
+		'mem-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-alloc',
+	]
+	for id in invalid {
+		validate_rule_id(RuleMeta{ id: id, category: 'memory' }) or { continue }
+		assert false, 'accepted invalid ID ${id}'
+	}
+	validate_rule_id(RuleMeta{ id: 'mem-loop-alloc', category: 'mem' }) or { return }
+	assert false, 'accepted invalid category'
+}
+
+fn test_unknown_rule_lookup() {
+	assert !is_known_rule('VL001')
+	assert rule_category('VL001') == ''
+	assert rule_version_range('VL001') == VersionRange{}
+	rule_meta('VL001') or {
+		assert err.msg() == 'VL-E002: unknown rule id'
+		unsafe { err.free() }
+		return
+	}
+	assert false, 'accepted a legacy rule ID'
+}
+
+fn expect_policy_error(text string, expected string) {
+	parse_policy(text) or {
+		assert err.msg() == expected
+		unsafe { err.free() }
+		parse_policy_strict(text) or {
+			assert err.msg() == expected
+			unsafe { err.free() }
+			return
+		}
+		assert false, 'strict mode accepted invalid policy'
+		return
+	}
+	assert false, 'permissive mode accepted invalid policy'
+}
+
+fn expect_unsupported_version(version string) {
+	text := fixture_config('valid-gc-none').replace('version = 2', 'version = ${version}')
+	expect_policy_error(text,
+		'VL-E003: unsupported policy version ${version} (expected 2; migrate VLNNN rule IDs to canonical semantic IDs)')
+}
+
+fn test_policy_v2_rejects_legacy_version_and_id() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	expect_policy_error(fixture_config('version-1'),
+		'VL-E003: unsupported policy version 1 (expected 2; migrate VLNNN rule IDs to canonical semantic IDs)')
+	for version in ['0', '3', '-1', '4294967298', '18446744073709551618']! {
+		expect_unsupported_version(version)
+	}
+	expect_policy_error(fixture_config('unknown-rule'), 'VL-E002: unknown rule id "VL001"')
+	expect_policy_error(policy_header + '[rules.ffi]\nVL001 = "warn"\n',
+		'VL-E002: unknown rule id "VL001"')
+	expect_policy_error(policy_header + '[rules.ffi]\nVL001 = false\n',
+		'VL-E002: unknown rule id "VL001"')
+}
+
+fn test_policy_v2_category_and_dotted_tables() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	dotted := 'rules.build.build-comptime-guard-mismatch = "error"
+	rules.ffi-c-flag-hazard = "warn"
+	rules.memory.mem-loop-alloc = "error"
+	${policy_header}'
+	for text in [fixture_config('category-tables'), dotted]! {
+		check := parse_policy_strict(text) or { panic(err) }
+		assert check.enabled_rules == ['build-comptime-guard-mismatch', 'ffi-c-flag-hazard',
+			'mem-loop-alloc']
+		assert check.policy.rules['ffi-c-flag-hazard'] == .warn
+	}
+	empty := parse_policy_strict(policy_header + '[rules.build]\n') or { panic(err) }
+	assert empty.enabled_rules.len == 0
+	expect_policy_error(policy_header, 'VL-E003: missing required [rules] table')
+	expect_policy_error(fixture_config('category-mismatch'),
+		'VL-E002: rule "ffi-c-flag-hazard" belongs to category "ffi", not "memory"')
+	expect_policy_error(fixture_config('duplicate-rule'),
+		'VL-E002: duplicate rule id "ffi-c-flag-hazard" in policy')
+	expect_policy_error('rules.ffi.ffi-c-flag-hazard = "warn"\n' + fixture_config('valid-gc-none'),
+		'VL-E002: duplicate rule id "ffi-c-flag-hazard" in policy')
+	for text in [
+		policy_header + '[rules.unknown]\n',
+		policy_header + '[rules.ffi.extra]\n',
+		policy_header + '["rules.ffi"]\n',
+		'rules.unknown.ffi-c-flag-hazard = "warn"\n${policy_header}[rules]\n',
+		'rules.ffi.extra.ffi-c-flag-hazard = "warn"\n${policy_header}[rules]\n',
+		policy_header + '[rules]\n[[override]]\nglob = "**/*.v"\n[override.rules.unknown]\n',
+	] {
+		parse_policy_strict(text) or {
+			msg := err.msg()
+			unsafe { err.free() }
+			assert msg.starts_with('VL-E003: unknown key ')
+			continue
+		}
+		assert false, 'strict policy accepted an invalid table or dotted key: ${text}'
+	}
+}
+
+fn test_policy_v2_override_rule_forms_and_validation() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	base := fixture_config('category-tables')
+	ov := '[[override]]\nglob = "vlint/legacy/**"\n'
+	for rules in [
+		'rules = { mem-loop-alloc = "warn" }\n',
+		'[override.rules]\nmem-loop-alloc = "warn"\n',
+		'[override.rules.memory]\nmem-loop-alloc = "warn"\n',
+		'rules.mem-loop-alloc = "warn"\n',
+		'rules.memory.mem-loop-alloc = "warn"\n',
+	]! {
+		p := (parse_policy_strict(base + ov + rules) or { panic(err) }).policy
+		assert p.effective_severity('mem-loop-alloc', 'vlint/legacy/a.v') == .warn
+		assert p.effective_severity('mem-loop-alloc', 'vlint/app.v') == .error
+	}
+	all_categories := '${base}${ov}[override.rules.build]\nbuild-comptime-guard-mismatch = "off"\n[override.rules.ffi]\nffi-c-flag-hazard = "error"\n[override.rules.memory]\nmem-loop-alloc = "warn"\n${ov}[override.rules]\nmem-loop-alloc = "off"\n'
+	p := (parse_policy_strict(all_categories) or { panic(err) }).policy
+	assert p.overrides.len == 2
+	assert p.effective_severity('build-comptime-guard-mismatch', 'vlint/legacy/a.v') == .off
+	assert p.effective_severity('ffi-c-flag-hazard', 'vlint/legacy/a.v') == .error
+	assert p.effective_severity('mem-loop-alloc', 'vlint/legacy/a.v') == .off
+	expect_policy_error(base + '[override.rules.ffi]\n',
+		'VL-E003: [override.rules.ffi] requires preceding [[override]]')
+	expect_policy_error(base + ov + '[override.rules.build]\nffi-c-flag-hazard = "error"\n',
+		'VL-E002: rule "ffi-c-flag-hazard" belongs to category "ffi", not "build"')
+	expect_policy_error(base + ov + '[override.rules.memory]\nVL001 = "error"\n',
+		'VL-E002: unknown rule id "VL001"')
+	for rules in [
+		'rules = { mem-loop-alloc = "warn", mem-loop-alloc = "off" }\n',
+		'rules = { mem-loop-alloc = "warn" }\n[override.rules.memory]\nmem-loop-alloc = "off"\n',
+		'[override.rules]\nmem-loop-alloc = "warn"\n[override.rules.memory]\nmem-loop-alloc = "off"\n',
+	]! {
+		expect_policy_error(base + ov + rules, 'VL-E002: duplicate rule id "mem-loop-alloc" in policy')
+	}
+}
+
+fn test_policy_metadata_preparation_queries() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	text := '${policy_header}[rules.build]
+	build-comptime-guard-mismatch = "warn"
+	[[override]]
+	glob = "src/**"
+	[override.rules.ffi]
+	ffi-float-cast-unchecked = "warn"
+	[override.rules.build]
+	build-submodule-vlib-conflict = "error"
+	[override.rules.memory]
+	mem-loop-invariant-alloc = "warn"
+	[[override]]
+	glob = "src/skip/**"
+	[override.rules]
+	build-comptime-guard-mismatch = "off"
+	mem-loop-invariant-alloc = "off"
+	'
+	p := (parse_policy_strict(text) or { panic(err) }).policy
+	assert p.any_rule_needs_float_guards()
+	assert p.any_rule_needs_vlib_shadowing()
+	assert p.any_rule_needs_comptime()
+	assert p.any_rule_needs_storage()
+	assert p.any_rule_needs_comptime_for('other/a.v')
+	assert p.any_rule_needs_comptime_for('src/a.v')
+	assert !p.any_rule_needs_comptime_for('src/skip/a.v')
+	assert !p.any_rule_needs_storage_for('other/a.v')
+	assert p.any_rule_needs_storage_for('src/a.v')
+	assert !p.any_rule_needs_storage_for('src/skip/a.v')
+	assert !p.any_rule_requires_lowering('other/a.v')
+	assert p.any_rule_requires_lowering('src/a.v')
+	assert !p.any_rule_requires_lowering('src/skip/a.v')
+	empty := Policy{}
+	assert !empty.any_rule_requires_lowering('src/a.v')
+	assert !empty.any_rule_needs_float_guards()
+	assert !empty.any_rule_needs_comptime()
+	assert !empty.any_rule_needs_storage()
+	assert !empty.any_rule_needs_vlib_shadowing()
+}
+
+fn test_hot_catalogue_queries_allocate_nothing() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	p := parse_policy('version = 2
+[profile]
+gc_none = true
+v_version = "0.5.3"
+[paths]
+include = ["**/*.v"]
+[rules]
+mem-posix-stat-leak = "warn"
+ffi-float-cast-unchecked = "error"
+build-comptime-guard-mismatch = "error"
+build-submodule-vlib-conflict = "error"
+[[override]]
+glob = "src/**"
+[override.rules.memory]
+mem-loop-invariant-alloc = "warn"
+') or { panic(err) }
+	before := scratch.used()
+	id := 'mem-posix-stat-leak'
+	meta := rule_meta(id) or { panic(err) }
+	assert is_known_rule(id) && rule_category(id) == 'memory'
+	assert meta.exact_version_pin && rule_version_range(id).has_min
+	assert !is_known_rule('VL001') && rule_category('VL001') == ''
+	assert !rule_version_range('VL001').has_min
+	assert p.any_rule_requires_lowering('src/a.v')
+	assert p.any_rule_needs_float_guards()
+	assert p.any_rule_needs_comptime()
+	assert p.any_rule_needs_comptime_for('src/a.v')
+	assert p.any_rule_needs_storage()
+	assert p.any_rule_needs_storage_for('src/a.v')
+	assert p.any_rule_needs_vlib_shadowing()
+	if _ := rule_meta('VL001') {
+		assert false
+	} else {
+		assert err.msg() == 'VL-E002: unknown rule id'
+		unsafe { err.free() }
+	}
+	assert scratch.used() == before
+}
+
+fn single_rule_fixture(meta RuleMeta, gc_none bool, target string) string {
+	version_line := if target == '' { '' } else { 'v_version = "${target}"\n' }
+	return 'version = 2\n[profile]\ngc_none = ${gc_none}\n${version_line}[paths]\ninclude = ["**/*.v"]\n[rules.${meta.category}]\n${meta.id} = "error"\n'
+}
+
+fn assert_catalogue_explanation(meta RuleMeta) {
+	explanation := format_rule_explanation(meta.id) or { panic(err) }
+	assert explanation.contains('Rule: ${meta.id}\n')
+	assert explanation.contains('Family: ${meta.family}\n')
+	assert explanation.contains('GC none only: ${meta.gc_none_only}\n')
+	assert explanation.contains('V versions: ${meta.version_spec}\n')
+	assert explanation.contains('Summary: ${meta.summary}\n')
+	assert explanation.contains('Fix: ${meta.fix_hint}\n')
+}
+
+fn template_rule_position(text string, id string) int {
+	return text.index('${id} = "') or { -1 }
+}
+
+fn test_every_rule_loads_and_respects_profile_metadata() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	metas := all_rule_meta()
+	for meta in metas {
+		for gc_none in [true, false]! {
+			for target in ['0.5.3', '0.5.4', '>=0.5.3', '']! {
+				text := single_rule_fixture(meta, gc_none, target)
+				check := parse_policy_strict(text) or { panic(err) }
+				assert check.policy.rules[meta.id] == .error
+				applies := (!meta.gc_none_only || gc_none)
+					&& (!meta.exact_version_pin || target == '0.5.3')
+				assert (check.policy.effective_severity(meta.id, 'example.v') == .error) == applies
+				assert (meta.id in check.enabled_rules) == applies
+				assert check.policy.any_rule_requires_lowering('example.v') == (applies
+					&& meta.requires_lowering)
+			}
+		}
+		assert_catalogue_explanation(meta)
+	}
+	p053 := (parse_policy_strict(version_fixture_with_target('exact-version-pin', '0.5.3')) or {
+		panic(err)
+	}).policy
+	p054 := (parse_policy_strict(version_fixture_with_target('exact-version-pin', '0.5.4')) or {
+		panic(err)
+	}).policy
+	assert p053.rule_applies_to_version('mem-generic-fixed-array-leak')
+	assert !p054.rule_applies_to_version('mem-generic-fixed-array-leak')
+	assert p054.enabled_rule_ids() == ['mem-iterator-receiver-leak', 'mem-unsigned-add-overflow',
+		'mem-vcalloc-unchecked']
+	for name in known_init_templates() {
+		text := policy_template(name) or { panic(err) }
+		policy := (parse_policy_strict(text) or { panic(err) }).policy
+		mut previous := -1
+		for meta in metas {
+			listed := name != 'minimal' || meta.in_minimal_template
+			assert (meta.id in policy.rules) == listed
+			if listed {
+				expected := if !policy.gc_none && meta.gc_none_only {
+					Severity.off
+				} else {
+					meta.template_severity
+				}
+				assert policy.rules[meta.id] == expected
+				position := template_rule_position(text, meta.id)
+				assert position > previous
+				previous = position
+			}
+		}
 	}
 }

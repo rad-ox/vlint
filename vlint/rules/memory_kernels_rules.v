@@ -12,30 +12,22 @@ mut:
 }
 
 fn check_kernels_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
-	sev_vl050 := if mc.pol.gc_none {
-		mc.pol.effective_severity('VL050', mc.file_path)
-	} else {
-		.off
-	}
-	sev_vl051 := if mc.pol.gc_none {
-		mc.pol.effective_severity('VL051', mc.file_path)
-	} else {
-		.off
-	}
-	sev_vl052 := mc.pol.effective_severity('VL052', mc.file_path)
-	if sev_vl050 == .off && sev_vl051 == .off && sev_vl052 == .off {
+	anon_slice_arg_sev := mc.gc_none_severity('mem-anon-slice-arg-leak')
+	error_return_sev := mc.gc_none_severity('mem-error-return-leak')
+	signed_add_sev := mc.severity('mem-signed-add-overflow')
+	if anon_slice_arg_sev == .off && error_return_sev == .off && signed_add_sev == .off {
 		return
 	}
 	for stmt in tree.root.stmts {
 		if stmt.kind == .fn_decl && !stmt.no_body {
-			if sev_vl050 != .off {
-				check_vl050_stmts(stmt.stmts, sev_vl050, mut mc)
+			if anon_slice_arg_sev != .off {
+				check_vl050_stmts(stmt.stmts, anon_slice_arg_sev, mut mc)
 			}
-			if sev_vl051 != .off && stmt.return_type.has_option_or_result() {
-				check_vl051_block(stmt.stmts, sev_vl051, mut mc)
+			if error_return_sev != .off && stmt.return_type.has_option_or_result() {
+				check_vl051_block(stmt.stmts, error_return_sev, mut mc)
 			}
-			if sev_vl052 != .off {
-				check_vl052_stmts(stmt.stmts, sev_vl052, mut mc)
+			if signed_add_sev != .off {
+				check_vl052_stmts(stmt.stmts, signed_add_sev, mut mc)
 			}
 		}
 	}
@@ -81,7 +73,7 @@ fn check_vl050_node(raw &MemFlatNode, sev config.Severity, mut mc MemoryChecker)
 				for arg in raw.args {
 					aexpr := if !isnil(arg.expr) { arg.expr } else { arg }
 					if is_anon_heap_slice_arg(mc.tree, aexpr) {
-						mc.emit('VL050', sev, aexpr.pos.line_nr, aexpr.pos.col,
+						mc.emit('mem-anon-slice-arg-leak', sev, aexpr.pos.line_nr, aexpr.pos.col,
 							'anonymous slice literal or .bytes() argument allocates on the heap and leaks under -gc none; bind to a variable and free it')
 					} else {
 						check_vl050_node(aexpr, sev, mut mc)
@@ -342,7 +334,7 @@ fn check_vl051_block(stmts []&MemFlatNode, sev config.Severity, mut mc MemoryChe
 			for i in 0 .. allocs.len {
 				if !allocs[i].deferred && !allocs[i].released && !allocs[i].reported {
 					allocs[i].reported = true
-					mc.emit('VL051', sev, allocs[i].pos.line_nr, allocs[i].pos.col,
+					mc.emit('mem-error-return-leak', sev, allocs[i].pos.line_nr, allocs[i].pos.col,
 						'owned allocation can leak on a later fallible !/? return under -gc none; add a rollback defer before propagating')
 				}
 			}
@@ -445,7 +437,7 @@ fn check_vl052_cond(raw &MemFlatNode, in_for_cond bool, sev config.Severity, mut
 		if n.op in [.le, .lt, .ge, .gt] {
 			if (is_signed_add_ge2(mc.tree, n.left) && is_len_bound_expr(n.right, in_for_cond))
 				|| (is_len_bound_expr(n.left, in_for_cond) && is_signed_add_ge2(mc.tree, n.right)) {
-				mc.emit('VL052', sev, n.pos.line_nr, n.pos.col,
+				mc.emit('mem-signed-add-overflow', sev, n.pos.line_nr, n.pos.col,
 					'signed integer addition in bounds check (i + K <= len) can overflow near max_int; compare remaining length (len - i >= K)')
 			}
 		}

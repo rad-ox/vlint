@@ -17,8 +17,9 @@ Use one of these private channels:
 
 Include the output of `vlint --version`, your OS and architecture, the exact
 command and observed result, and a minimal `vlint.toml` and V or Makefile
-reproducer as applicable. Describe the impact and any conditions needed to
-trigger it. Remove credentials and unrelated private data.
+reproducer as applicable. Include the canonical rule ID (for example,
+`ffi-tos-c-call-hazard`) if relevant. Describe the impact and any conditions
+needed to trigger it. Remove credentials and unrelated private data.
 
 ## Security Model and Verification
 

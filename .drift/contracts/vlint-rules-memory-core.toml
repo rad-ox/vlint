@@ -1,0 +1,178 @@
+drift = "0.3"
+id = "vlint-rules-memory-core"
+intent = "Detect hidden loop allocations (including cross-pass string equality fusions), uncapped appends, unconditional loop clones, and leaks of or-block errors, wide buffers, and POSIX stat wrappers."
+
+[use]
+profile = "vlint-cli@1"
+
+[scope]
+surface = "vlint.rules.memory_core"
+writes = ["RULE_FINDINGS#memory-core"]
+reads = ["POLICY_MODEL", "V_SOURCE"]
+indirect = "none"
+out = ["RULE_FINDINGS#memory-core"]
+
+[bind]
+code = ["vlint/rules/memory_rules.v", "vlint/rules/memory_pointer_rules.v"]
+
+[cases.mem-loop-alloc-flags-alloc-in-loop-under-gc-none]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-loop-alloc_bad.v"
+when.gc_none = true
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-loop-alloc"] }
+then.diagnostic_count = { min = 1 }
+
+[cases.mem-loop-alloc-allows-index-scan-in-loop]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-loop-alloc_good.v"
+when.gc_none = true
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-loop-alloc-respects-gc-none-false]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-loop-alloc_bad.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-append-uncapped-alloc-flags-append-without-cap-in-loop]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-append-uncapped-alloc_bad.v"
+when.gc_none = true
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-append-uncapped-alloc"] }
+then.diagnostic_count = 1
+
+[cases.mem-append-uncapped-alloc-allows-preallocated-cap-slice]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-append-uncapped-alloc_good.v"
+when.gc_none = true
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-or-err-leak-flags-or-block-err-leak-under-gc-none]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-or-err-leak_bad.v"
+when.gc_none = true
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-or-err-leak"] }
+then.diagnostic_count = 1
+
+[cases.mem-or-err-leak-allows-freed-or-propagated-err]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-or-err-leak_good.v"
+when.gc_none = true
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-loop-clone-alloc-flags-unconditional-clone-in-loop]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-loop-clone-alloc_bad.v"
+when.gc_none = true
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-loop-clone-alloc"] }
+then.diagnostic_count = 1
+
+[cases.mem-loop-clone-alloc-allows-guarded-clone-in-loop]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-loop-clone-alloc_good.v"
+when.gc_none = true
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-loop-alloc-and-mem-loop-case-alloc-allow-v053-fused-literal-eq]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-loop-alloc-and-mem-loop-case-alloc_fused_eq.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-loop-alloc-and-mem-loop-case-alloc-flag-unfused-var-eq-on-v053]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-loop-alloc-and-mem-loop-case-alloc_unfused_eq.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-loop-alloc", "mem-loop-case-alloc"] }
+then.diagnostic_count = { min = 2 }
+
+[cases.mem-to-wide-buf-leak-reports-unowned-wide-buffers]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-to-wide-buf-leak_boundary.v"
+when.gc_none = true
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-to-wide-buf-leak"] }
+then.diagnostic_count = 5
+
+[cases.mem-to-wide-buf-leak-respects-gc-default]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-to-wide-buf-leak_boundary.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-posix-stat-leak-reports-posix-stat-on-v053]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-posix-stat-leak_boundary.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["mem-posix-stat-leak"] }
+then.diagnostic_count = 3
+
+[cases.mem-posix-stat-leak-respects-gc-default]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-posix-stat-leak_boundary.v"
+when.gc_none = false
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-posix-stat-leak-excludes-v054]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-posix-stat-leak_boundary.v"
+when.gc_none = true
+when.v_version = "0.5.4"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[approval]
+behavior_ref = "dr2b:abaa6ba84037"
+assurance_ref = "dr2a:fd4a8caf145d"
+by = "Lukasz Radkiewicz"
+at = 2026-12-10T15:50:06Z

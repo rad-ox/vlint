@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "vlint-config"
-intent = "Load and validate explicit vlint.toml policy files fail-closed with zero hidden defaults in code, including optional [profile].v_version target versions/ranges and version-aware rule applicability."
+intent = "Load explicit version 2 vlint.toml policies fail-closed, validate flat semantic rule IDs in flat and category tables, and apply optional [profile].v_version targets and ranges."
 
 [use]
 profile = "vlint-cli@1"
@@ -23,7 +23,7 @@ when.gc_none = true
 then.exit_code = 0
 then.ok = true
 then.error_code = ""
-then.enabled_rules = { contains = ["VL001"] }
+then.enabled_rules = { contains = ["ffi-c-flag-hazard"] }
 
 [cases.missing-policy-fails-closed]
 at = ["unit"]
@@ -61,6 +61,43 @@ then.exit_code = 2
 then.ok = false
 then.error_code = "VL-E003"
 
+[cases.version-1-policy-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "load-config"
+when.config = "version-1"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E003"
+
+[cases.category-rule-tables-load]
+at = ["unit"]
+when.operation = "load-config"
+when.config = "category-tables"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.enabled_rules = ["build-comptime-guard-mismatch", "ffi-c-flag-hazard", "mem-loop-alloc"]
+
+[cases.category-mismatch-in-rules-table-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "load-config"
+when.config = "category-mismatch"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E002"
+
+[cases.duplicate-rule-across-tables-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "load-config"
+when.config = "duplicate-rule"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E002"
+
 [cases.path-override-resolves-severity]
 at = ["unit"]
 when.operation = "load-config"
@@ -96,25 +133,19 @@ when.config = "version-gated-rule"
 when.v_version = "0.4.12"
 then.exit_code = 0
 then.ok = true
-then.enabled_rules = ["VL001"]
+then.enabled_rules = ["ffi-c-flag-hazard"]
 
-[cases.known-rules-accept-vl035-to-vl039]
+[cases.exact-version-pin-excludes-newer-v]
 at = ["unit"]
 when.operation = "load-config"
-when.config = "vl035-to-vl039"
-when.v_version = "0.5.3"
+when.config = "exact-version-pin"
+when.gc_none = true
+when.v_version = "0.5.4"
 then.exit_code = 0
 then.ok = true
-then.enabled_rules = ["VL035", "VL036", "VL037", "VL038", "VL039"]
-
-[cases.known-rules-accept-vl040-to-vl046]
-at = ["unit"]
-when.operation = "load-config"
-when.config = "vl040-to-vl046"
-when.v_version = "0.5.3"
-then.exit_code = 0
-then.ok = true
-then.enabled_rules = ["VL040", "VL041", "VL042", "VL043", "VL044", "VL045", "VL046"]
+then.enabled_rules = [
+  "mem-iterator-receiver-leak", "mem-unsigned-add-overflow", "mem-vcalloc-unchecked",
+]
 
 [cases.strict-config-check-reports-unknown-key]
 at = ["unit"]
@@ -143,66 +174,6 @@ then.exit_code = 2
 then.ok = false
 then.error_code = "VL-E003"
 
-[cases.vl047-to-vl049-load-on-gc-none-v053]
-at = ["unit"]
-when.operation = "load-config"
-when.config = "vl047-to-vl049"
-when.gc_none = true
-when.v_version = "0.5.3"
-then.exit_code = 0
-then.ok = true
-then.enabled_rules = ["VL047", "VL048", "VL049"]
-
-[cases.vl049-loads-on-gc-default]
-at = ["unit"]
-when.operation = "load-config"
-when.config = "gc-default-v053"
-when.gc_none = false
-when.v_version = "0.5.3"
-then.exit_code = 0
-then.ok = true
-then.enabled_rules = { contains = ["VL049"] }
-
-[cases.vl050-to-vl056-load-on-gc-none-v053]
-at = ["unit"]
-when.operation = "load-config"
-when.config = "vl050-to-vl056"
-when.gc_none = true
-when.v_version = "0.5.3"
-then.exit_code = 0
-then.ok = true
-then.enabled_rules = ["VL050", "VL051", "VL052", "VL053", "VL054", "VL055", "VL056"]
-
-[cases.vl052-to-vl056-load-on-gc-default]
-at = ["unit"]
-when.operation = "load-config"
-when.config = "gc-default-v053"
-when.gc_none = false
-when.v_version = "0.5.3"
-then.exit_code = 0
-then.ok = true
-then.enabled_rules = { contains = ["VL052", "VL053", "VL054", "VL055", "VL056"] }
-
-[cases.vl057-to-vl062-load-on-gc-none-v053]
-at = ["unit"]
-when.operation = "load-config"
-when.config = "vl057-to-vl062"
-when.gc_none = true
-when.v_version = "0.5.3"
-then.exit_code = 0
-then.ok = true
-then.enabled_rules = ["VL057", "VL058", "VL059", "VL060", "VL061", "VL062"]
-
-[cases.vl057-to-vl060-excluded-on-v054]
-at = ["unit"]
-when.operation = "load-config"
-when.config = "vl057-to-vl062"
-when.gc_none = true
-when.v_version = "0.5.4"
-then.exit_code = 0
-then.ok = true
-then.enabled_rules = ["VL058", "VL061", "VL062"]
-
 [decisions.v-version-policy-default]
 kind = "choice"
 ask = "How should vlint behave when [profile].v_version is omitted from vlint.toml?"
@@ -210,7 +181,7 @@ pick = "optional-conservative"
 cases = ["valid-policy-loads", "valid-v-version-range-loads", "invalid-v-version-fails-closed"]
 evidence = "inferred"
 why = "Choose optional-conservative because existing vlint.toml configs stay zero-drift while malformed values fail closed; trade-off is projects opt in to v_version."
-revisit_if = "vlint bumps policy schema version to v2"
+revisit_if = "omitting v_version can no longer preserve conservative rule applicability"
 decide_by = "approval"
 options.optional-conservative = { does = "Omitted v_version means [0.0.0, inf] (zero drift); malformed strings fail closed with VL-E003.", complexity = "1/4", effort_h = 1.0, risk = "1/4", undo = "easy" }
 options.required-fail-closed = { does = "Require [profile].v_version in every vlint.toml and fail closed with VL-E003 when absent.", complexity = "1/4", effort_h = 1.0, risk = "2/4", undo = "costly" }
@@ -219,17 +190,35 @@ options.required-fail-closed = { does = "Require [profile].v_version in every vl
 kind = "choice"
 ask = "How should V compiler version ranges govern rules and compiler-optimization sub-checks?"
 pick = "catalog-and-caps"
-cases = ["valid-v-version-range-loads", "version-range-gates-out-of-range-rule"]
+cases = [
+  "valid-v-version-range-loads", "version-range-gates-out-of-range-rule",
+  "exact-version-pin-excludes-newer-v",
+]
 evidence = "observed"
-why = "Choose catalog-and-caps because interval overlap plus min-version caps handles both legacy ranges (VL031 >=0.5.0) and V 0.5.3 partial fixes (VL020 capture, VL002/022/025 fusions) without growing TOML."
+why = "Catalogue ranges and exact pins govern whole rules such as ffi-int-ptr-abi and mem-posix-stat-leak. Minimum-version caps handle partial fixes such as mem-loop-defer-hazard and allocation fusions without growing policy TOML."
 revisit_if = "projects need custom per-rule version overrides in vlint.toml without updating vlint"
 decide_by = "approval"
 options.catalog-and-caps = { does = "Whole-rule (since, until) overlap in catalog plus CompilerCaps gated on target.min >= V0.", complexity = "2/4", effort_h = 3.0, risk = "1/4", undo = "easy" }
 options.policy-table-overrides = { does = "Catalog + CompilerCaps plus optional [rule_versions] TOML overrides validated fail-closed.", complexity = "3/4", effort_h = 4.0, risk = "2/4", undo = "easy" }
 options.whole-rule-only = { does = "Gate entire rules on/off by (since, until) only, with no sub-rule compiler fusion checks.", complexity = "1/4", effort_h = 2.0, risk = "2/4", undo = "easy" }
 
+[decisions.rule-id-naming-v2]
+kind = "choice"
+ask = "How should version 2 policies identify rules across categories and families?"
+pick = "flat-grammar-v2"
+cases = [
+  "version-1-policy-fails-closed", "unknown-rule-id-fails-closed", "category-rule-tables-load",
+  "category-mismatch-in-rules-table-fails-closed", "duplicate-rule-across-tables-fails-closed",
+]
+evidence = "inferred"
+why = "A single canonical ID per rule uses <category-prefix>-<subject>[-<qualifier>]-<defect-suffix>. Category tables organize the same flat namespace without aliases or duplicates. The unknown-rule case covers both unregistered semantic IDs and legacy IDs such as VL001."
+revisit_if = "a new policy schema must support rules outside the current category or defect taxonomy"
+decide_by = "approval"
+options.flat-grammar-v2 = { does = "Require version 2 and one unique semantic ID per rule in flat and category tables.", complexity = "2/4", effort_h = 3.0, risk = "2/4", undo = "costly" }
+options.category-local-ids = { does = "Make rule keys relative to category tables rather than using a single flat rule namespace.", complexity = "3/4", effort_h = 4.0, risk = "3/4", undo = "costly" }
+
 [approval]
-behavior_ref = "dr2b:50a9f5a20ee2"
+behavior_ref = "dr2b:ce725a55a120"
 assurance_ref = "dr2a:9b65d47a615f"
 by = "Lukasz Radkiewicz"
-at = 2026-12-10T01:05:30Z
+at = 2026-12-10T15:50:06Z

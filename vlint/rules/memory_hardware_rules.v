@@ -1051,10 +1051,10 @@ fn (mut c HwChecker) check_index(n &MemFlatNode, loop HwLoop, s &HwState) {
 }
 
 fn check_hardware_rules(tree &MemFlatTree, mut mc MemoryChecker) {
-	protocol := mc.pol.effective_severity('VL040', mc.file_path)
-	payload := mc.pol.effective_severity('VL041', mc.file_path)
-	direct := mc.pol.effective_severity('VL042', mc.file_path)
-	view := mc.pol.effective_severity('VL044', mc.file_path)
+	protocol := mc.severity('mem-arena-protocol-hazard')
+	payload := mc.severity('mem-arena-reset-uaf')
+	direct := mc.severity('mem-direct-array-oob')
+	view := mc.gc_none_severity('mem-view-owner-free-uaf')
 	has_arena := mc.src.contains('Arena') || mc.src.contains('arena.new') || tree.hw_imports_arena()
 	opts := HwOptions{
 		protocol: protocol != .off && has_arena && mc.src.contains('push')
@@ -1062,7 +1062,7 @@ fn check_hardware_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 			&& (mc.src.contains('reset') || mc.src.contains('free'))
 		direct:   direct != .off && !mc.file_path.ends_with('_test.v')
 			&& mc.src.contains('direct_array_access')
-		view:     view != .off && mc.pol.gc_none && mc.src.contains('..') && mc.src.contains('free')
+		view:     view != .off && mc.src.contains('..') && mc.src.contains('free')
 	}
 	if !opts.protocol && !opts.payload && !opts.direct && !opts.view {
 		return
@@ -1079,29 +1079,31 @@ fn check_hardware_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 	for finding in checker.findings {
 		id, severity, msg := match finding.issue {
 			.double_push {
-				'VL040', protocol, 'arena is already active; pop it before pushing it again'
+				'mem-arena-protocol-hazard', protocol, 'arena is already active; pop it before pushing it again'
 			}
 			.wrong_pop {
-				'VL040', protocol, 'arena pop does not match the active stack (pop in reverse push order)'
+				'mem-arena-protocol-hazard', protocol, 'arena pop does not match the active stack (pop in reverse push order)'
 			}
 			.active_destroy {
-				'VL040', protocol, 'cannot reset or free an active arena; pop it first'
+				'mem-arena-protocol-hazard', protocol, 'cannot reset or free an active arena; pop it first'
 			}
 			.open_push {
-				'VL040', protocol, 'locally pushed arena remains active on an exit path; pop it or use defer'
+				'mem-arena-protocol-hazard', protocol, 'locally pushed arena remains active on an exit path; pop it or use defer'
 			}
 			.dead_payload {
-				'VL041', payload, 'arena-allocated payload is used after its arena is reset or freed'
+				'mem-arena-reset-uaf', payload, 'arena-allocated payload is used after its arena is reset or freed'
 			}
 			.dead_growth {
-				'VL041', payload, 'outer container can retain storage from a reset or freed arena'
+				'mem-arena-reset-uaf', payload, 'outer container can retain storage from a reset or freed arena'
 			}
 			.erased_guard {
-				'VL042', direct, '-prod strips assert, leaving an unchecked index into another array'
+				'mem-direct-array-oob', direct, '-prod strips assert, leaving an unchecked index into another array'
 			}
-			.offset_bounds { 'VL042', direct, 'unchecked index offset can exceed the array bounds' }
+			.offset_bounds {
+				'mem-direct-array-oob', direct, 'unchecked index offset can exceed the array bounds'
+			}
 			.dead_view {
-				'VL044', view, 'slice view outlives the explicitly freed owner backing storage'
+				'mem-view-owner-free-uaf', view, 'slice view outlives the explicitly freed owner backing storage'
 			}
 		}
 		mc.emit(id, severity, finding.pos.line_nr, finding.pos.col, msg)

@@ -4,56 +4,40 @@ import v.flat
 import vlint.config
 
 fn check_collections_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
-	sev_vl057 := if mc.pol.gc_none {
-		mc.pol.effective_severity('VL057', mc.file_path)
-	} else {
-		.off
-	}
-	sev_vl058 := if mc.pol.gc_none {
-		mc.pol.effective_severity('VL058', mc.file_path)
-	} else {
-		.off
-	}
-	sev_vl059 := if mc.pol.gc_none {
-		mc.pol.effective_severity('VL059', mc.file_path)
-	} else {
-		.off
-	}
-	sev_vl060 := mc.pol.effective_severity('VL060', mc.file_path)
-	sev_vl061 := if mc.pol.gc_none {
-		mc.pol.effective_severity('VL061', mc.file_path)
-	} else {
-		.off
-	}
-	sev_vl062 := mc.pol.effective_severity('VL062', mc.file_path)
-	if sev_vl057 == .off && sev_vl058 == .off && sev_vl059 == .off && sev_vl060 == .off
-		&& sev_vl061 == .off && sev_vl062 == .off {
+	generic_fixed_array_sev := mc.gc_none_severity('mem-generic-fixed-array-leak')
+	iterator_receiver_sev := mc.gc_none_severity('mem-iterator-receiver-leak')
+	narrow_result_sev := mc.gc_none_severity('mem-narrow-result-leak')
+	or_discard_sev := mc.severity('mem-or-discard-codegen-bug')
+	vcalloc_sev := mc.gc_none_severity('mem-vcalloc-unchecked')
+	unsigned_add_sev := mc.severity('mem-unsigned-add-overflow')
+	if generic_fixed_array_sev == .off && iterator_receiver_sev == .off && narrow_result_sev == .off
+		&& or_discard_sev == .off && vcalloc_sev == .off && unsigned_add_sev == .off {
 		return
 	}
-	if sev_vl057 != .off {
-		check_vl057_generic_fixed_arrays(tree, sev_vl057, mut mc)
+	if generic_fixed_array_sev != .off {
+		check_vl057_generic_fixed_arrays(tree, generic_fixed_array_sev, mut mc)
 	}
 	mut narrow_fns := map[string]bool{}
 	defer { unsafe { narrow_fns.free() } }
-	if sev_vl059 != .off {
+	if narrow_result_sev != .off {
 		collect_narrow_result_fns(tree.root.stmts, mut narrow_fns)
 	}
 	for stmt in tree.root.stmts {
 		if stmt.kind == .fn_decl && !stmt.no_body {
-			if sev_vl058 != .off {
-				check_vl058_fn(stmt, sev_vl058, mut mc)
+			if iterator_receiver_sev != .off {
+				check_vl058_fn(stmt, iterator_receiver_sev, mut mc)
 			}
-			if sev_vl059 != .off && narrow_fns.len > 0 {
-				check_vl059_fn(stmt, narrow_fns, sev_vl059, mut mc)
+			if narrow_result_sev != .off && narrow_fns.len > 0 {
+				check_vl059_fn(stmt, narrow_fns, narrow_result_sev, mut mc)
 			}
-			if sev_vl060 != .off {
-				check_vl060_stmts(stmt.stmts, sev_vl060, mut mc)
+			if or_discard_sev != .off {
+				check_vl060_stmts(stmt.stmts, or_discard_sev, mut mc)
 			}
-			if sev_vl061 != .off {
-				check_vl061_stmts(stmt.stmts, sev_vl061, mut mc)
+			if vcalloc_sev != .off {
+				check_vl061_stmts(stmt.stmts, vcalloc_sev, mut mc)
 			}
-			if sev_vl062 != .off {
-				check_vl062_stmts(stmt.stmts, sev_vl062, mut mc)
+			if unsigned_add_sev != .off {
+				check_vl062_stmts(stmt.stmts, unsigned_add_sev, mut mc)
 			}
 		}
 	}
@@ -87,7 +71,7 @@ fn is_fixed_array_type_text(raw string) bool {
 	return false
 }
 
-// VL057: generic struct declaring a fixed-size array field alongside any mut receiver method.
+// mem-generic-fixed-array-leak: generic struct with a fixed-size array field and a mut receiver method.
 fn check_vl057_generic_fixed_arrays(tree &MemFlatTree, sev config.Severity, mut mc MemoryChecker) {
 	if isnil(tree.ast) || tree.ast.file_node_ids.len == 0 {
 		return
@@ -125,7 +109,7 @@ fn check_vl057_generic_fixed_arrays(tree &MemFlatTree, sev config.Severity, mut 
 			}
 			if is_fixed_array_type_text(f.typ_text()) {
 				pos := tree.source_pos(f.pos)
-				mc.emit('VL057', sev, pos.line_nr, pos.col,
+				mc.emit('mem-generic-fixed-array-leak', sev, pos.line_nr, pos.col,
 					'generic struct with fixed-size array field and mut methods heap-promotes stack locals via memdup under V 0.5.3 -gc none; use explicit scalar fields or heap backing')
 			}
 		}
@@ -141,7 +125,7 @@ fn is_primitive_return_type(raw string) bool {
 		'int', 'f32', 'f64', 'rune', 'string', 'voidptr', 'byteptr', 'charptr', 'IError']!
 }
 
-// VL058: method with reference receiver returning a struct literal that captures the receiver itself.
+// mem-iterator-receiver-leak: a method returns a struct literal that captures its reference receiver.
 fn check_vl058_fn(fn_node &MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
 	if !fn_node.is_method || isnil(fn_node.receiver) || fn_node.receiver.name == ''
 		|| fn_node.receiver.name == '_' {
@@ -182,7 +166,7 @@ fn check_vl058_return_expr(raw &MemFlatNode, recv_name string, sev config.Severi
 		.struct_init {
 			for f in n.init_fields {
 				if is_direct_receiver_ref(f.expr, recv_name) {
-					mc.emit('VL058', sev, f.pos.line_nr, f.pos.col,
+					mc.emit('mem-iterator-receiver-leak', sev, f.pos.line_nr, f.pos.col,
 						'returning a struct capturing &Container receiver risks heap escape or dangling references under -gc none; capture internal pointers or metadata instead')
 				}
 			}
@@ -248,7 +232,7 @@ fn check_vl058_node(raw &MemFlatNode, recv_name string, sev config.Severity, mut
 	}
 }
 
-// VL059: direct propagation (!) of a narrow-scalar Result (!bool/!u8/!i8/!u16/!i16/!i32/!u32)
+// mem-narrow-result-leak: direct propagation (!) of a narrow-scalar Result (!bool/!u8/!i8/!u16/!i16/!i32/!u32)
 // inside a function owning stack resource structs with defer { x.destroy()/close() }.
 fn is_narrow_scalar_result_type(raw string) bool {
 	return raw in ['!bool', '!u8', '!i8', '!u16', '!i16', '!i32', '!u32']!
@@ -325,7 +309,7 @@ fn check_vl059_node(raw &MemFlatNode, narrow map[string]bool, sev config.Severit
 	match raw.kind {
 		.call_expr {
 			if raw.or_block.kind == .propagate && narrow[raw.name] {
-				mc.emit('VL059', sev, raw.pos.line_nr, raw.pos.col,
+				mc.emit('mem-narrow-result-leak', sev, raw.pos.line_nr, raw.pos.col,
 					'unwrapping narrow-scalar Result (!) alongside stack-owned deferred resources can trigger V 0.5.3 memdup heap-promotion leak (vlang/v#33658); isolate in a helper taking mut &T')
 			}
 			check_vl059_node(raw.left, narrow, sev, mut mc)
@@ -370,7 +354,7 @@ fn check_vl059_node(raw &MemFlatNode, narrow map[string]bool, sev config.Severit
 	}
 }
 
-// VL060: blank-discard assignment `_ = call() or { ... }` or `_, _ = call() or { ... }`
+// mem-or-discard-codegen-bug: blank-discard assignment `_ = call() or { ... }` or `_, _ = call() or { ... }`
 // with a non-empty, non-diverging or-block (triggers V 0.5.3 GCC combined-test void-assign bug).
 fn all_lhs_blank(lefts []&MemFlatNode) bool {
 	if lefts.len == 0 {
@@ -418,7 +402,7 @@ fn check_vl060_node(raw &MemFlatNode, sev config.Severity, mut mc MemoryChecker)
 				rhs := unwrap_par_expr(raw.rights[0])
 				if rhs.kind == .call_expr && rhs.or_block.kind == .block
 					&& rhs.or_block.stmts.len > 0 && !or_block_diverges(rhs.or_block.stmts) {
-					mc.emit('VL060', sev, raw.pos.line_nr, raw.pos.col,
+					mc.emit('mem-or-discard-codegen-bug', sev, raw.pos.line_nr, raw.pos.col,
 						'blank-discard `_ = call() or { ... }` with a non-diverging or-block triggers V 0.5.3 GCC combined-test codegen errors; use `if _ := call() {} else { ... }`')
 				}
 				if rhs.kind == .call_expr {
@@ -444,7 +428,7 @@ fn check_vl060_node(raw &MemFlatNode, sev config.Severity, mut mc MemoryChecker)
 	}
 }
 
-// VL061: unchecked vcalloc/vcalloc_noscan size multiplication or missing nil check under -gc none.
+// mem-vcalloc-unchecked: unchecked vcalloc/vcalloc_noscan size multiplication or missing nil check under -gc none.
 fn is_vcalloc_call(raw &MemFlatNode) bool {
 	if isnil(raw) {
 		return false
@@ -623,14 +607,14 @@ fn check_vl061_node(raw &MemFlatNode, nil_checked map[string]bool, sev config.Se
 					if vc.args.len >= 1 {
 						a0 := if !isnil(vc.args[0].expr) { vc.args[0].expr } else { vc.args[0] }
 						if expr_contains_mul(a0) {
-							mc.emit('VL061', sev, vc.pos.line_nr, vc.pos.col,
+							mc.emit('mem-vcalloc-unchecked', sev, vc.pos.line_nr, vc.pos.col,
 								'vcalloc size argument performs an unchecked multiplication; validate byte product in u64 against max_int before calling vcalloc')
 							emitted = true
 						}
 					}
 					if !emitted && lhs.kind == .ident && lhs.name != '' && lhs.name != '_'
 						&& !nil_checked[lhs.name] {
-						mc.emit('VL061', sev, vc.pos.line_nr, vc.pos.col,
+						mc.emit('mem-vcalloc-unchecked', sev, vc.pos.line_nr, vc.pos.col,
 							'vcalloc result is used without a nil check under -gc none (Linux C.calloc can return nil on OOM)')
 					}
 					return
@@ -641,7 +625,7 @@ fn check_vl061_node(raw &MemFlatNode, nil_checked map[string]bool, sev config.Se
 			if is_vcalloc_call(raw) && raw.args.len >= 1 {
 				a0 := if !isnil(raw.args[0].expr) { raw.args[0].expr } else { raw.args[0] }
 				if expr_contains_mul(a0) {
-					mc.emit('VL061', sev, raw.pos.line_nr, raw.pos.col,
+					mc.emit('mem-vcalloc-unchecked', sev, raw.pos.line_nr, raw.pos.col,
 						'vcalloc size argument performs an unchecked multiplication; validate byte product in u64 against max_int before calling vcalloc')
 				}
 			}
@@ -664,7 +648,7 @@ fn check_vl061_node(raw &MemFlatNode, nil_checked map[string]bool, sev config.Se
 	}
 }
 
-// VL062: unsigned addition of two non-constant operands inside a relational ceiling comparison
+// mem-unsigned-add-overflow: unsigned addition of two non-constant operands in a ceiling comparison
 // (`cur + delta > max` can silently wrap mod 2^64 / 2^32; rewrite as `cur > max - delta`).
 fn is_unsigned_non_const_expr(tree &MemFlatTree, raw &MemFlatNode) bool {
 	if isnil(raw) {
@@ -715,7 +699,7 @@ fn check_vl062_cond(raw &MemFlatNode, sev config.Severity, mut mc MemoryChecker)
 				&& is_unsigned_non_const_expr(mc.tree, n.right))
 				|| (is_unsigned_non_const_expr(mc.tree, n.left)
 					&& is_unsigned_dynamic_add(mc.tree, n.right)) {
-				mc.emit('VL062', sev, n.pos.line_nr, n.pos.col,
+				mc.emit('mem-unsigned-add-overflow', sev, n.pos.line_nr, n.pos.col,
 					'unsigned addition in ceiling comparison (a + b > max) can wrap around; compare against remaining headroom (a > max - b) after checking b <= max')
 			}
 		}

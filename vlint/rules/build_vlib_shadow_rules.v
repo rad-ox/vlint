@@ -73,10 +73,10 @@ fn import_root_segment(mod_path string) string {
 	return mod_path
 }
 
-// check_vlib_shadowing_with_dirs evaluates VL056 on a parsed V file against a precomputed
-// set of local top-level submodule directories colliding with vlib.
+// check_vlib_shadowing_with_dirs checks imports against a precomputed set of
+// local top-level submodule directories colliding with vlib.
 pub fn check_vlib_shadowing_with_dirs(file_path string, src string, ast &flat.FlatAst, pol config.Policy, shadowed map[string]bool) []config.Finding {
-	sev := pol.effective_severity('VL056', file_path)
+	sev := pol.effective_severity('build-submodule-vlib-conflict', file_path)
 	if sev == .off || shadowed.len == 0 {
 		return []config.Finding{}
 	}
@@ -96,10 +96,11 @@ pub fn check_vlib_shadowing_with_dirs(file_path string, src string, ast &flat.Fl
 					file:        file_path
 					line:        line0 + 1
 					col:         col0 + 1
-					rule_id:     'VL056'
+					rule_id:     'build-submodule-vlib-conflict'
 					severity:    sev
 					message:     'bare vlib import is shadowed by top-level directory in this repository; rename the local submodule or qualify the import'
-					fingerprint: config.make_fingerprint(file_path, 'VL056', line_text)
+					fingerprint: config.make_fingerprint(file_path, 'build-submodule-vlib-conflict',
+						line_text)
 				}
 				unsafe { line_text.free() }
 			}
@@ -108,7 +109,7 @@ pub fn check_vlib_shadowing_with_dirs(file_path string, src string, ast &flat.Fl
 	return out
 }
 
-// check_vlib_shadowing evaluates VL056 for a single file against root's top-level directories.
+// check_vlib_shadowing checks imports in a single file against root's top-level directories.
 pub fn check_vlib_shadowing(root string, file_path string, src string, ast &flat.FlatAst, pol config.Policy) []config.Finding {
 	shadowed := collect_shadowed_vlib_dirs(root)
 	defer { unsafe { shadowed.free() } }

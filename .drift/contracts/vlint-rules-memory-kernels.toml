@@ -1,0 +1,79 @@
+drift = "0.3"
+id = "vlint-rules-memory-kernels"
+intent = "Detect leaks from anonymous slice and bytes arguments and error returns, and signed addition overflow in bounds checks."
+
+[use]
+profile = "vlint-cli@1"
+
+[scope]
+surface = "vlint.rules.memory_kernels"
+writes = ["RULE_FINDINGS#memory-kernels"]
+reads = ["POLICY_MODEL", "V_SOURCE"]
+indirect = "none"
+out = ["RULE_FINDINGS#memory-kernels"]
+
+[bind]
+code = ["vlint/rules/memory_kernels_rules.v"]
+
+[cases.mem-anon-slice-arg-leak-flags-anon-slice-and-bytes-args]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-anon-slice-arg-leak_boundary.v"
+when.gc_none = true
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-anon-slice-arg-leak"] }
+then.diagnostic_count = 2
+
+[cases.mem-anon-slice-arg-leak-respects-gc-default]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-anon-slice-arg-leak_boundary.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-error-return-leak-flags-owned-alloc-leak-on-error-return]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-error-return-leak_bad.v"
+when.gc_none = true
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-error-return-leak"] }
+then.diagnostic_count = 2
+
+[cases.mem-error-return-leak-allows-rollback-defer]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-error-return-leak_good.v"
+when.gc_none = true
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-signed-add-overflow-flags-signed-int-add-bounds-overflow]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-signed-add-overflow_bad.v"
+when.gc_none = false
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-signed-add-overflow"] }
+then.diagnostic_count = 2
+
+[cases.mem-signed-add-overflow-allows-remaining-length-guard]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-signed-add-overflow_good.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[approval]
+behavior_ref = "dr2b:d50d98927cf7"
+assurance_ref = "dr2a:a0e9eaa9eada"
+by = "Lukasz Radkiewicz"
+at = 2026-12-10T15:50:06Z

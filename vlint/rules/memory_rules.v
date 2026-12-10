@@ -6,19 +6,13 @@ import v.token
 import vlint.config
 
 struct MemoryChecker {
-	tree          &MemFlatTree
-	file_path     string
-	src           string
-	pol           config.Policy
-	sev_vl002     config.Severity
-	sev_vl003     config.Severity
-	sev_vl006     config.Severity
-	sev_vl009     config.Severity
-	sev_vl047     config.Severity
-	sev_vl048     config.Severity
-	sev_vl049     config.Severity
-	local_free    bool
-	local_vcalloc bool
+	tree              &MemFlatTree
+	file_path         string
+	src               string
+	pol               config.Policy
+	aligned_alloc_sev config.Severity // Set only by the FFI pass.
+	local_free        bool
+	local_vcalloc     bool
 mut:
 	loop_depth        int
 	guard_depth       int
@@ -26,6 +20,14 @@ mut:
 	stat_excluded     bool
 	no_cap_decl_depth map[string]int
 	findings          []config.Finding
+}
+
+fn (mc &MemoryChecker) severity(rule_id string) config.Severity {
+	return mc.pol.effective_severity(rule_id, mc.file_path)
+}
+
+fn (mc &MemoryChecker) gc_none_severity(rule_id string) config.Severity {
+	return if mc.pol.gc_none { mc.pol.effective_severity(rule_id, mc.file_path) } else { .off }
 }
 
 // check_memory_rules evaluates the memory rules on a parsed V AST file.
@@ -41,21 +43,7 @@ fn check_memory_tree(file_path string, src string, tree &MemFlatTree, pol config
 		file_path:         file_path
 		src:               src
 		pol:               pol
-		sev_vl002:         pol.effective_severity('VL002', file_path)
-		sev_vl003:         pol.effective_severity('VL003', file_path)
-		sev_vl006:         pol.effective_severity('VL006', file_path)
-		sev_vl009:         pol.effective_severity('VL009', file_path)
-		sev_vl047:         if pol.gc_none {
-			pol.effective_severity('VL047', file_path)
-		} else {
-			.off
-		}
-		sev_vl048:         if pol.gc_none {
-			pol.effective_severity('VL048', file_path)
-		} else {
-			.off
-		}
-		local_free:        pol.gc_none && pol.effective_severity('VL047', file_path) != .off
+		local_free:        pol.gc_none && pol.effective_severity('mem-to-wide-buf-leak', file_path) != .off
 			&& pointer_builtin_shadowed(tree.root.stmts, 'free')
 		stat_excluded:     file_path.ends_with('_windows.v') || file_path.ends_with('_windows.c.v')
 		no_cap_decl_depth: map[string]int{}
@@ -117,7 +105,8 @@ fn (mut mc MemoryChecker) walk_stmts_value(stmts []&MemFlatNode, value_tail bool
 		mc.in_cold_exit = true
 	}
 	for i, stmt in stmts {
-		if (mc.sev_vl047 != .off || mc.sev_vl049 != .off) && stmt.kind == .assign_stmt {
+		if stmt.kind == .assign_stmt && (mc.aligned_alloc_sev != .off
+			|| mc.gc_none_severity('mem-to-wide-buf-leak') != .off) {
 			mc.check_pointer_assignment(stmt, stmts[i + 1..])
 		}
 		if value_tail && i == stmts.len - 1 && stmt.kind == .expr_stmt {
@@ -250,7 +239,8 @@ fn (mut mc MemoryChecker) walk_stmt(stmt &MemFlatNode) {
 		}
 		.expr_stmt {
 			mc.check_discarded_wide(stmt.expr)
-			if mc.sev_vl047 != .off && stmt.expr.kind in [.if_expr, .match_expr, .select_expr] {
+			if stmt.expr.kind in [.if_expr, .match_expr, .select_expr]
+				&& mc.gc_none_severity('mem-to-wide-buf-leak') != .off {
 				mc.walk_control_expr(stmt.expr, false)
 			} else {
 				mc.walk_expr(stmt.expr)
@@ -262,7 +252,7 @@ fn (mut mc MemoryChecker) walk_stmt(stmt &MemFlatNode) {
 			}
 		}
 		.block {
-			if mc.sev_vl048 != .off && stmt.branches.len > 0 {
+			if stmt.branches.len > 0 && mc.gc_none_severity('mem-posix-stat-leak') != .off {
 				before := mc.stat_excluded
 				for i, branch in stmt.branches {
 					mc.stat_excluded = before || stat_excluded_branch(stmt.val, i == 0)
@@ -304,8 +294,9 @@ fn (mut mc MemoryChecker) walk_control_expr(expr &MemFlatNode, value_tail bool) 
 fn (mut mc MemoryChecker) walk_expr_with_trim_exemption(expr &MemFlatNode, trim_exempt bool) {
 	match expr.kind {
 		.string_inter_literal {
-			if mc.pol.gc_none && mc.sev_vl002 != .off && mc.loop_depth > 0 && !mc.in_cold_exit {
-				mc.emit('VL002', mc.sev_vl002, expr.pos.line_nr, expr.pos.col,
+			if mc.loop_depth > 0 && !mc.in_cold_exit {
+				mc.emit('mem-loop-alloc', mc.gc_none_severity('mem-loop-alloc'), expr.pos.line_nr,
+					expr.pos.col,
 					'string interpolation allocates inside loop under -gc none')
 			}
 			for ex in expr.exprs {
@@ -318,16 +309,16 @@ fn (mut mc MemoryChecker) walk_expr_with_trim_exemption(expr &MemFlatNode, trim_
 			for arg in expr.args {
 				mc.walk_expr(arg.expr)
 			}
-			if mc.pol.gc_none && mc.sev_vl002 != .off && mc.loop_depth > 0 && !mc.in_cold_exit
-				&& expr.is_method {
-				if !trim_exempt && is_allocating_loop_method(expr.name) {
-					mc.emit('VL002', mc.sev_vl002, expr.pos.line_nr, expr.pos.col,
-						'allocating method call inside loop under -gc none')
-				}
+			if mc.loop_depth > 0 && !mc.in_cold_exit && expr.is_method && !trim_exempt
+				&& is_allocating_loop_method(expr.name) {
+				mc.emit('mem-loop-alloc', mc.gc_none_severity('mem-loop-alloc'), expr.pos.line_nr,
+					expr.pos.col,
+					'allocating method call inside loop under -gc none')
 			}
-			if mc.sev_vl009 != .off && mc.loop_depth > 0 && mc.guard_depth == 0 && expr.is_method
+			if mc.loop_depth > 0 && mc.guard_depth == 0 && expr.is_method
 				&& expr.name == 'clone' {
-				mc.emit('VL009', mc.sev_vl009, expr.pos.line_nr, expr.pos.col,
+				mc.emit('mem-loop-clone-alloc', mc.severity('mem-loop-clone-alloc'), expr.pos.line_nr,
+					expr.pos.col,
 					'unconditional .clone() inside loop; guard or hoist before cloning')
 			}
 			if expr.or_block.kind == .block {
@@ -336,13 +327,13 @@ fn (mut mc MemoryChecker) walk_expr_with_trim_exemption(expr &MemFlatNode, trim_
 			}
 		}
 		.infix_expr {
-			if mc.sev_vl003 != .off && mc.loop_depth > 0 && !mc.in_cold_exit
-				&& expr.op == .left_shift {
+			if mc.loop_depth > 0 && !mc.in_cold_exit && expr.op == .left_shift {
 				// Map-indexed buckets cannot take an inline slice capacity. Only locals apply.
 				if expr.left.kind == .ident {
 					if decl_depth := mc.no_cap_decl_depth[expr.left.name] {
 						if decl_depth < mc.loop_depth {
-							mc.emit('VL003', mc.sev_vl003, expr.pos.line_nr, expr.pos.col,
+							mc.emit('mem-append-uncapped-alloc', mc.severity('mem-append-uncapped-alloc'),
+								expr.pos.line_nr, expr.pos.col,
 								'slice appended with << in loop without preallocated cap')
 						}
 					}
@@ -361,11 +352,13 @@ fn (mut mc MemoryChecker) walk_expr_with_trim_exemption(expr &MemFlatNode, trim_
 			mc.walk_expr(expr.right)
 		}
 		.if_expr, .match_expr {
-			mc.walk_control_expr(expr, mc.sev_vl047 != .off)
+			mc.walk_control_expr(expr, mc.gc_none_severity('mem-to-wide-buf-leak') != .off)
 		}
 		.select_expr {
-			if mc.sev_vl047 != .off || mc.sev_vl048 != .off || mc.sev_vl049 != .off {
-				mc.walk_control_expr(expr, mc.sev_vl047 != .off)
+			track_wide := mc.gc_none_severity('mem-to-wide-buf-leak') != .off
+			if track_wide || mc.aligned_alloc_sev != .off
+				|| mc.gc_none_severity('mem-posix-stat-leak') != .off {
+				mc.walk_control_expr(expr, track_wide)
 			}
 		}
 		.par_expr {
@@ -385,14 +378,17 @@ fn (mut mc MemoryChecker) walk_expr_with_trim_exemption(expr &MemFlatNode, trim_
 			mc.walk_expr(expr.expr)
 		}
 		.unsafe_expr {
-			if mc.sev_vl047 != .off || mc.sev_vl048 != .off || mc.sev_vl049 != .off {
+			if mc.aligned_alloc_sev != .off || mc.gc_none_severity('mem-to-wide-buf-leak') != .off
+				|| mc.gc_none_severity('mem-posix-stat-leak') != .off {
 				mc.walk_stmts_value(expr.stmts, true)
 			} else {
 				mc.walk_expr(expr.expr)
 			}
 		}
 		.block {
-			if expr.is_unsafe && (mc.sev_vl047 != .off || mc.sev_vl048 != .off || mc.sev_vl049 != .off) {
+			if expr.is_unsafe && (mc.aligned_alloc_sev != .off
+				|| mc.gc_none_severity('mem-to-wide-buf-leak') != .off
+				|| mc.gc_none_severity('mem-posix-stat-leak') != .off) {
 				mc.walk_stmts_value(expr.stmts, true)
 			}
 		}
@@ -471,7 +467,8 @@ fn (t &MemFlatTree) is_addressable_string_place(raw &MemFlatNode) bool {
 }
 
 fn (mut mc MemoryChecker) check_or_block(ob MemFlatOr) {
-	if !mc.pol.gc_none || mc.sev_vl006 == .off {
+	sev := mc.gc_none_severity('mem-or-err-leak')
+	if sev == .off {
 		return
 	}
 	uses_err := ob.err_used || stmts_use_ident(ob.stmts, 'err')
@@ -481,7 +478,7 @@ fn (mut mc MemoryChecker) check_or_block(ob MemFlatOr) {
 	if stmts_free_or_propagate_err(ob.stmts) {
 		return
 	}
-	mc.emit('VL006', mc.sev_vl006, ob.pos.line_nr, ob.pos.col,
+	mc.emit('mem-or-err-leak', sev, ob.pos.line_nr, ob.pos.col,
 		'or {} block uses err without err.free() or propagation under -gc none')
 }
 
@@ -1300,7 +1297,7 @@ pub fn check_scoped_alloc_rules(file string, src string, parsed &flat.FlatAst, p
 	defer { tree.release() }
 	mut storage := StorageProgram{}
 	defer { storage.release() }
-	if pol.effective_severity('VL029', file) != .off {
+	if pol.effective_severity('mem-loop-invariant-alloc', file) != .off {
 		storage.add_tree(file, tree)
 	}
 	return check_scoped_alloc_tree(file, src, tree, pol, mut storage)
@@ -1315,11 +1312,11 @@ pub fn check_scoped_alloc_rules_with_storage(file string, src string, parsed &fl
 
 fn check_scoped_alloc_tree(file string, src string, table &MemFlatTree, pol config.Policy, mut storage StorageProgram) []config.Finding {
 	sev := [
-		pol.effective_severity('VL015', file),
-		pol.effective_severity('VL027', file),
-		pol.effective_severity('VL028', file),
-		pol.effective_severity('VL029', file),
-		pol.effective_severity('VL030', file),
+		pol.effective_severity('mem-linear-slice-perf', file),
+		pol.effective_severity('mem-range-result-leak', file),
+		pol.effective_severity('mem-range-probe-alloc', file),
+		pol.effective_severity('mem-loop-invariant-alloc', file),
+		pol.effective_severity('mem-sort-join-alloc', file),
 	]!
 	if sev[0] == .off && sev[1] == .off && sev[2] == .off && sev[3] == .off && sev[4] == .off {
 		return []config.Finding{}
@@ -1399,7 +1396,8 @@ fn check_scoped_alloc_tree(file string, src string, table &MemFlatTree, pol conf
 }
 
 fn (mut c ScopedAllocChecker) report(rule int, pos MemFlatPos, message string) {
-	ids := ['VL015', 'VL027', 'VL028', 'VL029', 'VL030']!
+	ids := ['mem-linear-slice-perf', 'mem-range-result-leak', 'mem-range-probe-alloc',
+		'mem-loop-invariant-alloc', 'mem-sort-join-alloc']!
 	c.report_finding(ids[rule], c.severity[rule], pos, message)
 }
 

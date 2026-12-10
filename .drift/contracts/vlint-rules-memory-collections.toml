@@ -1,0 +1,154 @@
+drift = "0.3"
+id = "vlint-rules-memory-collections"
+intent = "Detect version-pinned compiler defects in generic fixed arrays, iterator receivers, result unwrapping and or-block discards, plus unchecked vcalloc and unsigned addition overflow."
+
+[use]
+profile = "vlint-cli@1"
+
+[scope]
+surface = "vlint.rules.memory_collections"
+writes = ["RULE_FINDINGS#memory-collections"]
+reads = ["POLICY_MODEL", "V_SOURCE"]
+indirect = "none"
+out = ["RULE_FINDINGS#memory-collections"]
+
+[bind]
+code = ["vlint/rules/memory_collections_rules.v"]
+
+[cases.mem-generic-fixed-array-leak-flags-generic-fixed-array-memdup-on-v053]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-generic-fixed-array-leak_bad.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-generic-fixed-array-leak"] }
+then.diagnostic_count = 1
+
+[cases.mem-generic-fixed-array-leak-allows-scalar-or-non-generic-fixed-arrays]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-generic-fixed-array-leak_good.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-generic-fixed-array-leak-excludes-v054]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-generic-fixed-array-leak_bad.v"
+when.gc_none = true
+when.v_version = "0.5.4"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-iterator-receiver-leak-flags-iterator-capturing-receiver-ref-on-v053]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-iterator-receiver-leak_bad.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-iterator-receiver-leak"] }
+then.diagnostic_count = 1
+
+[cases.mem-iterator-receiver-leak-allows-internal-pointer-capture]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-iterator-receiver-leak_good.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-narrow-result-leak-flags-narrow-result-unwrap-with-owned-locals]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-narrow-result-leak_bad.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["mem-narrow-result-leak"] }
+then.diagnostic_count = 1
+
+[cases.mem-narrow-result-leak-allows-isolated-helper-unwrap]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-narrow-result-leak_good.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-or-discard-codegen-bug-flags-blank-discard-non-diverging-or-block]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-or-discard-codegen-bug_bad.v"
+when.gc_none = false
+when.v_version = "0.5.3"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-or-discard-codegen-bug"] }
+then.diagnostic_count = 1
+
+[cases.mem-or-discard-codegen-bug-allows-if-guard-else-pattern]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-or-discard-codegen-bug_good.v"
+when.gc_none = false
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-vcalloc-unchecked-flags-unchecked-vcalloc-mul-and-missing-nil]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-vcalloc-unchecked_bad.v"
+when.gc_none = true
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-vcalloc-unchecked"] }
+then.diagnostic_count = 2
+
+[cases.mem-vcalloc-unchecked-allows-checked-vcalloc]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-vcalloc-unchecked_good.v"
+when.gc_none = true
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-unsigned-add-overflow-flags-unsigned-ceiling-add-overflow]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-unsigned-add-overflow_bad.v"
+when.gc_none = false
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-unsigned-add-overflow"] }
+then.diagnostic_count = 2
+
+[cases.mem-unsigned-add-overflow-allows-remaining-headroom-comparison]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-unsigned-add-overflow_good.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[approval]
+behavior_ref = "dr2b:ad023e1d6888"
+assurance_ref = "dr2a:a63a68346a33"
+by = "Lukasz Radkiewicz"
+at = 2026-12-10T15:50:06Z

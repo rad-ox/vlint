@@ -7,16 +7,16 @@ import x.json2
 import vlint.config
 import vlint.rules
 
-fn engine_policy(vl002_sev config.Severity) config.Policy {
+fn engine_policy(loop_alloc_sev config.Severity) config.Policy {
 	return config.Policy{
-		version: 1
+		version: 2
 		gc_none: true
 		include: ['**/*.v']
 		rules:   {
-			'VL001': config.Severity.error
-			'VL002': vl002_sev
-			'VL003': config.Severity.error
-			'VL006': config.Severity.error
+			'ffi-c-flag-hazard':         config.Severity.error
+			'mem-loop-alloc':            loop_alloc_sev
+			'mem-append-uncapped-alloc': config.Severity.error
+			'mem-or-err-leak':           config.Severity.error
 		}
 	}
 }
@@ -24,10 +24,10 @@ fn engine_policy(vl002_sev config.Severity) config.Policy {
 fn test_single_pass_lints_valid_files_and_reports_syntax_errors() {
 	policy := config.Policy{
 		rules: {
-			'VL001': config.Severity.warn
-			'VL007': .off
-			'VL008': .off
-			'VL029': .off
+			'ffi-c-flag-hazard':             config.Severity.warn
+			'ffi-float-cast-unchecked':      .off
+			'build-comptime-guard-mismatch': .off
+			'mem-loop-invariant-alloc':      .off
 		}
 	}
 	assert !rules.needs_cross_file_prepare(policy)
@@ -42,7 +42,7 @@ fn test_single_pass_lints_valid_files_and_reports_syntax_errors() {
 	assert report.findings[0].rule_id == 'VL000'
 	assert report.findings[0].line == 2
 	assert report.findings[1].file == 'flag.v'
-	assert report.findings[1].rule_id == 'VL001'
+	assert report.findings[1].rule_id == 'ffi-c-flag-hazard'
 }
 
 fn check_engine_observation(mut ctx drift_v.DriftContext, case_id string, obs string) ! {
@@ -71,7 +71,7 @@ fn inject_zero_lint_report_frame(json_str string) string {
 	return json_str[..json_str.len - 1] + ',"_frame":{"LINT_REPORT":{"writes":0}}}'
 }
 
-const input_test_config = 'version = 1\n[profile]\ngc_none = true\n[paths]\ninclude = ["**/*.v"]\nbuild_files = ["Makefile"]\n[rules]\nVL001 = "error"\n'
+const input_test_config = 'version = 2\n[profile]\ngc_none = true\n[paths]\ninclude = ["**/*.v"]\nbuild_files = ["Makefile"]\n[rules]\nffi-c-flag-hazard = "error"\n'
 
 fn test_unreadable_source_fails_closed() {
 	case_id := 'unreadable-source-fails-closed'
@@ -158,7 +158,7 @@ fn test_disk_parser_resolves_imported_generated_variants_from_lint_root() {
 	assert run_on_files(root, cfg, '', ['test_variant_test.v']).ok
 }
 
-fn test_streaming_vl008_accepts_fallback_from_context_with_rule_off() {
+fn test_streaming_comptime_guard_accepts_fallback_from_context_with_rule_off() {
 	mut sources := {
 		'demo/decl.v':     'module demo\n\$if feature ? { fn optional_fn() {} }\n'
 		'demo/caller.v':   'module demo\nfn caller() { optional_fn() }\n'
@@ -169,7 +169,7 @@ fn test_streaming_vl008_accepts_fallback_from_context_with_rule_off() {
 			config.PathOverride{
 				glob:  'demo/caller.v'
 				rules: {
-					'VL008': config.Severity.error
+					'build-comptime-guard-mismatch': config.Severity.error
 				}
 			},
 		]
@@ -190,7 +190,7 @@ fn test_streaming_vl008_accepts_fallback_from_context_with_rule_off() {
 	without_fallback := run_on_memory(policy, sources, build_sources, '')
 	defer { release_baseline_fixture_findings(without_fallback.findings) }
 	assert without_fallback.findings.len == 1
-	assert without_fallback.findings[0].rule_id == 'VL008'
+	assert without_fallback.findings[0].rule_id == 'build-comptime-guard-mismatch'
 	assert without_fallback.findings[0].file == 'demo/caller.v'
 }
 
@@ -229,6 +229,8 @@ fn test_syntax_error_emits_vl000_without_panic() {
 	assert res == 'passed'
 }
 
+const motivated_loop_alloc_source = 'module demo\nfn cold(xs []string) int {\n\tmut n := 0\n\tfor s in xs {\n\t\t// vlint:allow(mem-loop-alloc): cold startup path\n\t\tn += s.split(",").len\n\t}\n\treturn n\n}\n'
+
 fn test_motivated_inline_suppression_silences_line() {
 	res := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'vlint-engine'
@@ -237,13 +239,27 @@ fn test_motivated_inline_suppression_silences_line() {
 		level:    'unit'
 	}, fn (mut ctx drift_v.DriftContext) ! {
 		src_name := ctx.when_str('motivated-inline-suppression-silences-line', 'source')!
-		src := 'module demo\nfn cold(xs []string) int {\n\tmut n := 0\n\tfor s in xs {\n\t\t// vlint:allow(VL002): cold startup path\n\t\tn += s.split(",").len\n\t}\n\treturn n\n}\n'
 		rep := run_on_memory(engine_policy(.error), {
-			src_name: src
+			src_name: motivated_loop_alloc_source
 		}, map[string]string{}, '')
 		check_engine_observation(mut ctx, 'motivated-inline-suppression-silences-line', format_json(rep))!
 	}) or { panic(err) }
 	assert res == 'passed'
+}
+
+fn test_legacy_inline_suppression_does_not_silence_loop_alloc() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	src := motivated_loop_alloc_source.replace('vlint:allow(mem-loop-alloc)', 'vlint:allow(VL002)')
+	rep := run_on_memory(engine_policy(.error), {
+		'legacy_allow.v': src
+	}, map[string]string{}, '')
+	assert rep.exit_code == 1
+	assert rep.suppressed_count == 0
+	assert rep.findings.len == 1
+	assert rep.findings[0].rule_id == 'mem-loop-alloc'
 }
 
 fn test_bare_inline_suppression_without_reason_fails() {
@@ -254,7 +270,7 @@ fn test_bare_inline_suppression_without_reason_fails() {
 		level:    'unit'
 	}, fn (mut ctx drift_v.DriftContext) ! {
 		src_name := ctx.when_str('bare-inline-suppression-without-reason-fails', 'source')!
-		src := 'module demo\n// vlint:allow(VL002)\nfn ok() {}\n'
+		src := 'module demo\n// vlint:allow(mem-loop-alloc)\nfn ok() {}\n'
 		rep := run_on_memory(engine_policy(.error), {
 			src_name: src
 		}, map[string]string{}, '')
@@ -383,7 +399,7 @@ fn test_baseline_budget_suppresses_two_identical_findings_but_not_a_third() {
 	assert grown.exit_code == 1
 	assert grown.baseline_suppressed_count == 2
 	assert grown.findings.len == 1
-	assert grown.findings[0].rule_id == 'VL001'
+	assert grown.findings[0].rule_id == 'ffi-c-flag-hazard'
 	assert grown.findings[0].line == 4
 	assert grown.findings[0].fingerprint == initial.findings[0].fingerprint
 }
@@ -397,7 +413,7 @@ fn release_baseline_fixture_findings(findings []config.Finding) {
 	}
 }
 
-fn test_vl029_resolves_sibling_retention_independent_of_caller_filename() {
+fn test_loop_invariant_alloc_resolves_sibling_retention_independent_of_caller_filename() {
 	caller := 'module main
 struct Holder {
 mut:
@@ -432,7 +448,7 @@ fn copy_first(paths []string, mut ctx Holder) {
 '
 	policy := config.Policy{
 		rules: {
-			'VL029': config.Severity.warn
+			'mem-loop-invariant-alloc': config.Severity.warn
 		}
 	}
 	build_sources := map[string]string{}
@@ -456,7 +472,7 @@ fn copy_first(paths []string, mut ctx Holder) {
 		accepted := run_on_memory(policy, sources, build_sources, '')
 		assert accepted.findings.len == 1
 		assert accepted.findings[0].file == path
-		assert accepted.findings[0].rule_id == 'VL029'
+		assert accepted.findings[0].rule_id == 'mem-loop-invariant-alloc'
 		release_baseline_fixture_findings(accepted.findings)
 
 		sources.delete(helper)
@@ -468,18 +484,18 @@ fn copy_first(paths []string, mut ctx Holder) {
 }
 
 fn test_baseline_decodes_json_escapes_and_ignores_bad_records() {
-	rows := r'{"file":"p/quote\"slash\\\u03bb\uD83D\uDC36.v","rule_id":"VL\u0030\u0030\u0031","fingerprint":"k"}
-{"fingerprint":"k","rule_id":"VL001","file":"p/quote\"slash\\λ🐶.v"}
-{"file":"literal\\u0000.v","rule_id":"VL001","fingerprint":"k"}
+	rows := r'{"file":"p/quote\"slash\\\u03bb\uD83D\uDC36.v","rule_id":"ffi-c\u002dflag-hazard","fingerprint":"k"}
+{"fingerprint":"k","rule_id":"ffi-c-flag-hazard","file":"p/quote\"slash\\λ🐶.v"}
+{"file":"literal\\u0000.v","rule_id":"ffi-c-flag-hazard","fingerprint":"k"}
 {"file":"wrong.v","rule_id":false,"fingerprint":"k"}
-{"file":"missing.v","rule_id":"VL001"}
-{"file":"trailing.v","rule_id":"VL001","fingerprint":"k"} x
-{"file":"truncated.v","rule_id":"VL001","fingerprint":"k"
-{"file":"badhex.v\uXX00more","rule_id":"VL001","fingerprint":"k"}
-{"file":"literal\\u0000.v\u0000suffix","rule_id":"VL001","fingerprint":"k"}
+{"file":"missing.v","rule_id":"ffi-c-flag-hazard"}
+{"file":"trailing.v","rule_id":"ffi-c-flag-hazard","fingerprint":"k"} x
+{"file":"truncated.v","rule_id":"ffi-c-flag-hazard","fingerprint":"k"
+{"file":"badhex.v\uXX00more","rule_id":"ffi-c-flag-hazard","fingerprint":"k"}
+{"file":"literal\\u0000.v\u0000suffix","rule_id":"ffi-c-flag-hazard","fingerprint":"k"}
 []'
-	unicode_key := baseline_key('p/quote"slash\\λ🐶.v', 'VL001', 'k')
-	backslash_key := baseline_key(r'literal\u0000.v', 'VL001', 'k')
+	unicode_key := baseline_key('p/quote"slash\\λ🐶.v', 'ffi-c-flag-hazard', 'k')
+	backslash_key := baseline_key(r'literal\u0000.v', 'ffi-c-flag-hazard', 'k')
 	defer {
 		unsafe {
 			unicode_key.free()
@@ -513,14 +529,14 @@ fn test_vl000_reports_parser_error_position() {
 }
 
 fn test_baseline_rejects_non_json_whitespace_and_number_tokens() {
-	rows := '{"file":"control.v","rule_id":"VL001","fingerprint":"k","n":[0,-12.5e+2,true,null,{"nested":1E-2}]}
-{"file":"ff.v",\f"rule_id":"VL001","fingerprint":"k"}
-{"file":"leading-zero.v","rule_id":"VL001","fingerprint":"k","n":01}
-{"file":"empty-fraction.v","rule_id":"VL001","fingerprint":"k","n":1.}
-{"file":"empty-exponent.v","rule_id":"VL001","fingerprint":"k","n":1e+}
-{"file":"nested-malformed.v","rule_id":"VL001","fingerprint":"k","n":[{"nested":-01}]}
-{"file":"adjacent-literals.v","rule_id":"VL001","fingerprint":"k","n":[truefalse]}'
-	key := baseline_key('control.v', 'VL001', 'k')
+	rows := '{"file":"control.v","rule_id":"ffi-c-flag-hazard","fingerprint":"k","n":[0,-12.5e+2,true,null,{"nested":1E-2}]}
+{"file":"ff.v",\f"rule_id":"ffi-c-flag-hazard","fingerprint":"k"}
+{"file":"leading-zero.v","rule_id":"ffi-c-flag-hazard","fingerprint":"k","n":01}
+{"file":"empty-fraction.v","rule_id":"ffi-c-flag-hazard","fingerprint":"k","n":1.}
+{"file":"empty-exponent.v","rule_id":"ffi-c-flag-hazard","fingerprint":"k","n":1e+}
+{"file":"nested-malformed.v","rule_id":"ffi-c-flag-hazard","fingerprint":"k","n":[{"nested":-01}]}
+{"file":"adjacent-literals.v","rule_id":"ffi-c-flag-hazard","fingerprint":"k","n":[truefalse]}'
+	key := baseline_key('control.v', 'ffi-c-flag-hazard', 'k')
 	defer { unsafe { key.free() } }
 	for _ in 0 .. 8 {
 		counts := parse_baseline_jsonl(rows)
@@ -531,10 +547,10 @@ fn test_baseline_rejects_non_json_whitespace_and_number_tokens() {
 }
 
 fn test_baseline_uses_the_last_case_sensitive_member() {
-	rows := r'{"file":"a.v","rule_id":"VL002","fingerprint":"old","fi\u006ce":"b.v","FILE":"wrong.v","rule_id":"VL001","fingerprint":"new"}
-{"file":"rejected.v","rule_id":"VL001","fingerprint":"new","file":false}'
-	first_key := baseline_key('a.v', 'VL002', 'old')
-	last_key := baseline_key('b.v', 'VL001', 'new')
+	rows := r'{"file":"a.v","rule_id":"mem-loop-alloc","fingerprint":"old","fi\u006ce":"b.v","FILE":"wrong.v","rule_id":"ffi-c-flag-hazard","fingerprint":"new"}
+{"file":"rejected.v","rule_id":"ffi-c-flag-hazard","fingerprint":"new","file":false}'
+	first_key := baseline_key('a.v', 'mem-loop-alloc', 'old')
+	last_key := baseline_key('b.v', 'ffi-c-flag-hazard', 'new')
 	defer {
 		unsafe {
 			first_key.free()
@@ -560,28 +576,28 @@ fn test_format_summary_mixed_severity_tiebreak() {
 				file:     'a.v'
 				line:     1
 				col:      1
-				rule_id:  'VL002'
+				rule_id:  'mem-loop-alloc'
 				severity: .warn
 			},
 			config.Finding{
 				file:     'a.v'
 				line:     2
 				col:      1
-				rule_id:  'VL002'
+				rule_id:  'mem-loop-alloc'
 				severity: .warn
 			},
 			config.Finding{
 				file:     'b.v'
 				line:     1
 				col:      1
-				rule_id:  'VL002'
+				rule_id:  'mem-loop-alloc'
 				severity: .error
 			},
 			config.Finding{
 				file:     'b.v'
 				line:     2
 				col:      1
-				rule_id:  'VL002'
+				rule_id:  'mem-loop-alloc'
 				severity: .error
 			},
 			config.Finding{
@@ -602,28 +618,28 @@ fn test_format_summary_mixed_severity_tiebreak() {
 				file:     'd.v'
 				line:     1
 				col:      1
-				rule_id:  'VL003'
+				rule_id:  'mem-append-uncapped-alloc'
 				severity: .warn
 			},
 			config.Finding{
 				file:     'd.v'
 				line:     2
 				col:      1
-				rule_id:  'VL003'
+				rule_id:  'mem-append-uncapped-alloc'
 				severity: .warn
 			},
 			config.Finding{
 				file:     'd.v'
 				line:     3
 				col:      1
-				rule_id:  'VL003'
+				rule_id:  'mem-append-uncapped-alloc'
 				severity: .warn
 			},
 			config.Finding{
 				file:     'e.v'
 				line:     1
 				col:      1
-				rule_id:  'VL001'
+				rule_id:  'ffi-c-flag-hazard'
 				severity: .error
 			},
 		]
@@ -632,7 +648,7 @@ fn test_format_summary_mixed_severity_tiebreak() {
 	}
 
 	txt := format_summary_text(rep)
-	expected_txt := '10 diagnostics (5 errors, 5 warnings) [suppressed: 2, baseline: 1]\nVL003  warn   3\nVL000  error  2\nVL002  error  2\nVL002  warn   2\nVL001  error  1\n'
+	expected_txt := '10 diagnostics (5 errors, 5 warnings) [suppressed: 2, baseline: 1]\nmem-append-uncapped-alloc  warn   3\nVL000  error  2\nmem-loop-alloc  error  2\nmem-loop-alloc  warn   2\nffi-c-flag-hazard  error  1\n'
 	assert txt == expected_txt
 
 	js := format_summary_json(rep)
@@ -649,7 +665,7 @@ fn test_format_summary_mixed_severity_tiebreak() {
 	assert rules_arr.len == 5
 
 	r0 := rules_arr[0].as_map()
-	assert (r0['rule_id'] or { json2.Null{} }).str() == 'VL003'
+	assert (r0['rule_id'] or { json2.Null{} }).str() == 'mem-append-uncapped-alloc'
 	assert (r0['severity'] or { json2.Null{} }).str() == 'warn'
 	assert (r0['count'] or { json2.Null{} }).int() == 3
 
@@ -659,17 +675,17 @@ fn test_format_summary_mixed_severity_tiebreak() {
 	assert (r1['count'] or { json2.Null{} }).int() == 2
 
 	r2 := rules_arr[2].as_map()
-	assert (r2['rule_id'] or { json2.Null{} }).str() == 'VL002'
+	assert (r2['rule_id'] or { json2.Null{} }).str() == 'mem-loop-alloc'
 	assert (r2['severity'] or { json2.Null{} }).str() == 'error'
 	assert (r2['count'] or { json2.Null{} }).int() == 2
 
 	r3 := rules_arr[3].as_map()
-	assert (r3['rule_id'] or { json2.Null{} }).str() == 'VL002'
+	assert (r3['rule_id'] or { json2.Null{} }).str() == 'mem-loop-alloc'
 	assert (r3['severity'] or { json2.Null{} }).str() == 'warn'
 	assert (r3['count'] or { json2.Null{} }).int() == 2
 
 	r4 := rules_arr[4].as_map()
-	assert (r4['rule_id'] or { json2.Null{} }).str() == 'VL001'
+	assert (r4['rule_id'] or { json2.Null{} }).str() == 'ffi-c-flag-hazard'
 	assert (r4['severity'] or { json2.Null{} }).str() == 'error'
 	assert (r4['count'] or { json2.Null{} }).int() == 1
 
@@ -688,7 +704,7 @@ fn test_format_summary_mixed_severity_tiebreak() {
 	assert err_txt == 'VL-E001: policy file not found: vlint.toml\n'
 }
 
-fn test_run_on_files_preserves_same_dir_vl007_guard_and_filters_siblings() {
+fn test_run_on_files_preserves_same_dir_float_guard_and_filters_siblings() {
 	pid := os.getpid()
 	tmp_root := os.join_path(os.temp_dir(), 'vlint_run_on_files_${pid}')
 	os.rmdir_all(tmp_root) or { unsafe { err.free() } }
@@ -699,12 +715,12 @@ fn test_run_on_files_preserves_same_dir_vl007_guard_and_filters_siblings() {
 	}
 
 	cfg_path := os.join_path(tmp_root, 'vlint.toml')
-	cfg_toml := 'version = 1\n\n[profile]\ngc_none = true\n\n[paths]\ninclude = ["pkg/**/*.v"]\nexclude = ["pkg/excluded_*.v"]\n\n[rules]\nVL001 = "error"\nVL002 = "error"\nVL007 = "error"\n'
+	cfg_toml := 'version = 2\n\n[profile]\ngc_none = true\n\n[paths]\ninclude = ["pkg/**/*.v"]\nexclude = ["pkg/excluded_*.v"]\n\n[rules]\nffi-c-flag-hazard = "error"\nmem-loop-alloc = "error"\nffi-float-cast-unchecked = "error"\n'
 	os.write_file(cfg_path, cfg_toml) or { panic(err) }
 
-	// Same-directory policy-eligible sibling (including _test.v!) provides VL007 float guard
-	// while also carrying VL001, bare inline-allow (VL000), and inline-suppressed VL002 that must be filtered out.
-	guard_src := 'module pkg\n\nimport math\n\n#flag -ldl\n\n// vlint:allow(VL002)\nfn is_safe_float(x f64) bool {\n\treturn !math.is_nan(x) && !math.is_inf(x, 0)\n}\n\nfn sibling_suppressed(xs []string) int {\n\tmut n := 0\n\tfor s in xs {\n\t\t// vlint:allow(VL002): sibling suppressed must not leak into target counts\n\t\tn += s.split(",").len\n\t}\n\treturn n\n}\n'
+	// A policy-eligible sibling (even _test.v) provides a float guard. Its c-flag
+	// finding, bare inline allow (VL000), and suppressed finding must not count.
+	guard_src := 'module pkg\n\nimport math\n\n#flag -ldl\n\n// vlint:allow(mem-loop-alloc)\nfn is_safe_float(x f64) bool {\n\treturn !math.is_nan(x) && !math.is_inf(x, 0)\n}\n\nfn sibling_suppressed(xs []string) int {\n\tmut n := 0\n\tfor s in xs {\n\t\t// vlint:allow(mem-loop-alloc): sibling suppressed must not leak into target counts\n\t\tn += s.split(",").len\n\t}\n\treturn n\n}\n'
 	os.write_file(os.join_path(pkg_dir, 'guard_helper_test.v'), guard_src) or { panic(err) }
 
 	// Sibling with syntax error (VL000) must also be filtered out before exit_code calculation.
@@ -727,14 +743,14 @@ fn test_run_on_files_preserves_same_dir_vl007_guard_and_filters_siblings() {
 	assert rep.suppressed_count == 0
 	assert rep.baseline_suppressed_count == 0
 
-	// Target relying only on an excluded sibling guard must still fail VL007.
+	// A guard in an excluded sibling cannot suppress ffi-float-cast-unchecked.
 	unguarded_src := 'module pkg\n\nfn to_int_excluded_guard(x f64) int {\n\tif !is_excluded_guard(x) {\n\t\treturn 0\n\t}\n\treturn int(x)\n}\n'
 	os.write_file(os.join_path(pkg_dir, 'target_unguarded.v'), unguarded_src) or { panic(err) }
 	rep_unguarded := run_on_files(tmp_root, cfg_path, '', ['pkg/target_unguarded.v'])
 	assert rep_unguarded.exit_code == 1
 	assert rep_unguarded.ok == false
 	assert rep_unguarded.findings.len == 1
-	assert rep_unguarded.findings[0].rule_id == 'VL007'
+	assert rep_unguarded.findings[0].rule_id == 'ffi-float-cast-unchecked'
 	assert rep_unguarded.findings[0].file == 'pkg/target_unguarded.v'
 	assert rep_unguarded.suppressed_count == 0
 
@@ -759,7 +775,7 @@ fn test_run_on_dir_unbaselined_ignores_existing_baseline() {
 
 	cfg_path := os.join_path(tmp_root, 'vlint.toml')
 	base_path := os.join_path(tmp_root, '.vlint-baseline.jsonl')
-	cfg_toml := 'version = 1\n\n[profile]\ngc_none = true\n\n[paths]\ninclude = ["pkg/**/*.v"]\n\n[baseline]\npath = ".vlint-baseline.jsonl"\n\n[rules]\nVL001 = "error"\n'
+	cfg_toml := 'version = 2\n\n[profile]\ngc_none = true\n\n[paths]\ninclude = ["pkg/**/*.v"]\n\n[baseline]\npath = ".vlint-baseline.jsonl"\n\n[rules]\nffi-c-flag-hazard = "error"\n'
 	os.write_file(cfg_path, cfg_toml) or { panic(err) }
 	os.write_file(os.join_path(pkg_dir, 'a.v'), 'module pkg\n#flag -ldl\nfn a() {}\n') or {
 		panic(err)
@@ -783,7 +799,7 @@ fn test_run_on_dir_unbaselined_ignores_existing_baseline() {
 
 const ratchet_legacy_source = 'module demo\n#flag -ldl\n'
 const ratchet_grown_source = 'module demo\n#flag -ldl\n#flag -O2\n'
-const stale_allow_source = 'module demo\n// vlint:allow(VL001): only needed for removed flag\nfn ok() {}\n'
+const stale_allow_source = 'module demo\n// vlint:allow(ffi-c-flag-hazard): only needed for removed flag\nfn ok() {}\n'
 
 fn test_write_baseline_refuses_parse_errors() {
 	case_id := 'write-baseline-refuses-parse-errors'
@@ -828,7 +844,7 @@ fn test_check_baseline_flags_stale_entry() {
 		}, map[string]string{}, '')
 		assert clean.ok
 		rep := check_baseline_report(clean, baseline)
-		assert rep.findings.all(it.file == source && it.message.starts_with('stale baseline entry for VL001'))
+		assert rep.findings.all(it.file == source && it.message.starts_with('stale baseline entry for ffi-c-flag-hazard'))
 		obs := inject_zero_lint_report_frame(format_json(rep))
 		check_engine_observation(mut ctx, case_id, obs)!
 	}) or { panic(err) }
@@ -858,7 +874,7 @@ fn test_prune_baseline_intersects_without_adding_debt() {
 		},
 			map[string]string{}, '')
 		pinned := format_baseline_jsonl(legacy.findings)
-		mut baseline := pinned + '{"file":"gone.v","rule_id":"VL001","fingerprint":"stale"}\n'
+		mut baseline := pinned + '{"file":"gone.v","rule_id":"ffi-c-flag-hazard","fingerprint":"stale"}\n'
 		baseline += pinned // A second copy of the legacy row is stale too.
 		os.write_file(path, baseline)!
 		os.write_file(os.join_path(root, source), ratchet_grown_source)!
@@ -921,7 +937,7 @@ fn test_sarif_format_renders_findings() {
 		run := runs[0].as_map()
 		results := run['results']!.as_array()
 		assert results.len >= 1
-		assert results[0].as_map()['ruleId']!.str() == 'VL001'
+		assert results[0].as_map()['ruleId']!.str() == 'ffi-c-flag-hazard'
 		obs := '{"exit_code":${rep.exit_code},"ok":${rep.ok},"diagnostic_count":${results.len}}'
 		check_engine_observation(mut ctx, case_id, obs)!
 	}) or { panic(err) }
@@ -929,8 +945,9 @@ fn test_sarif_format_renders_findings() {
 }
 
 fn test_sarif_rule_origin_is_optional() ! {
-	findings := [config.Finding{ rule_id: 'VL020' }, config.Finding{ rule_id: 'VL001' },
-		config.Finding{ rule_id: 'VL048' }]
+	findings := [config.Finding{ rule_id: 'mem-loop-defer-hazard' },
+		config.Finding{ rule_id: 'ffi-c-flag-hazard' },
+		config.Finding{ rule_id: 'mem-posix-stat-leak' }]
 	defer { unsafe { findings.free() } }
 	sarif := format_sarif(RunReport{ findings: findings })
 	defer { unsafe { sarif.free() } }
@@ -943,18 +960,18 @@ fn test_sarif_rule_origin_is_optional() ! {
 	descriptors := run['tool']!.as_map()['driver']!.as_map()['rules']!.as_array()
 	assert descriptors.len == 3
 	invariant := descriptors[0].as_map()
-	assert invariant['id']!.str() == 'VL001'
+	assert invariant['id']!.str() == 'ffi-c-flag-hazard'
 	default_props := invariant['properties']!.as_map()
 	assert 'origin' !in default_props
 	assert 'upstream_issue' !in default_props
 	compiler := descriptors[1].as_map()
-	assert compiler['id']!.str() == 'VL020'
+	assert compiler['id']!.str() == 'mem-loop-defer-hazard'
 	props := compiler['properties']!.as_map()
 	assert props['category']!.str() == 'memory'
 	assert props['origin']!.str() == 'compiler_bug'
 	assert 'upstream_issue' !in props
 	stat := descriptors[2].as_map()
-	assert stat['id']!.str() == 'VL048'
+	assert stat['id']!.str() == 'mem-posix-stat-leak'
 	stat_props := stat['properties']!.as_map()
 	assert stat_props['origin']!.str() == 'compiler_bug'
 	assert stat_props['upstream_issue']!.str() == 'https://github.com/vlang/v/issues/33522'
@@ -1016,8 +1033,8 @@ fn test_strict_baseline_rejects_bad_rows_and_preserves_input_errors() {
 	scratch.push()
 	defer { scratch.pop() }
 	clean := RunReport{ ok: true }
-	for baseline in ['{', '{"file":"a.v","rule_id":"VL001"}',
-		'{"file":"a.v","rule_id":"VL001","fingerprint":false}',
+	for baseline in ['{', '{"file":"a.v","rule_id":"ffi-c-flag-hazard"}',
+		'{"file":"a.v","rule_id":"ffi-c-flag-hazard","fingerprint":false}',
 		'{"file":"a.v","rule_id":"VL000","fingerprint":"k"}']! {
 		rep := check_baseline_report(clean, baseline)
 		assert rep.exit_code == 2 && rep.error_code == 'VL-E005'
@@ -1093,15 +1110,15 @@ fn test_audit_skips_off_gated_unknown_and_unparseable_directives() {
 	pol := config.Policy{
 		v_range: config.parse_v_version_range('0.5.2') or { panic(err) }
 		rules:   {
-			'VL001': config.Severity.error
-			'VL040': config.Severity.error
+			'ffi-c-flag-hazard':         config.Severity.error
+			'mem-arena-protocol-hazard': config.Severity.error
 		}
 	}
 	opts := RunOptions{ check_suppressions: true }
 	rep := run_on_memory_with_options(pol, {
-		'ignored.v': 'module demo\n// vlint:allow(VL040): gated\n// vlint:allow(VL002): disabled\n// vlint:allow(VL999): unknown\n// vlint:allow(): not an ID\n'
-		'broken.v':  'module demo\n// vlint:allow(VL001): cannot audit\nfn broken( { return }\n'
-		'used.v':    'module demo\n// vlint:allow(VL001): on next line\n#flag -O2\n#flag -ldl // vlint:allow(VL001): on same line\n'
+		'ignored.v': 'module demo\n// vlint:allow(mem-arena-protocol-hazard): gated\n// vlint:allow(mem-loop-alloc): disabled\n// vlint:allow(mem-unknown-rule-bug): unknown\n// vlint:allow(): not an ID\n'
+		'broken.v':  'module demo\n// vlint:allow(ffi-c-flag-hazard): cannot audit\nfn broken( { return }\n'
+		'used.v':    'module demo\n// vlint:allow(ffi-c-flag-hazard): on next line\n#flag -O2\n#flag -ldl // vlint:allow(ffi-c-flag-hazard): on same line\n'
 	}, map[string]string{}, '', opts)
 	assert rep.suppressed_count == 2
 	assert rep.findings.len == 1
@@ -1138,7 +1155,7 @@ fn test_github_escapes_properties_and_workflow_command_data() {
 				col:      3
 				end_line: 4
 				end_col:  5
-				rule_id:  'VL001'
+				rule_id:  'ffi-c-flag-hazard'
 				severity: .warn
 				message:  'bad %,:\r\n::error::not a command'
 			},
@@ -1146,7 +1163,7 @@ fn test_github_escapes_properties_and_workflow_command_data() {
 	}
 	text := format_github(rep)
 	defer { unsafe { text.free() } }
-	assert text == '::error title=VL-E004::read%0D%0Afailed at 10%25\n::warning file=a%3Ab%2Cc%25%0A.v,line=2,col=3,endLine=4,endColumn=5,title=VL001::bad %25,:%0D%0A::error::not a command\n'
+	assert text == '::error title=VL-E004::read%0D%0Afailed at 10%25\n::warning file=a%3Ab%2Cc%25%0A.v,line=2,col=3,endLine=4,endColumn=5,title=ffi-c-flag-hazard::bad %25,:%0D%0A::error::not a command\n'
 }
 
 fn test_json_and_sarif_render_ranges_and_sarif_reports_input_failure() {
@@ -1166,7 +1183,7 @@ fn test_json_and_sarif_render_ranges_and_sarif_reports_input_failure() {
 		...point
 		end_line: 11
 		end_col:  3
-		rule_id:  'VL001'
+		rule_id:  'ffi-c-flag-hazard'
 		severity: .warn
 	}
 	rep := RunReport{ findings: [span, point, span] }
@@ -1177,7 +1194,7 @@ fn test_json_and_sarif_render_ranges_and_sarif_reports_input_failure() {
 	assert (diags[0].as_map()['end_col'] or { panic('missing range') }).int() == 3
 	assert (diags[1].as_map()['end_line'] or { panic('missing point range') }).int() == 10
 	sarif := format_sarif(rep)
-	assert sarif.contains('"rules":[{"id":"VL000","name":"parse-or-directive-error"},{"id":"VL001"')
+	assert sarif.contains('"rules":[{"id":"VL000","name":"parse-or-directive-error"},{"id":"ffi-c-flag-hazard","name":"ffi-c-flag-hazard"')
 	assert sarif.contains('"properties":{"category":"ffi","impact":"portability","risk":"high","tags":["ffi","portability","risk:high"]}')
 	assert sarif.contains('"uri":"pkg/space%20%23.v"')
 	assert sarif.contains('"startLine":10,"startColumn":2,"endLine":11,"endColumn":3')
@@ -1229,20 +1246,20 @@ fn test_memory_lowering_depends_on_effective_rules_for_each_path() {
 	pol := config.Policy{
 		v_range:   config.parse_v_version_range('0.5.2') or { panic(err) }
 		rules:     {
-			'VL001': config.Severity.error
-			'VL040': config.Severity.error
+			'ffi-c-flag-hazard':         config.Severity.error
+			'mem-arena-protocol-hazard': config.Severity.error
 		}
 		overrides: [
 			config.PathOverride{
 				glob:  'memory.v'
 				rules: {
-					'VL042': config.Severity.error
+					'mem-direct-array-oob': config.Severity.error
 				}
 			},
 		]
 	}
-	assert !needs_memory_lowering(pol, 'ffi_only.v')
-	assert needs_memory_lowering(pol, 'memory.v')
+	assert !pol.any_rule_requires_lowering('ffi_only.v')
+	assert pol.any_rule_requires_lowering('memory.v')
 	source := 'module demo\n#flag -ldl\n@[direct_array_access]\nfn read(xs []int) {\n\tfor i in 0 .. xs.len {\n\t\t_ = xs[i + 1]\n\t}\n}\n'
 	rep := run_on_memory(pol, {
 		'ffi_only.v': source
@@ -1250,8 +1267,8 @@ fn test_memory_lowering_depends_on_effective_rules_for_each_path() {
 	}, map[string]string{},
 		'')
 	assert rep.findings.len == 3
-	assert rep.findings[0].file == 'ffi_only.v' && rep.findings[0].rule_id == 'VL001'
-	assert rep.findings[2].file == 'memory.v' && rep.findings[2].rule_id == 'VL042'
+	assert rep.findings[0].file == 'ffi_only.v' && rep.findings[0].rule_id == 'ffi-c-flag-hazard'
+	assert rep.findings[2].file == 'memory.v' && rep.findings[2].rule_id == 'mem-direct-array-oob'
 }
 
 fn test_count_matched_files_uses_tree_discovery_and_existing_build_paths() {

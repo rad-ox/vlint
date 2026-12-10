@@ -13,103 +13,86 @@ indirect = "none"
 out = ["RULE_FINDINGS#build"]
 
 [bind]
-code = ["vlint/rules/build_*.v"]
+code = ["vlint/rules/build_rules.v"]
 
-[cases.vl008-flags-asymmetric-comptime-call]
+[cases.build-comptime-guard-mismatch-flags-asymmetric-comptime-call]
 at = ["unit"]
 when.operation = "rule-build"
-when.source = "vl008_bad_pair"
+when.source = "build-comptime-guard-mismatch_bad_pair"
 then.exit_code = 1
 then.ok = false
-then.rule_ids = { contains = ["VL008"] }
+then.rule_ids = { contains = ["build-comptime-guard-mismatch"] }
 then.diagnostic_count = 1
 
-[cases.vl008-allows-symmetric-comptime-call]
+[cases.build-comptime-guard-mismatch-allows-symmetric-comptime-call]
 at = ["unit"]
 when.operation = "rule-build"
-when.source = "vl008_good_pair"
+when.source = "build-comptime-guard-mismatch_good_pair"
 then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
-[cases.vl008-allows-void-at-if-elided-call]
+[cases.build-comptime-guard-mismatch-allows-void-at-if-elided-call]
 at = ["unit"]
 when.operation = "rule-build"
-when.source = "vl008_void_at_if_good_pair"
+when.source = "build-comptime-guard-mismatch_void_at_if_good_pair"
 then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
-[cases.vl010-flags-v-vet-relying-on-exit-code]
+[cases.build-vet-stdout-unchecked-flags-v-vet-relying-on-exit-code]
 at = ["unit"]
 when.operation = "rule-build"
-when.source = "Makefile.vl010_bad"
+when.source = "Makefile.build-vet-stdout-unchecked_bad"
 then.exit_code = 1
 then.ok = false
-then.rule_ids = { contains = ["VL010"] }
+then.rule_ids = { contains = ["build-vet-stdout-unchecked"] }
 then.diagnostic_count = 1
 
-[cases.vl010-allows-v-vet-with-stdout-check]
+[cases.build-vet-stdout-unchecked-allows-v-vet-with-stdout-check]
 at = ["unit"]
 when.operation = "rule-build"
-when.source = "Makefile.vl010_good"
+when.source = "Makefile.build-vet-stdout-unchecked_good"
 then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
-[cases.vl012-flags-prod-build-without-ffp-contract-off]
+[cases.build-prod-fp-contract-hazard-flags-prod-build-without-ffp-contract-off]
 at = ["unit"]
 when.operation = "rule-build"
-when.source = "Makefile.vl012_bad"
+when.source = "Makefile.build-prod-fp-contract-hazard_bad"
 then.exit_code = 1
 then.ok = false
-then.rule_ids = { contains = ["VL012"] }
+then.rule_ids = { contains = ["build-prod-fp-contract-hazard"] }
 then.diagnostic_count = 1
 
-[cases.vl012-allows-prod-build-with-ffp-contract-off]
+[cases.build-prod-fp-contract-hazard-allows-prod-build-with-ffp-contract-off]
 at = ["unit"]
 when.operation = "rule-build"
-when.source = "Makefile.vl012_good"
+when.source = "Makefile.build-prod-fp-contract-hazard_good"
 then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
-[cases.vl046-flags-fast-math-in-build-recipe]
+[cases.build-fast-math-fp-conflict-flags-fast-math-in-build-recipe]
 at = ["unit"]
 when.operation = "rule-build"
-when.source = "Makefile.vl046_bad"
+when.source = "Makefile.build-fast-math-fp-conflict_bad"
 then.exit_code = 1
 then.ok = false
-then.rule_ids = { contains = ["VL046"] }
+then.rule_ids = { contains = ["build-fast-math-fp-conflict"] }
 then.diagnostic_count = 1
 
-[cases.vl046-allows-strict-fp-prod-recipe]
+[cases.build-fast-math-fp-conflict-allows-strict-fp-prod-recipe]
 at = ["unit"]
 when.operation = "rule-build"
-when.source = "Makefile.vl046_good"
-then.exit_code = 0
-then.ok = true
-then.diagnostic_count = 0
-
-[cases.vl056-flags-bare-import-shadowed-by-root-dir]
-at = ["unit"]
-when.operation = "rule-build"
-when.source = "vl056_bad"
-then.exit_code = 1
-then.ok = false
-then.rule_ids = { contains = ["VL056"] }
-then.diagnostic_count = 2
-
-[cases.vl056-allows-qualified-and-unshadowed-imports]
-at = ["unit"]
-when.operation = "rule-build"
-when.source = "vl056_good"
+when.source = "Makefile.build-fast-math-fp-conflict_good"
 then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
 [approval]
-behavior_ref = "dr2b:b38c03d660d8"
+behavior_ref = "dr2b:093db7f4c270"
 assurance_ref = "dr2a:953d6f8a0ca9"
 by = "Lukasz Radkiewicz"
-at = 2026-12-10T00:23:09Z
+at = 2026-12-10T15:50:06Z

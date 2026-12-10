@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "vlint-rules-ffi"
-intent = "Detect unscoped #flag directives, non-NUL-terminated tos views passed to C APIs, vlib C declaration collisions, unguarded float-to-integer casts (including V 0.5.3 uint/i128/u128), C FFI pointer-width int/uint ABI hazards, invalid constant alignment arguments to alignment APIs, and unscoped ISA headers or TU-wide ISA #flag hazards."
+intent = "Detect unscoped #flag directives, non-NUL-terminated tos views passed to C APIs, vlib C declaration collisions, unguarded float-to-integer casts (including V 0.5.3 uint/i128/u128), pointer-width int/uint ABI hazards, invalid constant alignment arguments, aligned allocation size and allocation/free mismatches, and unscoped ISA headers or TU-wide ISA #flag hazards."
 
 [use]
 profile = "vlint-cli@1"
@@ -13,192 +13,165 @@ indirect = "none"
 out = ["RULE_FINDINGS#ffi"]
 
 [bind]
-code = ["vlint/rules/ffi_*.v", "vlint/rules/memory_pointer_rules.v"]
+code = ["vlint/rules/ffi_rules.v", "vlint/rules/memory_pointer_rules.v"]
 
-[cases.vl001-flags-unscoped-c-flag]
+[cases.ffi-c-flag-hazard-flags-unscoped-c-flag]
 at = ["unit"]
 when.operation = "rule-ffi"
-when.source = "vl001_bad.v"
+when.source = "ffi-c-flag-hazard_bad.v"
 then.exit_code = 1
 then.ok = false
-then.rule_ids = { contains = ["VL001"] }
+then.rule_ids = { contains = ["ffi-c-flag-hazard"] }
 then.diagnostic_count = 1
 
-[cases.vl001-allows-os-scoped-c-flag]
+[cases.ffi-c-flag-hazard-allows-os-scoped-c-flag]
 at = ["unit"]
 when.operation = "rule-ffi"
-when.source = "vl001_good.v"
+when.source = "ffi-c-flag-hazard_good.v"
 then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
-[cases.vl004-flags-tos-view-passed-to-c-call]
+[cases.ffi-tos-c-call-hazard-flags-tos-view-passed-to-c-call]
 at = ["unit"]
 when.operation = "rule-ffi"
-when.source = "vl004_bad.v"
+when.source = "ffi-tos-c-call-hazard_bad.v"
 then.exit_code = 1
 then.ok = false
-then.rule_ids = { contains = ["VL004"] }
+then.rule_ids = { contains = ["ffi-tos-c-call-hazard"] }
 then.diagnostic_count = 1
 
-[cases.vl004-allows-explicit-ptr-len-c-call]
+[cases.ffi-tos-c-call-hazard-allows-explicit-ptr-len-c-call]
 at = ["unit"]
 when.operation = "rule-ffi"
-when.source = "vl004_good.v"
+when.source = "ffi-tos-c-call-hazard_good.v"
 then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
-[cases.vl005-flags-vlib-c-fn-collision]
+[cases.ffi-c-fn-vlib-conflict-flags-vlib-c-fn-collision]
 at = ["unit"]
 when.operation = "rule-ffi"
-when.source = "vl005_bad.v"
+when.source = "ffi-c-fn-vlib-conflict_bad.v"
 then.exit_code = 1
 then.ok = false
-then.rule_ids = { contains = ["VL005"] }
+then.rule_ids = { contains = ["ffi-c-fn-vlib-conflict"] }
 then.diagnostic_count = 1
 
-[cases.vl005-allows-non-colliding-c-fn]
+[cases.ffi-c-fn-vlib-conflict-allows-non-colliding-c-fn]
 at = ["unit"]
 when.operation = "rule-ffi"
-when.source = "vl005_good.v"
+when.source = "ffi-c-fn-vlib-conflict_good.v"
 then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
-[cases.vl007-flags-unchecked-float-to-int-cast]
+[cases.ffi-float-cast-unchecked-flags-unchecked-float-to-int-cast]
 at = ["unit"]
 when.operation = "rule-ffi"
-when.source = "vl007_bad.v"
+when.source = "ffi-float-cast-unchecked_bad.v"
 then.exit_code = 1
 then.ok = false
-then.rule_ids = { contains = ["VL007"] }
+then.rule_ids = { contains = ["ffi-float-cast-unchecked"] }
 then.diagnostic_count = 1
 
-[cases.vl007-allows-guarded-float-to-int-cast]
+[cases.ffi-float-cast-unchecked-allows-guarded-float-to-int-cast]
 at = ["unit"]
 when.operation = "rule-ffi"
-when.source = "vl007_good.v"
+when.source = "ffi-float-cast-unchecked_good.v"
 then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
-[cases.vl031-flags-c-ffi-int-ptr-abi]
+[cases.ffi-int-ptr-abi-flags-c-ffi-int-ptr-abi]
 at = ["unit"]
 when.operation = "rule-ffi"
-when.source = "vl031_bad.v"
+when.source = "ffi-int-ptr-abi_bad.v"
 then.exit_code = 1
 then.ok = false
-then.rule_ids = { contains = ["VL031"] }
+then.rule_ids = { contains = ["ffi-int-ptr-abi"] }
 then.diagnostic_count = { min = 1 }
 
-[cases.vl031-allows-fixed-width-c-ffi-abi]
+[cases.ffi-int-ptr-abi-allows-fixed-width-c-ffi-abi]
 at = ["unit"]
 when.operation = "rule-ffi"
-when.source = "vl031_good.v"
+when.source = "ffi-int-ptr-abi_good.v"
 then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
-[cases.vl031-flags-c-ffi-alias-and-value-int-abi]
+[cases.ffi-int-ptr-abi-flags-c-ffi-alias-and-value-int-abi]
 at = ["unit"]
 when.operation = "rule-ffi"
-when.source = "vl031_alias_bad.v"
+when.source = "ffi-int-ptr-abi_alias_bad.v"
 then.exit_code = 1
 then.ok = false
-then.rule_ids = { contains = ["VL031"] }
+then.rule_ids = { contains = ["ffi-int-ptr-abi"] }
 then.diagnostic_count = { min = 1 }
 
-[cases.vl043-flags-invalid-const-alignment-api]
+[cases.ffi-const-align-abi-flags-invalid-const-alignment-api]
 at = ["unit"]
 when.operation = "rule-ffi"
-when.source = "vl043_bad.v"
+when.source = "ffi-const-align-abi_bad.v"
 then.exit_code = 1
 then.ok = false
-then.rule_ids = { contains = ["VL043"] }
+then.rule_ids = { contains = ["ffi-const-align-abi"] }
 then.diagnostic_count = { min = 2 }
 
-[cases.vl043-allows-power-of-two-alignment-api]
+[cases.ffi-const-align-abi-allows-power-of-two-alignment-api]
 at = ["unit"]
 when.operation = "rule-ffi"
-when.source = "vl043_good.v"
+when.source = "ffi-const-align-abi_good.v"
 then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
-[cases.vl045-flags-unscoped-isa-include-and-tu-flag]
+[cases.ffi-isa-header-hazard-flags-unscoped-isa-include-and-tu-flag]
 at = ["unit"]
 when.operation = "rule-ffi"
-when.source = "vl045_bad.v"
+when.source = "ffi-isa-header-hazard_bad.v"
 then.exit_code = 1
 then.ok = false
-then.rule_ids = { contains = ["VL045"] }
+then.rule_ids = { contains = ["ffi-isa-header-hazard"] }
 then.diagnostic_count = { min = 2 }
 
-[cases.vl045-allows-arch-scoped-isa-include-and-baseline-flag]
+[cases.ffi-isa-header-hazard-allows-arch-scoped-isa-include-and-baseline-flag]
 at = ["unit"]
 when.operation = "rule-ffi"
-when.source = "vl045_good.v"
+when.source = "ffi-isa-header-hazard_good.v"
 then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
-[cases.vl007-scopes-float-guard-helpers-by-module]
+[cases.ffi-float-cast-unchecked-scopes-float-guard-helpers-by-module]
 at = ["unit"]
 when.operation = "rule-ffi"
-when.source = "vl007_cross_module_bad"
+when.source = "ffi-float-cast-unchecked_cross_module_bad"
 then.exit_code = 1
 then.ok = false
-then.rule_ids = { contains = ["VL007"] }
+then.rule_ids = { contains = ["ffi-float-cast-unchecked"] }
 then.diagnostic_count = 1
 
-[cases.vl043-checks-windows-alignment-argument]
+[cases.ffi-const-align-abi-checks-windows-alignment-argument]
 at = ["unit"]
 when.operation = "rule-ffi"
-when.source = "vl043_windows.v"
+when.source = "ffi-const-align-abi_windows.v"
 then.exit_code = 1
 then.ok = false
-then.rule_ids = { contains = ["VL043"] }
+then.rule_ids = { contains = ["ffi-const-align-abi"] }
 then.diagnostic_count = 1
 
-[cases.vl049-reports-size-and-proven-mismatches]
+[cases.ffi-aligned-alloc-hazard-reports-size-and-proven-mismatches]
 at = ["unit"]
 when.operation = "rule-ffi"
-when.source = "vl049_boundary.v"
+when.source = "ffi-aligned-alloc-hazard_boundary.v"
 then.exit_code = 1
 then.ok = false
-then.rule_ids = { contains = ["VL043", "VL049"] }
+then.rule_ids = { contains = ["ffi-const-align-abi", "ffi-aligned-alloc-hazard"] }
 then.diagnostic_count = 6
 
-[cases.vl053-flags-float-product-sign-check]
-at = ["unit"]
-when.operation = "rule-ffi"
-when.source = "vl053_boundary.v"
-then.exit_code = 0
-then.ok = true
-then.rule_ids = { contains = ["VL053"] }
-then.diagnostic_count = 2
-
-[cases.vl054-flags-unchecked-div64-hi]
-at = ["unit"]
-when.operation = "rule-ffi"
-when.source = "vl054_boundary.v"
-then.exit_code = 1
-then.ok = false
-then.rule_ids = { contains = ["VL054"] }
-then.diagnostic_count = 2
-
-[cases.vl055-flags-unguarded-local-c-header]
-at = ["unit"]
-when.operation = "rule-ffi"
-when.source = "vl055_header_probe"
-then.exit_code = 1
-then.ok = false
-then.rule_ids = { contains = ["VL055"] }
-then.diagnostic_count = 2
-
 [approval]
-behavior_ref = "dr2b:a04c60c5a7a1"
+behavior_ref = "dr2b:9431e9dbf020"
 assurance_ref = "dr2a:758cfd707d32"
 by = "Lukasz Radkiewicz"
-at = 2026-12-10T00:23:09Z
+at = 2026-12-10T15:50:06Z

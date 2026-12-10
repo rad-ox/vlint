@@ -17,8 +17,8 @@ body:
     id: rule_id
     attributes:
       label: Rule ID
-      description: Use the `VLNNN` ID from `vlint --list-rules`.
-      placeholder: "VL004 or VL032"
+      description: Use the canonical rule ID from `vlint --list-rules`.
+      placeholder: "ffi-tos-c-call-hazard or mem-loop-alloc"
     validations:
       required: true
   - type: input

@@ -1,0 +1,39 @@
+drift = "0.3"
+id = "vlint-rules-build-shadow"
+intent = "Detect bare vlib imports shadowed by project submodules while allowing qualified and unshadowed imports."
+
+[use]
+profile = "vlint-cli@1"
+
+[scope]
+surface = "vlint.rules.build_shadow"
+writes = ["RULE_FINDINGS#build-shadow"]
+reads = ["POLICY_MODEL", "V_SOURCE"]
+indirect = "none"
+out = ["RULE_FINDINGS#build-shadow"]
+
+[bind]
+code = ["vlint/rules/build_vlib_shadow_rules.v"]
+
+[cases.build-submodule-vlib-conflict-flags-bare-import-shadowed-by-root-dir]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "build-submodule-vlib-conflict_bad"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["build-submodule-vlib-conflict"] }
+then.diagnostic_count = 2
+
+[cases.build-submodule-vlib-conflict-allows-qualified-and-unshadowed-imports]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "build-submodule-vlib-conflict_good"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[approval]
+behavior_ref = "dr2b:fe290b741d6b"
+assurance_ref = "dr2a:78566232b61b"
+by = "Lukasz Radkiewicz"
+at = 2026-12-10T15:50:06Z

@@ -18,7 +18,7 @@
 - [ ] Fail-closed policy handling and explicit `VL000` and `VL-E001` through `VL-E005` diagnostics preserved.
 - [ ] Manual-memory safety under `-gc none` verified: no leaked temporaries, use-after-free, or out-of-bounds access in the changed paths; `make lsan` passed.
 - [ ] Public compatibility checked: CLI flags and exit codes, JSON/SARIF schemas, and `vlint.toml` and baseline formats.
-- [ ] Rule catalogue and docs updated where applicable: `vlint --list-rules --markdown` matches `README.md`, and `vlint explain <VLNNN>` reflects changed rules.
+- [ ] Rule catalogue and docs updated where applicable: `vlint --list-rules --markdown` matches `README.md`, and `vlint explain <rule-id>` (e.g. `vlint explain mem-loop-alloc`) reflects changed rules.
 
 ## Local validation
 

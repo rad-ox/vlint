@@ -86,16 +86,17 @@ fn (mc &MemoryChecker) wide_borrower(name string, arg int) bool {
 	}
 }
 
-fn (mut mc MemoryChecker) wide_leak(expr &MemFlatNode) {
-	mc.emit('VL047', mc.sev_vl047, expr.pos.line_nr, expr.pos.col,
+fn (mut mc MemoryChecker) wide_leak(expr &MemFlatNode, sev config.Severity) {
+	mc.emit('mem-to-wide-buf-leak', sev, expr.pos.line_nr, expr.pos.col,
 		'string.to_wide() buffer is not freed or transferred under -gc none')
 }
 
 fn (mut mc MemoryChecker) check_discarded_wide(raw &MemFlatNode) {
-	if mc.sev_vl047 != .off {
+	sev := mc.gc_none_severity('mem-to-wide-buf-leak')
+	if sev != .off {
 		expr := pointer_value(raw)
 		if mc.wide_call(expr) {
-			mc.wide_leak(expr)
+			mc.wide_leak(expr, sev)
 		}
 	}
 }
@@ -137,26 +138,30 @@ fn (mc &MemoryChecker) pointer_release(call &MemFlatNode) PointerRelease {
 fn (mut mc MemoryChecker) check_pointer_mismatch(call &MemFlatNode, allocator PointerAllocator, release PointerRelease) {
 	if (allocator == .standard && release == .aligned_win)
 		|| (allocator == .aligned_win && release == .standard) {
-		mc.emit('VL049', mc.sev_vl049, call.pos.line_nr, call.pos.col,
+		mc.emit('ffi-aligned-alloc-hazard', mc.aligned_alloc_sev, call.pos.line_nr, call.pos.col,
 			'allocator and deallocator are incompatible; use _aligned_free only for _aligned_malloc')
 	}
 }
 
 fn (mut mc MemoryChecker) check_pointer_call(call &MemFlatNode) {
-	if mc.sev_vl048 != .off && !mc.stat_excluded && !call.is_method && !call.has_local_callee
+	if !mc.stat_excluded && !call.is_method && !call.has_local_callee
 		&& call.language == .v && call.args.len == 1 && call.name in ['os.stat', 'os.lstat'] {
-		mc.emit('VL048', mc.sev_vl048, call.pos.line_nr, call.pos.col,
+		mc.emit('mem-posix-stat-leak', mc.gc_none_severity('mem-posix-stat-leak'), call.pos.line_nr,
+			call.pos.col,
 			'V 0.5.3 can leak the libc stat buffer under -gc none (vlang/v#33522)')
 	}
-	if mc.sev_vl047 != .off && call.language == .foreign {
-		for i, arg in call.args {
-			expr := pointer_value(arg.expr)
-			if mc.wide_borrower(call.name, i) && mc.wide_call(expr) {
-				mc.wide_leak(expr)
+	if call.language == .foreign {
+		sev := mc.gc_none_severity('mem-to-wide-buf-leak')
+		if sev != .off {
+			for i, arg in call.args {
+				expr := pointer_value(arg.expr)
+				if mc.wide_borrower(call.name, i) && mc.wide_call(expr) {
+					mc.wide_leak(expr, sev)
+				}
 			}
 		}
 	}
-	if mc.sev_vl049 != .off {
+	if mc.aligned_alloc_sev != .off {
 		release := mc.pointer_release(call)
 		if release != .unknown {
 			mc.check_pointer_mismatch(call, mc.pointer_allocator(pointer_value(call.args[0].expr)),
@@ -169,6 +174,7 @@ fn (mut mc MemoryChecker) check_pointer_assignment(stmt &MemFlatNode, rest []&Me
 	if stmt.lefts.len != stmt.rights.len {
 		return
 	}
+	wide_sev := mc.gc_none_severity('mem-to-wide-buf-leak')
 	for i, lhs in stmt.lefts {
 		if lhs.kind != .ident {
 			continue
@@ -181,12 +187,12 @@ fn (mut mc MemoryChecker) check_pointer_assignment(stmt &MemFlatNode, rest []&Me
 		if stmt.op != .decl_assign {
 			continue
 		}
-		if mc.sev_vl047 != .off && mc.wide_call(rhs) {
+		if wide_sev != .off && mc.wide_call(rhs) {
 			flow := mc.pointer_scope(rest, PointerOwner{lhs, .wide})
 			if flow.live || flow.leaked {
-				mc.wide_leak(rhs)
+				mc.wide_leak(rhs, wide_sev)
 			}
-		} else if mc.sev_vl049 != .off {
+		} else if mc.aligned_alloc_sev != .off {
 			allocator := mc.pointer_allocator(rhs)
 			if allocator != .unknown {
 				mc.pointer_scope(rest, PointerOwner{lhs, allocator})
@@ -404,13 +410,13 @@ fn check_pointer_pairs(file_path string, src string, ast &flat.FlatAst, sev conf
 	mut tree := mem_flat_tree(ast)
 	defer { tree.release() }
 	mut mc := MemoryChecker{
-		tree:          tree
-		file_path:     file_path
-		src:           src
-		sev_vl049:     sev
-		local_free:    pointer_builtin_shadowed(tree.root.stmts, 'free')
-		local_vcalloc: pointer_builtin_shadowed(tree.root.stmts, 'vcalloc')
-		findings:      findings
+		tree:              tree
+		file_path:         file_path
+		src:               src
+		aligned_alloc_sev: sev
+		local_free:        pointer_builtin_shadowed(tree.root.stmts, 'free')
+		local_vcalloc:     pointer_builtin_shadowed(tree.root.stmts, 'vcalloc')
+		findings:          findings
 	}
 	mc.walk_stmts(tree.root.stmts)
 	unsafe { mc.no_cap_decl_depth.free() }

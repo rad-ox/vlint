@@ -1,0 +1,180 @@
+drift = "0.3"
+id = "vlint-rules-memory-alloc"
+intent = "Detect allocation and ownership hazards in string, array, map and builder operations, including version-aware loop allocations and defer captures and arena-aware buffer leak checks."
+
+[use]
+profile = "vlint-cli@1"
+
+[scope]
+surface = "vlint.rules.memory_alloc"
+writes = ["RULE_FINDINGS#memory-alloc"]
+reads = ["POLICY_MODEL", "V_SOURCE"]
+indirect = "none"
+out = ["RULE_FINDINGS#memory-alloc"]
+
+[bind]
+code = ["vlint/rules/memory_alloc_rules.v"]
+
+[cases.mem-loop-defer-hazard-flags-defer-fn-in-loop-on-legacy-v]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-loop-defer-hazard_nocapture_loop.v"
+when.gc_none = true
+when.v_version = "0.5.2"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-loop-defer-hazard"] }
+then.diagnostic_count = 1
+
+[cases.mem-loop-defer-hazard-allows-nocapture-defer-fn-on-v053]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-loop-defer-hazard_nocapture_loop.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-loop-defer-hazard-flags-loop-local-capture-defer-fn-on-v053]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-loop-defer-hazard_capture_loop.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-loop-defer-hazard"] }
+then.diagnostic_count = 1
+
+[cases.mem-string-bytes-alloc-allows-pure-bytes-pred-on-v053]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-string-bytes-alloc_pure_pred.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-string-bytes-alloc-flags-pure-bytes-pred-on-v052-range]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-string-bytes-alloc_pure_pred.v"
+when.gc_none = true
+when.v_version = "0.5.2..0.5.3"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-string-bytes-alloc"] }
+then.diagnostic_count = { min = 1 }
+
+[cases.mem-double-map-perf-flags-double-map-lookup]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-double-map-perf_bad.v"
+when.gc_none = false
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-double-map-perf"] }
+then.diagnostic_count = 1
+
+[cases.mem-double-map-perf-allows-single-lookup-or-map-mutation]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-double-map-perf_good.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-slice-delete-zero-perf-flags-slice-delete-zero-in-loop]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-slice-delete-zero-perf_bad.v"
+when.gc_none = false
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-slice-delete-zero-perf"] }
+then.diagnostic_count = 1
+
+[cases.mem-slice-delete-zero-perf-allows-tail-pop-or-cursor-scan]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-slice-delete-zero-perf_good.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-copy-zero-len-bug-flags-arrays-copy-into-zero-len-cap]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-copy-zero-len-bug_bad.v"
+when.gc_none = false
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-copy-zero-len-bug"] }
+then.diagnostic_count = 1
+
+[cases.mem-copy-zero-len-bug-allows-arrays-copy-into-sized-len-slice]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-copy-zero-len-bug_good.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-range-affix-alloc-flags-string-range-prefix-suffix-alloc]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-range-affix-alloc_bad.v"
+when.gc_none = false
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-range-affix-alloc"] }
+then.diagnostic_count = { min = 2 }
+
+[cases.mem-range-affix-alloc-allows-direct-starts-ends-with]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-range-affix-alloc_good.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-loop-runes-alloc-flags-runes-alloc-in-loop-under-gc-none]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-loop-runes-alloc_bad.v"
+when.gc_none = true
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-loop-runes-alloc"] }
+then.diagnostic_count = 1
+
+[cases.mem-loop-runes-alloc-allows-byte-scan-or-freed-runes]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-loop-runes-alloc_good.v"
+when.gc_none = true
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.arena-suppresses-noop-gc-none-builder-and-bytestr-leaks]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "arena_noop_leaks_good.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[approval]
+behavior_ref = "dr2b:7ede4b31e998"
+assurance_ref = "dr2a:5a894b56bf18"
+by = "Lukasz Radkiewicz"
+at = 2026-12-10T15:50:06Z

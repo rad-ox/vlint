@@ -1,0 +1,49 @@
+drift = "0.3"
+id = "vlint-rules-ffi-numeric"
+intent = "Detect unsafe floating-point product sign checks, unchecked high halves in div64 calls, and unguarded local C header includes."
+
+[use]
+profile = "vlint-cli@1"
+
+[scope]
+surface = "vlint.rules.ffi_numeric"
+writes = ["RULE_FINDINGS#ffi-numeric"]
+reads = ["POLICY_MODEL", "V_SOURCE"]
+indirect = "none"
+out = ["RULE_FINDINGS#ffi-numeric"]
+
+[bind]
+code = ["vlint/rules/ffi_numeric_rules.v"]
+
+[cases.ffi-float-product-sign-bug-flags-float-product-sign-check]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "ffi-float-product-sign-bug_boundary.v"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["ffi-float-product-sign-bug"] }
+then.diagnostic_count = 2
+
+[cases.ffi-div64-hi-unchecked-flags-unchecked-div64-hi]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "ffi-div64-hi-unchecked_boundary.v"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["ffi-div64-hi-unchecked"] }
+then.diagnostic_count = 2
+
+[cases.ffi-local-header-hazard-flags-unguarded-local-c-header]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "ffi-local-header-hazard_header_probe"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["ffi-local-header-hazard"] }
+then.diagnostic_count = 2
+
+[approval]
+behavior_ref = "dr2b:1e1d52e61555"
+assurance_ref = "dr2a:947b454e581e"
+by = "Lukasz Radkiewicz"
+at = 2026-12-10T15:50:06Z

@@ -77,15 +77,44 @@ git config merge.drift.driver "drift merge %O %A %B"
   corpus with [`scripts/ab_corpus.sh`](scripts/ab_corpus.sh). Inspect changed
   diagnostics for false positives and false negatives, not just count deltas.
 
-## Adding or Changing a Rule
+## Anti-Collision Rule Authoring Guide
 
-1. Add or update its `RuleMeta` entry in
-   [`vlint/config/catalogue.v`](vlint/config/catalogue.v). Keep IDs stable and
-   do not reuse retired IDs. Record applicability, rationale, and a fix hint.
-2. Add positive fixtures that should trigger the rule and negative fixtures
-   that should not. Cover profile or version boundaries where they matter and
-   update the associated DRIFT contract when its stated behaviour changes.
-3. Check `vlint explain <VLNNN>` for accuracy and sync the Markdown catalogue.
+Use `<category>-<subject>[-<qualifier>]-<defect>`, such as `mem-loop-alloc`.
+The catalogue enforces these rules:
+
+- IDs are globally unique, 10–48 characters long, and contain 3–5 nonempty
+  hyphen-separated tokens. Use only lowercase ASCII letters, digits, and
+  hyphens. Start with a letter and end with a letter or digit.
+- The prefix maps exactly to the metadata category: `build` ↔ `build`,
+  `ffi` ↔ `ffi`, `mem` ↔ `memory`. The subject must not repeat the prefix.
+- The defect suffix must be one of `leak`, `alloc`, `uaf`, `oob`, `overflow`,
+  `perf`, `bug`, `hazard`, `unchecked`, `abi`, `conflict`, or `mismatch`.
+- Numbered IDs (`^vl[0-9]+$`, regardless of case) are forbidden: independent
+  branches must not compete for the next number. Keep existing IDs stable and
+  do not reuse retired IDs.
+
+### Zero-collision recipe for an existing family
+
+Limit rule and policy edits to these five paths:
+
+1. `vlint/config/catalogue_<family>.v`: add the `RuleMeta` with applicability,
+   preparation dependencies, rationale, and a fix hint.
+2. `vlint/rules/<family>_rules.v`: implement and register the check within the family.
+3. `vlint/rules/<family>_rules_test.v`: add positive and negative tests and cover
+   profile or version boundaries where relevant.
+4. `.drift/contracts/vlint-rules-<family>.toml`: update the family's contract
+   (use hyphens in the contract name, e.g. `vlint-rules-memory-alloc.toml`).
+5. `vlint.toml`: add the canonical ID and severity in alphabetical order in
+   `[rules.build]`, `[rules.ffi]`, or `[rules.memory]`.
+
+Use the existing rule and test file stems `build_vlib_shadow_rules` for
+`build_shadow` and `memory_rules` for `memory_core`. Never edit `config.v`,
+`engine.v`, `prepare.v`, `catalogue.v`, or `vlint-config.toml` to add a rule
+to an existing family.
+
+Check `vlint explain <rule-id>` for accuracy. Regenerate the
+[README rule catalogue](README.md#rule-catalogue) with
+`vlint --list-rules --markdown` so the table stays sorted by canonical ID.
 
 For compiler and vlib defects, follow the [upstream V guide](https://github.com/radoxv/.github/blob/main/docs/upstream-v.md).
 

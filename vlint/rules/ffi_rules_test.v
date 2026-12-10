@@ -22,18 +22,18 @@ fn parse_ffi_fixture(path string, src string) &flat.FlatAst {
 
 fn ffi_policy() config.Policy {
 	return config.Policy{
-		version:        1
+		version:        2
 		gc_none:        true
 		vlib_c_symbols: ['PeekNamedPipe', 'GetStdHandle']
 		include:        ['**/*.v']
 		rules:          {
-			'VL001': config.Severity.error
-			'VL004': config.Severity.error
-			'VL005': config.Severity.error
-			'VL007': config.Severity.error
-			'VL031': config.Severity.error
-			'VL043': config.Severity.error
-			'VL045': config.Severity.error
+			'ffi-c-flag-hazard':        config.Severity.error
+			'ffi-tos-c-call-hazard':    config.Severity.error
+			'ffi-c-fn-vlib-conflict':   config.Severity.error
+			'ffi-float-cast-unchecked': config.Severity.error
+			'ffi-int-ptr-abi':          config.Severity.error
+			'ffi-const-align-abi':      config.Severity.error
+			'ffi-isa-header-hazard':    config.Severity.error
 		}
 	}
 }
@@ -41,7 +41,7 @@ fn ffi_policy() config.Policy {
 fn ffi_portability_policy(gc_none bool) config.Policy {
 	base := ffi_policy()
 	mut rules := base.rules
-	rules['VL049'] = .error
+	rules['ffi-aligned-alloc-hazard'] = .error
 	return config.Policy{
 		...base
 		rules:   rules
@@ -50,7 +50,11 @@ fn ffi_portability_policy(gc_none bool) config.Policy {
 }
 
 fn ffi_obs_json(findings []config.Finding) string {
-	mut ids := []u8{cap: findings.len * 10 + 2}
+	mut capacity := 2
+	for f in findings {
+		capacity += f.rule_id.len + 3
+	}
+	mut ids := []u8{cap: capacity}
 	ids << `[`
 	mut has_err := false
 	for i, f in findings {
@@ -68,6 +72,7 @@ fn ffi_obs_json(findings []config.Finding) string {
 	}
 	ids << `]`
 	ids_str := ids.bytestr()
+	defer { unsafe { ids_str.free() } }
 	unsafe { ids.free() }
 	exit_code := if has_err { 1 } else { 0 }
 	ok_str := if has_err { 'false' } else { 'true' }
@@ -99,7 +104,7 @@ fn ffi_require_nonempty_contains(mut ctx drift_v.DriftContext, case_id string, k
 
 fn ffi_fixture_src(name string) string {
 	return match name {
-		'vl043_windows.v' {
+		'ffi-const-align-abi_windows.v' {
 			'module demo
 fn probe() {
 	a := C._aligned_malloc(100, 64)
@@ -109,7 +114,7 @@ fn probe() {
 }
 '
 		}
-		'vl049_boundary.v' {
+		'ffi-aligned-alloc-hazard_boundary.v' {
 			'module demo
 fn probe(size usize, other voidptr) {
 	C.aligned_alloc(64, 128)
@@ -137,70 +142,37 @@ fn probe(size usize, other voidptr) {
 }
 '
 		}
-		'vl053_boundary.v' {
-			'module demo
-fn bracket(fa f64, fb f64) bool {
-	if fa * fb > 0.0 { return false }
-	if 0.0 >= fa * fb { return true }
-	if fa * 2.0 > 0.0 { return true }
-	if (fa > 0.0 && fb > 0.0) || (fa < 0.0 && fb < 0.0) { return false }
-	return true
-}
-'
-		}
-		'vl054_boundary.v' {
-			'module demo
-import math.bits as mbits
-fn div_checks(hi u64, lo u64, d u64) u64 {
-	q0, _ := mbits.div_64(hi, lo, d)
-	if hi < d {
-		q1, _ := mbits.div_64(hi, lo, d)
-		_ = q1
-	}
-	rem := hi % d
-	q2, _ := mbits.div_64(rem, lo, d)
-	q3, _ := mbits.div_64(0, lo, d)
-	if hi >= d {
-		return q0 + q2 + q3
-	}
-	q4, _ := mbits.div_64(hi, lo, d)
-	mut bad := hi + 1
-	q5, _ := mbits.div_64(bad, lo, d)
-	return q4 + q5
-}
-'
-		}
-		'vl001_bad.v' {
+		'ffi-c-flag-hazard_bad.v' {
 			'module demo\n#flag -ldl\nfn ok() {}\n'
 		}
-		'vl001_good.v' {
+		'ffi-c-flag-hazard_good.v' {
 			'module demo\n#flag linux -ldl\nfn ok() {}\n'
 		}
-		'vl004_bad.v' {
+		'ffi-tos-c-call-hazard_bad.v' {
 			'module demo\nfn C.my_strlen(&char) usize\nfn bad(buf &u8, n int) usize {\n\tview := unsafe { tos(buf, n) }\n\treturn C.my_strlen(&char(view.str))\n}\n'
 		}
-		'vl004_good.v' {
+		'ffi-tos-c-call-hazard_good.v' {
 			'module demo\nfn C.my_consume(&u8, int) int\nfn good(buf &u8, n int) int {\n\treturn C.my_consume(buf, n)\n}\n'
 		}
-		'vl005_bad.v' {
+		'ffi-c-fn-vlib-conflict_bad.v' {
 			'module demo\nfn C.PeekNamedPipe(voidptr, voidptr, u32, &u32, &u32, &u32) int\n'
 		}
-		'vl005_good.v' {
+		'ffi-c-fn-vlib-conflict_good.v' {
 			'module demo\nfn C.custom_vlint_probe(int) int\n'
 		}
-		'vl007_bad.v' {
+		'ffi-float-cast-unchecked_bad.v' {
 			'module demo\nfn to_int(x f64) i64 {\n\treturn i64(x)\n}\n'
 		}
-		'vl007_good.v' {
+		'ffi-float-cast-unchecked_good.v' {
 			'module demo\nimport math\nfn to_int(x f64) i64 {\n\tif math.is_nan(x) || math.is_inf(x, 0) { return 0 }\n\treturn i64(x)\n}\n'
 		}
-		'vl007_cross_module_bad' {
+		'ffi-float-cast-unchecked_cross_module_bad' {
 			'module beta\nfn is_finite_num(x f64) bool { return x == x }\nfn bad(x f64) i64 {\n\tif is_finite_num(x) { return i64(x) }\n\treturn 0\n}\n'
 		}
-		'vl031_bad.v' {
+		'ffi-int-ptr-abi_bad.v' {
 			'module demo\nfn C.pipe(&int) int\n'
 		}
-		'vl031_alias_bad.v' {
+		'ffi-int-ptr-abi_alias_bad.v' {
 			'module demo
 type WordInt = int
 struct C.PipeInfo {
@@ -208,7 +180,7 @@ struct C.PipeInfo {
 }
 '
 		}
-		'vl031_alias_all_forms.v' {
+		'ffi-int-ptr-abi_alias_all_forms.v' {
 			'module demo
 type WordInt = int
 type Chained = WordInt
@@ -232,7 +204,7 @@ fn example(input []WordSize) {
 }
 '
 		}
-		'vl031_all_forms.v' {
+		'ffi-int-ptr-abi_all_forms.v' {
 			'module demo
 struct C.PipeInfo {
 	fd int
@@ -247,7 +219,7 @@ fn pipe_bad(input []uint) {
 }
 '
 		}
-		'vl031_good.v' {
+		'ffi-int-ptr-abi_good.v' {
 			'module demo
 struct C.PipeInfo {
 	fd i32
@@ -262,7 +234,7 @@ fn pipe_good(input []u64) {
 }
 '
 		}
-		'vl043_bad.v' {
+		'ffi-const-align-abi_bad.v' {
 			'module demo
 fn use(p voidptr, out &voidptr) {
 	memdup_align(p, 16, 3)
@@ -271,7 +243,7 @@ fn use(p voidptr, out &voidptr) {
 }
 '
 		}
-		'vl043_good.v' {
+		'ffi-const-align-abi_good.v' {
 			'module demo
 fn use(p voidptr, out &voidptr) {
 	memdup_align(p, 16, 64)
@@ -280,13 +252,13 @@ fn use(p voidptr, out &voidptr) {
 }
 '
 		}
-		'vl045_bad.v' {
+		'ffi-isa-header-hazard_bad.v' {
 			'module demo
 #include <immintrin.h>
 #flag amd64 -mavx2
 '
 		}
-		'vl045_good.v' {
+		'ffi-isa-header-hazard_good.v' {
 			'module demo
 $if amd64 {
 	#include <immintrin.h>
@@ -314,10 +286,13 @@ fn run_ffi_case(case_id string, test_name string, check_contains bool) {
 	check := fn [case_id, check_contains] (mut ctx drift_v.DriftContext) ! {
 		src_name := ctx.when_str(case_id, 'source')!
 		src := ffi_fixture_src(src_name)
-		findings := if src_name == 'vl007_cross_module_bad' {
+		if src == '' {
+			return error('unknown FFI fixture ${src_name}')
+		}
+		findings := if src_name == 'ffi-float-cast-unchecked_cross_module_bad' {
 			check_ffi_float_guard_fixture('caller.v', src)
 		} else {
-			pol := if src_name == 'vl049_boundary.v' {
+			pol := if src_name == 'ffi-aligned-alloc-hazard_boundary.v' {
 				ffi_portability_policy(true)
 			} else {
 				ffi_policy()
@@ -350,48 +325,52 @@ fn run_ffi_case(case_id string, test_name string, check_contains bool) {
 	assert res == 'passed'
 }
 
-fn test_vl001_flags_unscoped_c_flag() {
-	run_ffi_case('vl001-flags-unscoped-c-flag', 'test_vl001_flags_unscoped_c_flag', true)
+fn test_ffi_c_flag_hazard_flags_unscoped_c_flag() {
+	run_ffi_case('ffi-c-flag-hazard-flags-unscoped-c-flag',
+		'test_ffi_c_flag_hazard_flags_unscoped_c_flag', true)
 }
 
-fn test_vl001_allows_os_scoped_c_flag() {
-	run_ffi_case('vl001-allows-os-scoped-c-flag', 'test_vl001_allows_os_scoped_c_flag', false)
+fn test_ffi_c_flag_hazard_allows_os_scoped_c_flag() {
+	run_ffi_case('ffi-c-flag-hazard-allows-os-scoped-c-flag',
+		'test_ffi_c_flag_hazard_allows_os_scoped_c_flag', false)
 }
 
-fn test_vl004_flags_tos_view_passed_to_c_call() {
-	run_ffi_case('vl004-flags-tos-view-passed-to-c-call',
-		'test_vl004_flags_tos_view_passed_to_c_call', true)
+fn test_ffi_tos_c_call_hazard_flags_tos_view_passed_to_c_call() {
+	run_ffi_case('ffi-tos-c-call-hazard-flags-tos-view-passed-to-c-call',
+		'test_ffi_tos_c_call_hazard_flags_tos_view_passed_to_c_call', true)
 }
 
-fn test_vl004_allows_explicit_ptr_len_c_call() {
-	run_ffi_case('vl004-allows-explicit-ptr-len-c-call',
-		'test_vl004_allows_explicit_ptr_len_c_call', false)
+fn test_ffi_tos_c_call_hazard_allows_explicit_ptr_len_c_call() {
+	run_ffi_case('ffi-tos-c-call-hazard-allows-explicit-ptr-len-c-call',
+		'test_ffi_tos_c_call_hazard_allows_explicit_ptr_len_c_call', false)
 }
 
-fn test_vl005_flags_vlib_c_fn_collision() {
-	run_ffi_case('vl005-flags-vlib-c-fn-collision', 'test_vl005_flags_vlib_c_fn_collision', true)
+fn test_ffi_c_fn_vlib_conflict_flags_vlib_c_fn_collision() {
+	run_ffi_case('ffi-c-fn-vlib-conflict-flags-vlib-c-fn-collision',
+		'test_ffi_c_fn_vlib_conflict_flags_vlib_c_fn_collision', true)
 }
 
-fn test_vl005_allows_non_colliding_c_fn() {
-	run_ffi_case('vl005-allows-non-colliding-c-fn', 'test_vl005_allows_non_colliding_c_fn', false)
+fn test_ffi_c_fn_vlib_conflict_allows_non_colliding_c_fn() {
+	run_ffi_case('ffi-c-fn-vlib-conflict-allows-non-colliding-c-fn',
+		'test_ffi_c_fn_vlib_conflict_allows_non_colliding_c_fn', false)
 }
 
-fn test_vl007_flags_unchecked_float_to_int_cast() {
-	run_ffi_case('vl007-flags-unchecked-float-to-int-cast',
-		'test_vl007_flags_unchecked_float_to_int_cast', true)
+fn test_ffi_float_cast_unchecked_flags_unchecked_float_to_int_cast() {
+	run_ffi_case('ffi-float-cast-unchecked-flags-unchecked-float-to-int-cast',
+		'test_ffi_float_cast_unchecked_flags_unchecked_float_to_int_cast', true)
 }
 
-fn test_vl007_allows_guarded_float_to_int_cast() {
-	run_ffi_case('vl007-allows-guarded-float-to-int-cast',
-		'test_vl007_allows_guarded_float_to_int_cast', false)
+fn test_ffi_float_cast_unchecked_allows_guarded_float_to_int_cast() {
+	run_ffi_case('ffi-float-cast-unchecked-allows-guarded-float-to-int-cast',
+		'test_ffi_float_cast_unchecked_allows_guarded_float_to_int_cast', false)
 }
 
-fn test_vl007_scopes_float_guard_helpers_by_module() {
-	run_ffi_case('vl007-scopes-float-guard-helpers-by-module',
-		'test_vl007_scopes_float_guard_helpers_by_module', true)
+fn test_ffi_float_cast_unchecked_scopes_float_guard_helpers_by_module() {
+	run_ffi_case('ffi-float-cast-unchecked-scopes-float-guard-helpers-by-module',
+		'test_ffi_float_cast_unchecked_scopes_float_guard_helpers_by_module', true)
 }
 
-fn test_vl007_resolves_same_module_and_imported_guards() {
+fn test_ffi_float_cast_unchecked_resolves_same_module_and_imported_guards() {
 	mut memory := arena.new(chunk_size: 1024 * 1024)
 	memory.push()
 	payload := flat.begin_payload_scope()
@@ -411,45 +390,47 @@ fn test_vl007_resolves_same_module_and_imported_guards() {
 	for src in [unimported, method] {
 		findings := check_ffi_float_guard_fixture('caller.v', src)
 		assert findings.len == 1
-		assert findings[0].rule_id == 'VL007'
+		assert findings[0].rule_id == 'ffi-float-cast-unchecked'
 	}
 }
 
-fn test_vl031_flags_c_ffi_int_ptr_abi() {
-	run_ffi_case('vl031-flags-c-ffi-int-ptr-abi', 'test_vl031_flags_c_ffi_int_ptr_abi', true)
+fn test_ffi_int_ptr_abi_flags_c_ffi_int_ptr_abi() {
+	run_ffi_case('ffi-int-ptr-abi-flags-c-ffi-int-ptr-abi',
+		'test_ffi_int_ptr_abi_flags_c_ffi_int_ptr_abi', true)
 }
 
-fn test_vl031_allows_fixed_width_c_ffi_abi() {
-	run_ffi_case('vl031-allows-fixed-width-c-ffi-abi', 'test_vl031_allows_fixed_width_c_ffi_abi', false)
+fn test_ffi_int_ptr_abi_allows_fixed_width_c_ffi_abi() {
+	run_ffi_case('ffi-int-ptr-abi-allows-fixed-width-c-ffi-abi',
+		'test_ffi_int_ptr_abi_allows_fixed_width_c_ffi_abi', false)
 }
 
-fn test_vl031_flags_c_ffi_alias_and_value_int_abi() {
-	run_ffi_case('vl031-flags-c-ffi-alias-and-value-int-abi',
-		'test_vl031_flags_c_ffi_alias_and_value_int_abi', true)
-	name := 'vl031_alias_all_forms.v'
+fn test_ffi_int_ptr_abi_flags_c_ffi_alias_and_value_int_abi() {
+	run_ffi_case('ffi-int-ptr-abi-flags-c-ffi-alias-and-value-int-abi',
+		'test_ffi_int_ptr_abi_flags_c_ffi_alias_and_value_int_abi', true)
+	name := 'ffi-int-ptr-abi_alias_all_forms.v'
 	src := ffi_fixture_src(name)
-	assert_ffi_lines(name, src, 'VL031', [7, 8, 9, 12, 13, 13, 17, 18, 20])
+	assert_ffi_lines(name, src, 'ffi-int-ptr-abi', [7, 8, 9, 12, 13, 13, 17, 18, 20])
 }
 
-fn test_vl043_flags_invalid_const_alignment_api() {
-	run_ffi_case('vl043-flags-invalid-const-alignment-api',
-		'test_vl043_flags_invalid_const_alignment_api', true)
+fn test_ffi_const_align_abi_flags_invalid_const_alignment_api() {
+	run_ffi_case('ffi-const-align-abi-flags-invalid-const-alignment-api',
+		'test_ffi_const_align_abi_flags_invalid_const_alignment_api', true)
 }
 
-fn test_vl043_allows_power_of_two_alignment_api() {
-	run_ffi_case('vl043-allows-power-of-two-alignment-api',
-		'test_vl043_allows_power_of_two_alignment_api', false)
+fn test_ffi_const_align_abi_allows_power_of_two_alignment_api() {
+	run_ffi_case('ffi-const-align-abi-allows-power-of-two-alignment-api',
+		'test_ffi_const_align_abi_allows_power_of_two_alignment_api', false)
 }
 
-fn test_vl043_checks_windows_alignment_argument() {
-	run_ffi_case('vl043-checks-windows-alignment-argument', 'test_vl043_checks_windows_alignment_argument',
-		true)
+fn test_ffi_const_align_abi_checks_windows_alignment_argument() {
+	run_ffi_case('ffi-const-align-abi-checks-windows-alignment-argument',
+		'test_ffi_const_align_abi_checks_windows_alignment_argument', true)
 }
 
-fn test_vl049_reports_only_proven_portability_hazards() {
-	run_ffi_case('vl049-reports-size-and-proven-mismatches', 'test_vl049_reports_only_proven_portability_hazards',
-		true)
-	src := ffi_fixture_src('vl049_boundary.v')
+fn test_ffi_aligned_alloc_hazard_reports_only_proven_portability_hazards() {
+	run_ffi_case('ffi-aligned-alloc-hazard-reports-size-and-proven-mismatches',
+		'test_ffi_aligned_alloc_hazard_reports_only_proven_portability_hazards', true)
+	src := ffi_fixture_src('ffi-aligned-alloc-hazard_boundary.v')
 	mut scratch := arena.new()
 	defer { scratch.free() }
 	scratch.push()
@@ -457,21 +438,22 @@ fn test_vl049_reports_only_proven_portability_hazards() {
 	payload := flat.begin_payload_scope()
 	defer { flat.end_payload_scope(payload) }
 	findings := check_ffi_rules('probe.v', src, parse_ffi_fixture('probe.v', src), ffi_portability_policy(false))
-	assert findings.filter(it.rule_id == 'VL049').map(it.line) == [4, 8, 12, 14, 16]
-	assert findings.filter(it.rule_id == 'VL043').map(it.line) == [5]
+	aligned_lines := findings.filter(it.rule_id == 'ffi-aligned-alloc-hazard').map(it.line)
+	assert aligned_lines == [4, 8, 12, 14, 16]
+	assert findings.filter(it.rule_id == 'ffi-const-align-abi').map(it.line) == [5]
 }
 
-fn test_vl045_flags_unscoped_isa_include_and_tu_flag() {
-	run_ffi_case('vl045-flags-unscoped-isa-include-and-tu-flag',
-		'test_vl045_flags_unscoped_isa_include_and_tu_flag', true)
+fn test_ffi_isa_header_hazard_flags_unscoped_isa_include_and_tu_flag() {
+	run_ffi_case('ffi-isa-header-hazard-flags-unscoped-isa-include-and-tu-flag',
+		'test_ffi_isa_header_hazard_flags_unscoped_isa_include_and_tu_flag', true)
 }
 
-fn test_vl045_allows_arch_scoped_isa_include_and_baseline_flag() {
-	run_ffi_case('vl045-allows-arch-scoped-isa-include-and-baseline-flag',
-		'test_vl045_allows_arch_scoped_isa_include_and_baseline_flag', false)
+fn test_ffi_isa_header_hazard_allows_arch_scoped_isa_include_and_baseline_flag() {
+	run_ffi_case('ffi-isa-header-hazard-allows-arch-scoped-isa-include-and-baseline-flag',
+		'test_ffi_isa_header_hazard_allows_arch_scoped_isa_include_and_baseline_flag', false)
 }
 
-fn test_vl031_pinpoints_each_pointer_width_hazard() {
+fn test_ffi_int_ptr_abi_pinpoints_each_pointer_width_hazard() {
 	mut memory := arena.new(chunk_size: 1024 * 1024)
 	memory.push()
 	payload := flat.begin_payload_scope()
@@ -480,13 +462,13 @@ fn test_vl031_pinpoints_each_pointer_width_hazard() {
 		memory.pop()
 		memory.free()
 	}
-	src := ffi_fixture_src('vl031_all_forms.v')
+	src := ffi_fixture_src('ffi-int-ptr-abi_all_forms.v')
 	findings := check_ffi_rules('fixture.v', src, parse_ffi_fixture('fixture.v', src), ffi_policy())
 	assert findings.map(it.line) == [3, 4, 6, 7, 10, 11]
-	assert findings.all(it.rule_id == 'VL031' && it.col > 0 && it.fingerprint != '')
+	assert findings.all(it.rule_id == 'ffi-int-ptr-abi' && it.col > 0 && it.fingerprint != '')
 }
 
-fn test_vl031_respects_lexical_shadowing_and_policy() {
+fn test_ffi_int_ptr_abi_respects_lexical_shadowing_and_policy() {
 	mut memory := arena.new(chunk_size: 1024 * 1024)
 	memory.push()
 	payload := flat.begin_payload_scope()
@@ -508,121 +490,10 @@ fn use(input [2]int) {
 	a := parse_ffi_fixture('fixture.v', src)
 	findings := check_ffi_rules('fixture.v', src, a, ffi_policy())
 	assert findings.map(it.line) == [8]
-	assert check_ffi_rules('fixture.v', src, a, config.Policy{}).len == 0
+	assert check_ffi_rules('fixture.v', src, a, config.Policy{ version: 2 }).len == 0
 }
 
-fn ffi_numeric_policy() config.Policy {
-	base := ffi_policy()
-	mut rules := base.rules
-	rules['VL053'] = .warn
-	rules['VL054'] = .error
-	rules['VL055'] = .error
-	return config.Policy{
-		...base
-		rules: rules
-	}
-}
-
-fn test_vl053_flags_float_product_sign_check() {
-	mut memory := arena.new(chunk_size: 1024 * 1024)
-	memory.push()
-	payload := flat.begin_payload_scope()
-	defer {
-		flat.end_payload_scope(payload)
-		memory.pop()
-		memory.free()
-	}
-	res := drift_v.run_drift_case(drift_v.RunOptions{
-		contract: 'vlint-rules-ffi'
-		test:     'vlint.rules.ffi_rules_test#test_vl053_flags_float_product_sign_check'
-		cases:    ['vl053-flags-float-product-sign-check']
-		level:    'unit'
-	}, fn (mut ctx drift_v.DriftContext) ! {
-		src_name := ctx.when_str('vl053-flags-float-product-sign-check', 'source')!
-		src := ffi_fixture_src(src_name)
-		findings := check_ffi_rules(src_name, src, parse_ffi_fixture(src_name, src), ffi_numeric_policy())
-		obs := ffi_obs_json(findings)
-		ctx.check_projection('vl053-flags-float-product-sign-check', obs)!
-		if !ctx.in_mutation {
-			ctx.record_observation('vl053-flags-float-product-sign-check', json2.decode[json2.Any](obs)!)
-		}
-		ffi_require_nonempty_contains(mut ctx, 'vl053-flags-float-product-sign-check', 'rule_ids',
-			findings)!
-	}) or { panic(err) }
-	assert res == 'passed'
-}
-
-fn test_vl054_flags_unchecked_div64_hi() {
-	mut memory := arena.new(chunk_size: 1024 * 1024)
-	memory.push()
-	payload := flat.begin_payload_scope()
-	defer {
-		flat.end_payload_scope(payload)
-		memory.pop()
-		memory.free()
-	}
-	res := drift_v.run_drift_case(drift_v.RunOptions{
-		contract: 'vlint-rules-ffi'
-		test:     'vlint.rules.ffi_rules_test#test_vl054_flags_unchecked_div64_hi'
-		cases:    ['vl054-flags-unchecked-div64-hi']
-		level:    'unit'
-	}, fn (mut ctx drift_v.DriftContext) ! {
-		src_name := ctx.when_str('vl054-flags-unchecked-div64-hi', 'source')!
-		src := ffi_fixture_src(src_name)
-		findings := check_ffi_rules(src_name, src, parse_ffi_fixture(src_name, src), ffi_numeric_policy())
-		assert findings.map(it.line) == [4, 17]
-		obs := ffi_obs_json(findings)
-		ctx.check_projection('vl054-flags-unchecked-div64-hi', obs)!
-		if !ctx.in_mutation {
-			ctx.record_observation('vl054-flags-unchecked-div64-hi', json2.decode[json2.Any](obs)!)
-		}
-		ffi_require_nonempty_contains(mut ctx, 'vl054-flags-unchecked-div64-hi', 'rule_ids', findings)!
-	}) or { panic(err) }
-	assert res == 'passed'
-}
-
-fn test_vl055_flags_unguarded_local_c_header() {
-	mut memory := arena.new(chunk_size: 1024 * 1024)
-	memory.push()
-	payload := flat.begin_payload_scope()
-	defer {
-		flat.end_payload_scope(payload)
-		memory.pop()
-		memory.free()
-	}
-	res := drift_v.run_drift_case(drift_v.RunOptions{
-		contract: 'vlint-rules-ffi'
-		test:     'vlint.rules.ffi_rules_test#test_vl055_flags_unguarded_local_c_header'
-		cases:    ['vl055-flags-unguarded-local-c-header']
-		level:    'unit'
-	}, fn (mut ctx drift_v.DriftContext) ! {
-		_ := ctx.when_str('vl055-flags-unguarded-local-c-header', 'source')!
-		v_src := 'module demo\n#include "@DIR/probe.h"\nfn ok() {}\n'
-		a := parse_ffi_fixture('probe.v', v_src)
-		bad_hdr := '#include <immintrin.h>\nstatic inline void f(void) { GetLogicalProcessorInformationEx(RelationAll, 0, 0); }\n'
-		good_hdr := '#ifdef _MSC_VER\n#include <intrin.h>\n#endif\n#if defined(__x86_64__)\n#include <immintrin.h>\n#endif\n#if defined(_WIN32) && !defined(__TINYC__) && defined(_WIN32_WINNT) && (_WIN32_WINNT >= 0x0601)\nstatic inline void f(void) { GetLogicalProcessorInformationEx(RelationAll, 0, 0); }\n#endif\n'
-		mut inc_pos := a.node(flat.NodeId(0)).pos
-		for raw_id in a.file_node_ids {
-			for cid in a.children_of(a.node(flat.NodeId(raw_id))) {
-				if a.node(cid).kind == .directive {
-					inc_pos = a.node(cid).pos
-				}
-			}
-		}
-		assert check_local_c_header_source('probe.v', v_src, inc_pos, a, good_hdr, .error).len == 0
-		findings := check_local_c_header_source('probe.v', v_src, inc_pos, a, bad_hdr, .error)
-		obs := ffi_obs_json(findings)
-		ctx.check_projection('vl055-flags-unguarded-local-c-header', obs)!
-		if !ctx.in_mutation {
-			ctx.record_observation('vl055-flags-unguarded-local-c-header', json2.decode[json2.Any](obs)!)
-		}
-		ffi_require_nonempty_contains(mut ctx, 'vl055-flags-unguarded-local-c-header', 'rule_ids',
-			findings)!
-	}) or { panic(err) }
-	assert res == 'passed'
-}
-
-fn test_vl007_covers_v3_word_and_wide_integer_casts() {
+fn test_ffi_float_cast_unchecked_covers_v3_word_and_wide_integer_casts() {
 	src := 'module demo
 fn unchecked(x f64) {
 	_ = uint(x)
@@ -630,7 +501,7 @@ fn unchecked(x f64) {
 	_ = u128(x)
 }
 '
-	assert_ffi_lines('fixture.v', src, 'VL007', [3, 4, 5])
+	assert_ffi_lines('fixture.v', src, 'ffi-float-cast-unchecked', [3, 4, 5])
 }
 
 fn assert_ffi_lines(path string, src string, rule string, expected []int) {
@@ -651,7 +522,7 @@ fn assert_ffi_lines(path string, src string, rule string, expected []int) {
 	}
 }
 
-fn test_vl001_recognizes_portable_flags_and_os_scoped_branches() {
+fn test_ffi_c_flag_hazard_recognizes_portable_flags_and_os_scoped_branches() {
 	src := 'module demo
 $if !windows {
 	#flag -ldl
@@ -669,17 +540,17 @@ $if !windows && !freebsd {
 #flag -I@VMODROOT/include -ldl
 #flag -I/usr/local/include
 '
-	assert_ffi_lines('fixture.v', src, 'VL001', [14, 15, 16])
+	assert_ffi_lines('fixture.v', src, 'ffi-c-flag-hazard', [14, 15, 16])
 }
 
-fn test_vl001_recognizes_only_explicit_os_filename_suffixes() {
+fn test_ffi_c_flag_hazard_recognizes_only_explicit_os_filename_suffixes() {
 	src := 'module demo\n#flag -ldl\n'
-	assert_ffi_lines('foo_linux.c.v', src, 'VL001', []int{})
-	assert_ffi_lines('foo_darwin.v', src, 'VL001', []int{})
-	assert_ffi_lines('foo_default.c.v', src, 'VL001', [2])
+	assert_ffi_lines('foo_linux.c.v', src, 'ffi-c-flag-hazard', []int{})
+	assert_ffi_lines('foo_darwin.v', src, 'ffi-c-flag-hazard', []int{})
+	assert_ffi_lines('foo_default.c.v', src, 'ffi-c-flag-hazard', [2])
 }
 
-fn test_vl004_allows_bounded_buffers_and_terminated_strings() {
+fn test_ffi_tos_c_call_hazard_allows_bounded_buffers_and_terminated_strings() {
 	src := 'module demo
 fn use(dst voidptr, buf &u8, cstr &char, n int) {
 	view := unsafe { tos(buf, n) }
@@ -692,10 +563,10 @@ fn use(dst voidptr, buf &u8, cstr &char, n int) {
 	C.my_strlen(&char(view.str))
 }
 '
-	assert_ffi_lines('fixture.v', src, 'VL004', [5, 10])
+	assert_ffi_lines('fixture.v', src, 'ffi-tos-c-call-hazard', [5, 10])
 }
 
-fn test_vl007_allows_finite_float_constant_expressions() {
+fn test_ffi_float_cast_unchecked_allows_finite_float_constant_expressions() {
 	src := 'module demo
 fn use() {
 	_ = int(0.0)
@@ -706,10 +577,10 @@ fn use() {
 	_ = int(1e308 * 1e308)
 }
 '
-	assert_ffi_lines('fixture.v', src, 'VL007', [7, 8])
+	assert_ffi_lines('fixture.v', src, 'ffi-float-cast-unchecked', [7, 8])
 }
 
-fn test_vl007_requires_a_finite_range_on_the_cast_path() {
+fn test_ffi_float_cast_unchecked_requires_a_finite_range_on_the_cast_path() {
 	src := 'module demo
 fn use(x f64, y f64, z f64) {
 	if x >= 0.0 && 255.0 >= x {
@@ -739,10 +610,10 @@ fn use(x f64, y f64, z f64) {
 	_ = int(y)
 }
 '
-	assert_ffi_lines('fixture.v', src, 'VL007', [6, 8, 16, 18, 27])
+	assert_ffi_lines('fixture.v', src, 'ffi-float-cast-unchecked', [6, 8, 16, 18, 27])
 }
 
-fn test_vl043_checks_only_folded_alignment_arguments() {
+fn test_ffi_const_align_abi_checks_only_folded_alignment_arguments() {
 	src := 'module demo
 fn use(p voidptr, out &voidptr, align usize) {
 	memdup_align(p, 3, align)
@@ -757,10 +628,10 @@ fn use(p voidptr, out &voidptr, align usize) {
 	C.posix_memalign(out, +6, 64)
 }
 '
-	assert_ffi_lines('fixture.v', src, 'VL043', [4, 5, 6, 7, 11, 12])
+	assert_ffi_lines('fixture.v', src, 'ffi-const-align-abi', [4, 5, 6, 7, 11, 12])
 }
 
-fn test_vl043_ignores_shadowing_free_function_but_not_qualified_builtin() {
+fn test_ffi_const_align_abi_ignores_shadowing_free_function_but_not_qualified_builtin() {
 	src := 'module demo
 fn use(p voidptr) {
 	memdup_align(p, 16, 3)
@@ -769,10 +640,10 @@ fn use(p voidptr) {
 }
 fn memdup_align(p voidptr, size int, align int) {}
 '
-	assert_ffi_lines('fixture.v', src, 'VL043', [4])
+	assert_ffi_lines('fixture.v', src, 'ffi-const-align-abi', [4])
 }
 
-fn test_vl045_distinguishes_architecture_from_os_scope() {
+fn test_ffi_isa_header_hazard_distinguishes_architecture_from_os_scope() {
 	src := 'module demo
 $if linux {
 	#include <immintrin.h>
@@ -787,12 +658,12 @@ $if linux || amd64 {
 }
 #include <my_arm_neon.h>
 '
-	assert_ffi_lines('fixture_linux.c.v', src, 'VL045', [3, 11])
-	assert_ffi_lines('kernel_amd64.c.v', src, 'VL045', []int{})
-	assert_ffi_lines('kernel_x86_64.v', src, 'VL045', []int{})
+	assert_ffi_lines('fixture_linux.c.v', src, 'ffi-isa-header-hazard', [3, 11])
+	assert_ffi_lines('kernel_amd64.c.v', src, 'ffi-isa-header-hazard', []int{})
+	assert_ffi_lines('kernel_x86_64.v', src, 'ffi-isa-header-hazard', []int{})
 }
 
-fn test_vl045_tu_flags_take_priority_over_vl001_even_with_arch_scope() {
+fn test_ffi_isa_header_hazard_tu_flags_take_priority_over_c_flag_hazard_even_with_arch_scope() {
 	src := 'module demo
 #flag linux -mtune=native
 #flag -mavx2
@@ -803,10 +674,10 @@ $if amd64 {
 #flag windows /arch:AVX2
 #flag linux -DNAME="-mavx2" -mno-avx2
 '
-	assert_ffi_lines('fixture.v', src, 'VL045', [3, 4, 6, 8])
+	assert_ffi_lines('fixture.v', src, 'ffi-isa-header-hazard', [3, 4, 6, 8])
 }
 
-fn test_vl045_off_preserves_vl001() {
+fn test_ffi_isa_header_hazard_off_preserves_c_flag_hazard() {
 	path := 'fixture.v'
 	src := 'module demo\n#flag -mavx2\n'
 	mut memory := arena.new(chunk_size: 1024 * 1024)
@@ -818,11 +689,12 @@ fn test_vl045_off_preserves_vl001() {
 		memory.free()
 	}
 	policy := config.Policy{
-		rules: {
-			'VL001': config.Severity.error
+		version: 2
+		rules:   {
+			'ffi-c-flag-hazard': config.Severity.error
 		}
 	}
 	findings := check_ffi_rules(path, src, parse_ffi_fixture(path, src), policy)
 	assert findings.len == 1
-	assert findings[0].rule_id == 'VL001'
+	assert findings[0].rule_id == 'ffi-c-flag-hazard'
 }

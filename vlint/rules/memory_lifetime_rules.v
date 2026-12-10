@@ -24,10 +24,10 @@ mut:
 }
 
 struct LifetimeChecker {
-	tree      &MemFlatTree
-	sev_vl032 config.Severity
-	sev_vl033 config.Severity
-	sev_vl034 config.Severity
+	tree               &MemFlatTree
+	push_free_sev      config.Severity
+	borrowed_slice_sev config.Severity
+	elem_deep_free_sev config.Severity
 mut:
 	defers        []&MemFlatNode
 	loops         []LifetimeLoop
@@ -39,12 +39,12 @@ fn check_lifetime_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 		return
 	}
 	mut c := LifetimeChecker{
-		tree:      tree
-		sev_vl032: mc.pol.effective_severity('VL032', mc.file_path)
-		sev_vl033: mc.pol.effective_severity('VL033', mc.file_path)
-		sev_vl034: mc.pol.effective_severity('VL034', mc.file_path)
+		tree:               tree
+		push_free_sev:      mc.severity('mem-push-free-uaf')
+		borrowed_slice_sev: mc.severity('mem-borrowed-slice-uaf')
+		elem_deep_free_sev: mc.severity('mem-elem-deep-free-uaf')
 	}
-	if c.sev_vl032 == .off && c.sev_vl033 == .off && c.sev_vl034 == .off {
+	if c.push_free_sev == .off && c.borrowed_slice_sev == .off && c.elem_deep_free_sev == .off {
 		return
 	}
 	unsafe {
@@ -205,7 +205,7 @@ fn (mut c LifetimeChecker) expression(raw &MemFlatNode, mut facts map[uint]u16, 
 	match expr.kind {
 		.infix_expr {
 			if expr.op == .left_shift {
-				if c.sev_vl032 != .off && lifetime_binding(expr.right) != 0
+				if c.push_free_sev != .off && lifetime_binding(expr.right) != 0
 					&& !c.is_slice_concat(expr, facts) {
 					if lifetime_is_local_slice(expr.left) {
 						// Keep the destination so its earlier deferred cleanup can discharge this store.
@@ -350,7 +350,7 @@ fn (c &LifetimeChecker) assignment(stmt &MemFlatNode, mut facts map[uint]u16, po
 	for i, lhs in stmt.lefts {
 		rhs := if stmt.lefts.len == stmt.rights.len { stmt.rights[i] } else { c.tree.empty }
 		if lhs.kind == .index_expr {
-			if c.sev_vl032 != .off && c.is_lifetime_map(lhs.left, 12) {
+			if c.push_free_sev != .off && c.is_lifetime_map(lhs.left, 12) {
 				mark_lifetime_store(rhs, mut facts)
 			}
 			continue
@@ -702,20 +702,20 @@ fn (c &LifetimeChecker) check_free(call &MemFlatNode, mut facts map[uint]u16, mu
 		}
 	}
 	if retained {
-		emit_lifetime('VL032', c.sev_vl032, call,
+		emit_lifetime('mem-push-free-uaf', c.push_free_sev, call,
 			'value retained in a slice or map is freed under -gc none', mut mc)
 	}
 	if state & lifetime_borrowed != 0 {
-		emit_lifetime('VL033', c.sev_vl033, call,
+		emit_lifetime('mem-borrowed-slice-uaf', c.borrowed_slice_sev, call,
 			'[]string.free() frees every element under -gc none; use (&array(&xs)).free() for borrowed elements',
 			mut mc)
 	}
 	if state & lifetime_element_freed != 0 {
-		emit_lifetime('VL034', c.sev_vl034, call,
+		emit_lifetime('mem-elem-deep-free-uaf', c.elem_deep_free_sev, call,
 			'[]string.free() double-frees elements already freed in loop under -gc none; use (&array(&xs)).free()',
 			mut mc)
 	}
-	if c.sev_vl034 == .off || c.loops.len == 0 {
+	if c.elem_deep_free_sev == .off || c.loops.len == 0 {
 		return
 	}
 	if target.kind == .index_expr {

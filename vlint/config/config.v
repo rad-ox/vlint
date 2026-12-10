@@ -163,11 +163,8 @@ pub fn (r VersionRange) min_at_least(v VVersion) bool {
 
 // rule_version_range returns the catalogue's supported compiler versions for a rule.
 pub fn rule_version_range(rule_id string) VersionRange {
-	idx := catalogue_rule_index(rule_id)
-	if idx >= 0 {
-		return rule_catalogue[idx].version_range()
-	}
-	return VersionRange{}
+	meta := lookup_rule(rule_id) or { return VersionRange{} }
+	return meta.version_range()
 }
 
 fn (meta RuleMeta) version_range() VersionRange {
@@ -208,8 +205,13 @@ pub:
 
 // rule_applies_to_version reports whether the rule supports the configured target.
 pub fn (p Policy) rule_applies_to_version(rule_id string) bool {
-	affected := rule_version_range(rule_id)
-	if rule_id in ['VL048', 'VL057', 'VL059', 'VL060']! {
+	meta := lookup_rule(rule_id) or { return true }
+	return p.meta_applies_to_version(meta)
+}
+
+fn (p Policy) meta_applies_to_version(meta RuleMeta) bool {
+	affected := meta.version_range()
+	if meta.exact_version_pin {
 		// Compiler-bug advisories pinned to a specific V release require an explicit pin.
 		return p.v_range == affected
 	}
@@ -248,11 +250,6 @@ pub fn (f Finding) effective_end_line() int {
 // effective_end_col returns the explicit span end column, or the start column for a point.
 pub fn (f Finding) effective_end_col() int {
 	return if f.end_col > 0 { f.end_col } else { f.col }
-}
-
-// is_known_rule reports whether rule_id belongs to the registered vlint rule catalogue.
-pub fn is_known_rule(rule_id string) bool {
-	return catalogue_rule_index(rule_id) >= 0
 }
 
 // parse_severity converts a policy severity string into Severity fail-closed.
@@ -311,16 +308,19 @@ pub fn check_policy_strict(text string) !PolicyCheckResult {
 	return parse_policy_strict(text)
 }
 
-// parse_policy_strict rejects unknown keys in addition to validating a v1 policy.
+// parse_policy_strict rejects unknown keys in addition to validating a v2 policy.
 pub fn parse_policy_strict(text string) !PolicyCheckResult {
 	p := parse_policy_impl(text, true)!
-	mut enabled := []string{cap: known_rules.len}
-	mut disabled := []string{cap: known_rules.len}
-	mut gated := []string{cap: known_rules.len}
-	for id in known_rules {
-		if p.rules[id] == .off {
+	ids := known_rule_ids()
+	defer { unsafe { (&array(&ids)).free() } }
+	mut enabled := []string{cap: ids.len}
+	mut disabled := []string{cap: ids.len}
+	mut gated := []string{cap: ids.len}
+	for id in ids {
+		meta := lookup_rule(id) or { continue }
+		if p.rules[id] == .off || (meta.gc_none_only && !p.gc_none) {
 			disabled << id
-		} else if !p.rule_applies_to_version(id) {
+		} else if !p.meta_applies_to_version(meta) {
 			gated << id
 		} else {
 			enabled << id
@@ -345,12 +345,20 @@ pub fn load_policy_strict(path string) !PolicyCheckResult {
 }
 
 struct TomlVal {
-	kind u8 // 0=none, 1=int, 2=bool, 3=string, 4=str_array, 5=str_map
-	ival int
-	bval bool
-	sval string
-	sarr []string
-	smap map[string]string
+	kind          u8 // 0=none, 1=int, 2=bool, 3=string, 4=str_array, 5=inline table
+	ival          i64
+	oversized_int string // borrowed spelling for an integer outside i64
+	bval          bool
+	sval          string
+	sarr          []string
+	inline_rules  []TomlRawRule
+}
+
+struct TomlRawRule {
+	id           string
+	category     string
+	has_severity bool
+	severity     string
 }
 
 struct TomlRawOverride {
@@ -358,7 +366,7 @@ mut:
 	has_glob  bool
 	glob      string
 	has_rules bool
-	rules     map[string]string
+	rules     []TomlRawRule
 }
 
 struct TomlParser {
@@ -412,6 +420,11 @@ fn (mut tp TomlParser) expect_line_end() ! {
 	return error('VL-E003: malformed vlint.toml: unexpected trailing token')
 }
 
+// Copy through a borrow so V 0.5.3 keeps the caller's builder header on the stack.
+fn copy_builder_text(mut out strings.Builder) string {
+	return out.str()
+}
+
 fn is_bare_toml_key_char(ch u8) bool {
 	return (ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`) || (ch >= `0` && ch <= `9`)
 		|| ch == `_` || ch == `-`
@@ -450,7 +463,7 @@ fn (mut tp TomlParser) parse_string() !string {
 		ch := tp.src[tp.pos]
 		if ch == `"` {
 			tp.pos++
-			return sb.str()
+			return copy_builder_text(mut sb)
 		}
 		if ch == `\n` || ch == `\r` {
 			return error('VL-E003: malformed vlint.toml: unterminated string')
@@ -518,6 +531,61 @@ fn (mut tp TomlParser) parse_dotted_key() ![]string {
 	return parts
 }
 
+fn free_toml_value(val TomlVal) {
+	match val.kind {
+		3 {
+			unsafe { val.sval.free() }
+		}
+		4 {
+			free_toml_strings(val.sarr)
+		}
+		5 {
+			free_raw_rule_strings(val.inline_rules)
+			unsafe { (&array(&val.inline_rules)).free() }
+		}
+		else {}
+	}
+}
+
+fn free_toml_strings(items []string) {
+	for item in items {
+		unsafe { item.free() }
+	}
+	unsafe { (&array(&items)).free() }
+}
+
+fn free_raw_rule_strings(entries []TomlRawRule) {
+	for entry in entries {
+		unsafe {
+			entry.id.free()
+			entry.severity.free()
+		}
+	}
+}
+
+fn (mut tp TomlParser) parse_inline_rule() !TomlRawRule {
+	key := tp.parse_key_part()!
+	mut ok := false
+	defer {
+		if !ok {
+			unsafe { key.free() }
+		}
+	}
+	tp.skip_ws_only()
+	if tp.pos >= tp.src.len || tp.src[tp.pos] != `=` {
+		return error('VL-E003: malformed vlint.toml: expected = in inline table')
+	}
+	tp.pos++
+	tp.skip_ws_only()
+	severity := tp.parse_string()!
+	ok = true
+	return TomlRawRule{
+		id:           key
+		has_severity: true
+		severity:     severity
+	}
+}
+
 fn (mut tp TomlParser) parse_value() !TomlVal {
 	tp.skip_ws_only()
 	if tp.pos >= tp.src.len {
@@ -572,7 +640,14 @@ fn (mut tp TomlParser) parse_value() !TomlVal {
 	}
 	if ch == `{` {
 		tp.pos++
-		mut tbl := map[string]string{}
+		mut tbl := []TomlRawRule{cap: 4}
+		mut ok := false
+		defer {
+			if !ok {
+				free_raw_rule_strings(tbl)
+				unsafe { (&array(&tbl)).free() }
+			}
+		}
 		for {
 			tp.skip_ws_only()
 			if tp.pos >= tp.src.len {
@@ -582,19 +657,13 @@ fn (mut tp TomlParser) parse_value() !TomlVal {
 				tp.pos++
 				break
 			}
-			k := tp.parse_key_part()!
-			tp.skip_ws_only()
-			if tp.pos >= tp.src.len || tp.src[tp.pos] != `=` {
-				return error('VL-E003: malformed vlint.toml: expected = in inline table')
-			}
-			tp.pos++
-			tp.skip_ws_only()
-			tbl[k] = tp.parse_string()!
+			tbl << tp.parse_inline_rule()!
 			tp.skip_ws_only()
 			if tp.pos < tp.src.len && tp.src[tp.pos] == `,` {
 				tp.pos++
 				continue
 			}
+			ok = true
 			if tp.pos < tp.src.len && tp.src[tp.pos] == `}` {
 				tp.pos++
 				break
@@ -602,8 +671,8 @@ fn (mut tp TomlParser) parse_value() !TomlVal {
 			return error('VL-E003: malformed vlint.toml: expected comma or } in inline table')
 		}
 		return TomlVal{
-			kind: 5
-			smap: tbl
+			kind:         5
+			inline_rules: tbl
 		}
 	}
 	start := tp.pos
@@ -614,7 +683,7 @@ fn (mut tp TomlParser) parse_value() !TomlVal {
 		}
 		tp.pos++
 	}
-	raw := tp.src[start..tp.pos]
+	raw := unsafe { tos(tp.src.str + start, tp.pos - start) }
 	if raw == 'true' {
 		return TomlVal{
 			kind: 2
@@ -635,9 +704,12 @@ fn (mut tp TomlParser) parse_value() !TomlVal {
 			i = 1
 		}
 		if i < raw.len {
-			mut acc := i64(0)
+			mut acc := u64(0)
+			limit := u64(1) << 63
+			max_magnitude := if neg { limit } else { limit - 1 }
 			mut digits := 0
 			mut ok := true
+			mut overflow := false
 			for i < raw.len {
 				c := raw[i]
 				if c == `_` {
@@ -648,14 +720,26 @@ fn (mut tp TomlParser) parse_value() !TomlVal {
 					ok = false
 					break
 				}
-				acc = acc * 10 + i64(c - `0`)
+				digit := u64(c - `0`)
+				overflow = overflow || acc > (max_magnitude - digit) / 10
+				if !overflow {
+					acc = acc * 10 + digit
+				}
 				digits++
 				i++
 			}
 			if ok && digits > 0 {
+				if overflow {
+					return TomlVal{
+						kind:          1
+						oversized_int: raw
+					}
+				}
+				// The i64 minimum has no positive i64 counterpart.
+				magnitude := if acc == limit { i64(acc - 1) } else { i64(acc) }
 				return TomlVal{
 					kind: 1
-					ival: if neg { int(-acc) } else { int(acc) }
+					ival: if neg { -magnitude - i64(acc == limit) } else { magnitude }
 				}
 			}
 		}
@@ -679,6 +763,9 @@ fn unknown_policy_key(key string, section string) IError {
 }
 
 fn strict_policy_key_allowed(key string, section string) bool {
+	if _ := rule_table_category(section) {
+		return true
+	}
 	return match section {
 		'' { key == 'version' }
 		'profile' {
@@ -688,26 +775,159 @@ fn strict_policy_key_allowed(key string, section string) bool {
 		'paths' { key in ['include', 'exclude', 'build_files']! }
 		'baseline' { key == 'path' }
 		'override' { key == 'glob' || key == 'rules' }
-		'rules', 'override.rules' { true }
 		else { false }
 	}
 }
 
-fn strict_policy_section_allowed(parts []string, is_array_table bool) bool {
-	if is_array_table {
-		return parts.len == 1 && parts[0] == 'override'
+fn rule_table_category(section string) ?string {
+	return match section {
+		'rules', 'override.rules' { '' }
+		'rules.build', 'override.rules.build' { 'build' }
+		'rules.ffi', 'override.rules.ffi' { 'ffi' }
+		'rules.memory', 'override.rules.memory' { 'memory' }
+		else { none }
 	}
-	return (parts.len == 1 && parts[0] in ['profile', 'paths', 'baseline', 'rules']!)
-		|| (parts.len == 2 && parts[0] == 'override' && parts[1] == 'rules')
+}
+
+fn category_rule_table(category string, is_override bool) string {
+	return match category {
+		'build' {
+			if is_override { 'override.rules.build' } else { 'rules.build' }
+		}
+		'ffi' {
+			if is_override { 'override.rules.ffi' } else { 'rules.ffi' }
+		}
+		'memory' {
+			if is_override { 'override.rules.memory' } else { 'rules.memory' }
+		}
+		else { '?' }
+	}
+}
+
+fn policy_section_name(parts []string, is_array_table bool) string {
+	if parts.len == 1 {
+		if is_array_table {
+			return if parts[0] == 'override' { 'override' } else { '?' }
+		}
+		return match parts[0] {
+			'profile' { 'profile' }
+			'paths' { 'paths' }
+			'baseline' { 'baseline' }
+			'rules' { 'rules' }
+			else { '?' }
+		}
+	}
+	if !is_array_table && parts.len >= 2 {
+		if parts.len == 2 && parts[0] == 'rules' {
+			return category_rule_table(parts[1], false)
+		}
+		if parts[0] == 'override' && parts[1] == 'rules' {
+			if parts.len == 2 {
+				return 'override.rules'
+			}
+			if parts.len == 3 {
+				return category_rule_table(parts[2], true)
+			}
+		}
+	}
+	return '?'
+}
+
+fn strict_policy_section_allowed(section string) bool {
+	return section != '?'
+}
+
+fn dotted_policy_section(section string, parts []string) string {
+	if section == '' {
+		// Override tables are members of a preceding [[override]], not top-level keys.
+		if parts[0] == 'override' {
+			return '?'
+		}
+		return policy_section_name(parts, false)
+	}
+	if section == 'override' && parts[0] == 'rules' {
+		if parts.len == 1 {
+			return 'override.rules'
+		}
+		if parts.len == 2 {
+			return category_rule_table(parts[1], true)
+		}
+	}
+	if parts.len == 1 && section in ['rules', 'override.rules']! {
+		return category_rule_table(parts[0], section == 'override.rules')
+	}
+	return '?'
+}
+
+fn raw_policy_rule(key string, category string, val TomlVal) TomlRawRule {
+	return TomlRawRule{
+		id:           key.clone()
+		category:     category
+		has_severity: val.kind == 3
+		severity:     val.sval
+	}
+}
+
+fn parse_rule_entries(entries []TomlRawRule, is_override bool) !map[string]Severity {
+	mut rules := map[string]Severity{}
+	mut ok := false
+	defer {
+		if !ok {
+			unsafe { rules.free() }
+		}
+	}
+	for entry in entries {
+		id := entry.id
+		actual := rule_category(id)
+		if actual == '' {
+			return error('VL-E002: unknown rule id "${id}"')
+		}
+		if entry.category != '' && actual != entry.category {
+			return error('VL-E002: rule "${id}" belongs to category "${actual}", not "${entry.category}"')
+		}
+		if id in rules {
+			return error('VL-E002: duplicate rule id "${id}" in policy')
+		}
+		if !entry.has_severity {
+			label := if is_override { 'override severity' } else { 'rule severity' }
+			return error('VL-E002: ${label} for "${id}" must be a string')
+		}
+		rules[id] = parse_severity(entry.severity)!
+	}
+	ok = true
+	return rules
+}
+
+fn remove_empty_toml_strings(mut values []string) {
+	mut kept := 0
+	for i, item in values {
+		if item.len == 0 {
+			unsafe { item.free() }
+		} else {
+			if kept != i {
+				values[kept] = item
+			}
+			kept++
+		}
+	}
+	values.trim(kept)
+}
+
+fn unsupported_policy_version(version string) IError {
+	return error('VL-E003: unsupported policy version ${version} (expected 2; migrate VLNNN rule IDs to canonical semantic IDs)')
 }
 
 fn parse_policy_impl(text string, strict bool) !Policy {
 	mut tp := TomlParser{
 		src: text
 	}
+	return parse_policy_tokens(mut tp, strict)
+}
+
+fn parse_policy_tokens(mut tp TomlParser, strict bool) !Policy {
 	mut section := ''
 	mut has_version := false
-	mut version := 0
+	mut version := i64(0)
 	mut has_profile := false
 	mut has_gc_none := false
 	mut gc_none := false
@@ -723,10 +943,38 @@ fn parse_policy_impl(text string, strict bool) !Policy {
 	mut build_files := []string{}
 	mut baseline_path := ''
 	mut has_rules := false
-	mut rules_raw := map[string]string{}
+	mut policy_ok := false
+	defer {
+		if !policy_ok {
+			unsafe {
+				v_version.free()
+				baseline_path.free()
+			}
+			free_toml_strings(vlib_c_symbols)
+			free_toml_strings(non_owning_string_sinks)
+			free_toml_strings(owned_string_slice_ctors)
+			free_toml_strings(include_raw)
+			free_toml_strings(exclude)
+			free_toml_strings(build_files)
+		}
+	}
+	mut rules_raw := []TomlRawRule{cap: 4}
+	defer {
+		free_raw_rule_strings(rules_raw)
+		unsafe { (&array(&rules_raw)).free() }
+	}
 	mut raw_overrides := []TomlRawOverride{cap: 4}
 	defer {
-		unsafe { raw_overrides.free() }
+		for entry in raw_overrides {
+			free_raw_rule_strings(entry.rules)
+			unsafe {
+				(&array(&entry.rules)).free()
+				if !policy_ok {
+					entry.glob.free()
+				}
+			}
+		}
+		unsafe { (&array(&raw_overrides)).free() }
 	}
 
 	for {
@@ -740,7 +988,8 @@ fn parse_policy_impl(text string, strict bool) !Policy {
 			if is_array_table {
 				tp.pos++
 			}
-			parts := tp.parse_dotted_key()!
+			mut parts := tp.parse_dotted_key()!
+			defer { unsafe { parts.free() } }
 			tp.skip_ws_only()
 			if is_array_table {
 				if tp.pos + 1 >= tp.src.len || tp.src[tp.pos] != `]` || tp.src[tp.pos + 1] != `]` {
@@ -754,14 +1003,16 @@ fn parse_policy_impl(text string, strict bool) !Policy {
 				tp.pos++
 			}
 			tp.expect_line_end()!
-			sec := parts.join('.')
-			if strict && !strict_policy_section_allowed(parts, is_array_table) {
-				return unknown_policy_key(sec, '')
+			sec := policy_section_name(parts, is_array_table)
+			if strict && !strict_policy_section_allowed(sec) {
+				unknown := parts.join('.')
+				defer { unsafe { unknown.free() } }
+				return unknown_policy_key(unknown, '')
 			}
 			if is_array_table {
 				if sec == 'override' {
 					raw_overrides << TomlRawOverride{
-						rules: map[string]string{}
+						rules: []TomlRawRule{cap: 4}
 					}
 					section = 'override'
 				} else {
@@ -773,19 +1024,22 @@ fn parse_policy_impl(text string, strict bool) !Policy {
 					has_profile = true
 				} else if sec == 'paths' {
 					has_paths = true
-				} else if sec == 'rules' {
-					has_rules = true
-				} else if sec == 'override.rules' {
-					if raw_overrides.len == 0 {
-						return error('VL-E003: [override.rules] requires preceding [[override]]')
+				} else if _ := rule_table_category(sec) {
+					if sec.starts_with('override.') {
+						if raw_overrides.len == 0 {
+							return error('VL-E003: [${sec}] requires preceding [[override]]')
+						}
+						raw_overrides[raw_overrides.len - 1].has_rules = true
+					} else {
+						has_rules = true
 					}
-					raw_overrides[raw_overrides.len - 1].has_rules = true
 				}
 			}
 			continue
 		}
 
-		key_parts := tp.parse_dotted_key()!
+		mut key_parts := tp.parse_dotted_key()!
+		defer { unsafe { key_parts.free() } }
 		tp.skip_ws_only()
 		if tp.pos >= tp.src.len || tp.src[tp.pos] != `=` {
 			return error('VL-E003: malformed vlint.toml: expected =')
@@ -795,34 +1049,40 @@ fn parse_policy_impl(text string, strict bool) !Policy {
 		mut eff_sec := section
 		key := key_parts[key_parts.len - 1]
 		if key_parts.len > 1 {
-			if strict {
-				valid_dotted_key := key_parts.len == 2
-					&& ((section == '' && key_parts[0] in ['profile', 'paths', 'baseline', 'rules']!)
-						|| (section == 'override' && key_parts[0] == 'rules'))
-				if !valid_dotted_key {
-					full_key := key_parts.join('.')
-					return unknown_policy_key(full_key, section)
-				}
-			}
-			prefix := key_parts[..key_parts.len - 1].join('.')
-			if eff_sec == '' {
-				eff_sec = prefix
-			} else if eff_sec == 'override' && prefix == 'rules' {
-				eff_sec = 'override.rules'
-			} else {
-				mut sec_sb := strings.new_builder(eff_sec.len + 1 + prefix.len)
-				sec_sb.write_string(eff_sec)
-				sec_sb.write_u8(`.`)
-				sec_sb.write_string(prefix)
-				eff_sec = sec_sb.str()
-				unsafe { sec_sb.free() }
+			eff_sec = dotted_policy_section(section, key_parts[..key_parts.len - 1])
+			if strict && eff_sec == '?' {
+				full_key := key_parts.join('.')
+				defer { unsafe { full_key.free() } }
+				return unknown_policy_key(full_key, section)
 			}
 		}
 		if strict && !strict_policy_key_allowed(key, eff_sec) {
 			return unknown_policy_key(key, eff_sec)
 		}
 		val := tp.parse_value()!
+		mut moved := false
+		defer {
+			if !moved {
+				free_toml_value(val)
+			}
+		}
 		tp.expect_line_end()!
+
+		if category := rule_table_category(eff_sec) {
+			if eff_sec.starts_with('override.') {
+				if raw_overrides.len == 0 {
+					return error('VL-E003: [${eff_sec}] requires preceding [[override]]')
+				}
+				idx := raw_overrides.len - 1
+				raw_overrides[idx].has_rules = true
+				raw_overrides[idx].rules << raw_policy_rule(key, category, val)
+			} else {
+				has_rules = true
+				rules_raw << raw_policy_rule(key, category, val)
+			}
+			moved = val.kind == 3
+			continue
+		}
 
 		match eff_sec {
 			'' {
@@ -832,6 +1092,14 @@ fn parse_policy_impl(text string, strict bool) !Policy {
 					}
 					has_version = true
 					version = val.ival
+					if val.oversized_int != '' {
+						return unsupported_policy_version(val.oversized_int)
+					}
+					if version != 2 {
+						label := version.str()
+						defer { unsafe { label.free() } }
+						return unsupported_policy_version(label)
+					}
 				}
 			}
 			'profile' {
@@ -847,27 +1115,31 @@ fn parse_policy_impl(text string, strict bool) !Policy {
 						return error('VL-E003: [profile].v_version must be a string')
 					}
 					v_range = parse_v_version_range(val.sval)!
+					unsafe { v_version.free() }
 					v_version = val.sval
+					moved = true
 				} else if key == 'vlib_c_symbols' {
 					if val.kind != 4 {
 						return error('VL-E003: [profile].vlib_c_symbols must be an array')
 					}
+					free_toml_strings(vlib_c_symbols)
 					vlib_c_symbols = val.sarr
+					moved = true
 				} else if key == 'owned_string_slice_ctors' {
 					if val.kind != 4 {
 						return error('VL-E003: [profile].owned_string_slice_ctors must be an array')
 					}
+					free_toml_strings(owned_string_slice_ctors)
 					owned_string_slice_ctors = val.sarr
+					moved = true
 				} else if key == 'non_owning_string_sinks' {
 					if val.kind != 4 {
 						return error('VL-E003: [profile].non_owning_string_sinks must be an array')
 					}
-					non_owning_string_sinks = []string{cap: val.sarr.len}
-					for item in val.sarr {
-						if item.len > 0 {
-							non_owning_string_sinks << item
-						}
-					}
+					free_toml_strings(non_owning_string_sinks)
+					non_owning_string_sinks = val.sarr
+					remove_empty_toml_strings(mut non_owning_string_sinks)
+					moved = true
 				}
 			}
 			'paths' {
@@ -877,17 +1149,23 @@ fn parse_policy_impl(text string, strict bool) !Policy {
 						return error('VL-E003: [paths].include must be an array')
 					}
 					has_include = true
+					free_toml_strings(include_raw)
 					include_raw = val.sarr
+					moved = true
 				} else if key == 'exclude' {
 					if val.kind != 4 {
 						return error('VL-E003: [paths].exclude must be an array')
 					}
+					free_toml_strings(exclude)
 					exclude = val.sarr
+					moved = true
 				} else if key == 'build_files' {
 					if val.kind != 4 {
 						return error('VL-E003: [paths].build_files must be an array')
 					}
+					free_toml_strings(build_files)
 					build_files = val.sarr
+					moved = true
 				}
 			}
 			'baseline' {
@@ -895,15 +1173,10 @@ fn parse_policy_impl(text string, strict bool) !Policy {
 					if val.kind != 3 {
 						return error('VL-E003: [baseline].path must be a string')
 					}
+					unsafe { baseline_path.free() }
 					baseline_path = val.sval
+					moved = true
 				}
-			}
-			'rules' {
-				has_rules = true
-				if val.kind != 3 {
-					return error('VL-E002: rule severity for "${key}" must be a string')
-				}
-				rules_raw[key] = val.sval
 			}
 			'override' {
 				if raw_overrides.len > 0 {
@@ -913,26 +1186,18 @@ fn parse_policy_impl(text string, strict bool) !Policy {
 							return error('VL-E003: [[override]].glob must be a string')
 						}
 						raw_overrides[idx].has_glob = true
+						unsafe { raw_overrides[idx].glob.free() }
 						raw_overrides[idx].glob = val.sval
+						moved = true
 					} else if key == 'rules' {
 						if val.kind != 5 {
 							return error('VL-E003: [[override]].rules must be a table')
 						}
 						raw_overrides[idx].has_rules = true
-						for rk, rv in val.smap {
-							raw_overrides[idx].rules[rk] = rv
-						}
+						raw_overrides[idx].rules << val.inline_rules
+						unsafe { (&array(&val.inline_rules)).free() }
+						moved = true
 					}
-				}
-			}
-			'override.rules' {
-				if raw_overrides.len > 0 {
-					idx := raw_overrides.len - 1
-					if val.kind != 3 {
-						return error('VL-E002: override severity for "${key}" must be a string')
-					}
-					raw_overrides[idx].has_rules = true
-					raw_overrides[idx].rules[key] = val.sval
 				}
 			}
 			else {}
@@ -941,9 +1206,6 @@ fn parse_policy_impl(text string, strict bool) !Policy {
 
 	if !has_version {
 		return error('VL-E003: missing required top-level "version"')
-	}
-	if version != 1 {
-		return error('VL-E003: unsupported policy version ${version} (expected 1)')
 	}
 	if !has_profile {
 		return error('VL-E003: missing required [profile] table')
@@ -960,38 +1222,27 @@ fn parse_policy_impl(text string, strict bool) !Policy {
 	if include_raw.len == 0 {
 		return error('VL-E003: [paths].include must not be empty')
 	}
-	mut include := []string{cap: include_raw.len}
-	mut include_ok := false
-	defer {
-		if !include_ok {
-			unsafe { (&array(&include)).free() }
-		}
-	}
-	for item in include_raw {
-		if item.len > 0 {
-			include << item
-		}
-	}
-	if include.len == 0 {
+	remove_empty_toml_strings(mut include_raw)
+	if include_raw.len == 0 {
 		return error('VL-E003: [paths].include must contain at least one non-empty glob')
 	}
 	if !has_rules {
 		return error('VL-E003: missing required [rules] table')
 	}
 
-	mut rules := map[string]Severity{}
-	for rule_id, sev_str in rules_raw {
-		if !is_known_rule(rule_id) {
-			return error('VL-E002: unknown rule id "${rule_id}" in [rules]')
-		}
-		rules[rule_id] = parse_severity(sev_str)!
-	}
+	rules := parse_rule_entries(rules_raw, false)!
 
 	mut overrides := []PathOverride{cap: raw_overrides.len}
 	mut overrides_ok := false
 	defer {
 		if !overrides_ok {
-			unsafe { overrides.free() }
+			unsafe {
+				rules.free()
+				for override in overrides {
+					override.rules.free()
+				}
+				(&array(&overrides)).free()
+			}
 		}
 	}
 	for entry in raw_overrides {
@@ -1004,31 +1255,24 @@ fn parse_policy_impl(text string, strict bool) !Policy {
 		if !entry.has_rules {
 			return error('VL-E003: [[override]] entry missing required "rules" table')
 		}
-		mut ov_rules := map[string]Severity{}
-		for r_id, s_str in entry.rules {
-			if !is_known_rule(r_id) {
-				// vlint:allow(VL002): cold config error exit path
-				return error('VL-E002: unknown rule id "${r_id}" in [[override]]')
-			}
-			ov_rules[r_id] = parse_severity(s_str)!
-		}
+		ov_rules := parse_rule_entries(entry.rules, true)!
 		overrides << PathOverride{
 			glob:  entry.glob
 			rules: ov_rules
 		}
 	}
-	include_ok = true
+	policy_ok = true
 	overrides_ok = true
 
 	return Policy{
-		version:                  version
+		version:                  int(version)
 		gc_none:                  gc_none
 		v_version:                v_version
 		v_range:                  v_range
 		vlib_c_symbols:           vlib_c_symbols
 		non_owning_string_sinks:  non_owning_string_sinks
 		owned_string_slice_ctors: owned_string_slice_ctors
-		include:                  include
+		include:                  include_raw
 		exclude:                  exclude
 		build_files:              build_files
 		baseline_path:            baseline_path
@@ -1039,20 +1283,108 @@ fn parse_policy_impl(text string, strict bool) !Policy {
 
 // effective_severity resolves the severity of an applicable rule after matching [[override]] entries.
 pub fn (p Policy) effective_severity(rule_id string, file_path string) Severity {
-	if !p.rule_applies_to_version(rule_id) {
+	meta := lookup_rule(rule_id) or { return .off }
+	return p.effective_meta_severity(meta, file_path)
+}
+
+fn (p Policy) meta_applies_to_profile(meta RuleMeta) bool {
+	return (!meta.gc_none_only || p.gc_none) && p.meta_applies_to_version(meta)
+}
+
+fn (p Policy) effective_meta_severity(meta RuleMeta, file_path string) Severity {
+	if !p.meta_applies_to_profile(meta) {
 		return .off
 	}
 	// A missing base rule uses the zero value, .off. An absent override
 	// instead preserves the severity inherited from previous layers.
-	mut sev := p.rules[rule_id]
+	mut sev := p.rules[meta.id]
 	for ov in p.overrides {
 		if match_glob(ov.glob, file_path) {
-			if ov_sev := ov.rules[rule_id] {
+			if ov_sev := ov.rules[meta.id] {
 				sev = ov_sev
 			}
 		}
 	}
 	return sev
+}
+
+enum RuleNeed {
+	lowering
+	float_guards
+	comptime
+	storage
+	vlib_shadowing
+}
+
+fn (need RuleNeed) matches(meta RuleMeta) bool {
+	return match need {
+		.lowering { meta.requires_lowering }
+		.float_guards { meta.prepare.float_guards }
+		.comptime { meta.prepare.comptime_decls }
+		.storage { meta.prepare.storage_effects }
+		.vlib_shadowing { meta.prepare.vlib_shadowing }
+	}
+}
+
+fn (p Policy) any_rule_needs(need RuleNeed, for_path bool, file_path string) bool {
+	for family in rule_families {
+		for i := 0; i < family.len; i++ {
+			meta := family.at(i)
+			if !need.matches(meta) {
+				continue
+			}
+			if for_path {
+				if p.effective_meta_severity(meta, file_path) != .off {
+					return true
+				}
+			} else if p.meta_applies_to_profile(meta) {
+				if p.rules[meta.id] != .off {
+					return true
+				}
+				for ov in p.overrides {
+					if ov.rules[meta.id] != .off {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// any_rule_requires_lowering reports whether an effective rule needs lowering for file_path.
+pub fn (p Policy) any_rule_requires_lowering(file_path string) bool {
+	return p.any_rule_needs(.lowering, true, file_path)
+}
+
+// any_rule_needs_float_guards reports whether any policy layer enables float guard preparation.
+pub fn (p Policy) any_rule_needs_float_guards() bool {
+	return p.any_rule_needs(.float_guards, false, '')
+}
+
+// any_rule_needs_comptime reports whether any policy layer enables comptime preparation.
+pub fn (p Policy) any_rule_needs_comptime() bool {
+	return p.any_rule_needs(.comptime, false, '')
+}
+
+// any_rule_needs_comptime_for reports whether an effective rule needs comptime preparation.
+pub fn (p Policy) any_rule_needs_comptime_for(file_path string) bool {
+	return p.any_rule_needs(.comptime, true, file_path)
+}
+
+// any_rule_needs_storage reports whether any policy layer enables storage-effect preparation.
+pub fn (p Policy) any_rule_needs_storage() bool {
+	return p.any_rule_needs(.storage, false, '')
+}
+
+// any_rule_needs_storage_for reports whether an effective rule needs storage-effect preparation.
+pub fn (p Policy) any_rule_needs_storage_for(file_path string) bool {
+	return p.any_rule_needs(.storage, true, file_path)
+}
+
+// any_rule_needs_vlib_shadowing reports whether any policy layer enables vlib shadow preparation.
+pub fn (p Policy) any_rule_needs_vlib_shadowing() bool {
+	return p.any_rule_needs(.vlib_shadowing, false, '')
 }
 
 pub struct PathExplanation {
@@ -1115,13 +1447,18 @@ pub fn (p Policy) explain_path(rel_path string) PathExplanation {
 			}
 		}
 	}
+	ids := known_rule_ids()
+	defer { unsafe { (&array(&ids)).free() } }
 	mut effective := map[string]Severity{}
-	mut enabled := []string{cap: known_rules.len}
-	mut gated := []string{cap: known_rules.len}
-	for id in known_rules {
+	mut enabled := []string{cap: ids.len}
+	mut gated := []string{cap: ids.len}
+	for id in ids {
+		meta := lookup_rule(id) or { continue }
 		mut sev := configured[id]
-		if sev != .off {
-			if p.rule_applies_to_version(id) {
+		if meta.gc_none_only && !p.gc_none {
+			sev = .off
+		} else if sev != .off {
+			if p.meta_applies_to_version(meta) {
 				enabled << id
 			} else {
 				gated << id
@@ -1162,13 +1499,15 @@ pub fn format_path_explanation(exp PathExplanation) string {
 	out.write_string('Version-gated rules:')
 	write_explanation_list(mut out, exp.version_gated_rules)
 	out.writeln('Effective severities:')
-	for id in known_rules {
+	ids := known_rule_ids()
+	defer { unsafe { (&array(&ids)).free() } }
+	for id in ids {
 		out.write_string('  ')
 		out.write_string(id)
 		out.write_string(': ')
 		out.writeln(exp.effective_rules[id].str())
 	}
-	return out.str()
+	return copy_builder_text(mut out)
 }
 
 fn write_explanation_list(mut out strings.Builder, values []string) {
@@ -1185,10 +1524,12 @@ fn write_explanation_list(mut out strings.Builder, values []string) {
 
 // enabled_rule_ids returns sorted applicable rule IDs with severity warn or error in base rules.
 pub fn (p Policy) enabled_rule_ids() []string {
-	mut out := []string{cap: known_rules.len}
-	for id in known_rules {
-		sev := p.rules[id]
-		if sev != .off && p.rule_applies_to_version(id) {
+	ids := known_rule_ids()
+	defer { unsafe { (&array(&ids)).free() } }
+	mut out := []string{cap: ids.len}
+	for id in ids {
+		meta := lookup_rule(id) or { continue }
+		if p.rules[id] != .off && p.meta_applies_to_profile(meta) {
 			out << id
 		}
 	}

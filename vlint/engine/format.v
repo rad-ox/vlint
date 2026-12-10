@@ -111,7 +111,7 @@ fn write_sarif_rules(mut out strings.Builder, findings []config.Finding) {
 		} else if config.is_known_rule(id) {
 			meta := config.rule_meta(id) or { config.RuleMeta{} }
 			out.write_string(',"name":')
-			write_json_str(mut out, meta.name)
+			write_json_str(mut out, meta.id)
 			out.write_string(',"shortDescription":{"text":')
 			write_json_str(mut out, meta.summary)
 			out.write_string('},"help":{"text":')

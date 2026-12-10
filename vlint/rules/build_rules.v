@@ -29,14 +29,14 @@ fn flat_pos_line_col(a &flat.FlatAst, src string, pos token.Pos) (int, int) {
 	return line, col
 }
 
-// check_comptime_symmetry evaluates VL008 across all parsed V units.
+// check_comptime_symmetry checks for mismatched comptime guards across all parsed V units.
 pub fn check_comptime_symmetry(units []ParsedUnit, pol config.Policy) []config.Finding {
 	if !needs_comptime_prepare(pol) {
 		return []config.Finding{}
 	}
 	mut enabled := false
 	for unit in units {
-		if pol.effective_severity('VL008', unit.path) != .off {
+		if pol.effective_severity('build-comptime-guard-mismatch', unit.path) != .off {
 			enabled = true
 			break
 		}
@@ -187,8 +187,8 @@ pub fn (mut index ComptimeDecls) collect(a &flat.FlatAst) {
 
 // check_file_comptime resolves this file's calls against the batch declaration index.
 pub fn check_file_comptime(u ParsedUnit, pol config.Policy, decls ComptimeDecls) []config.Finding {
-	sev := pol.effective_severity('VL008', u.path)
-	if sev == .off || decls.alternatives.len == 0 {
+	sev_comptime := pol.effective_severity('build-comptime-guard-mismatch', u.path)
+	if sev_comptime == .off || decls.alternatives.len == 0 {
 		return []config.Finding{}
 	}
 	attrs := comptime_attrs(u.ast)
@@ -206,7 +206,7 @@ pub fn check_file_comptime(u ParsedUnit, pol config.Policy, decls ComptimeDecls)
 		}
 	}
 	for raw_id in u.ast.file_node_ids {
-		check_unit_calls(u, flat.NodeId(raw_id), mod, flat.NodeId(-1), sev, decls, attrs,
+		check_unit_calls(u, flat.NodeId(raw_id), mod, flat.NodeId(-1), sev_comptime, decls, attrs,
 			mut active, mut out)
 	}
 	return out
@@ -328,10 +328,11 @@ fn check_unit_calls(u ParsedUnit, id flat.NodeId, mod string, enclosing_fn flat.
 				file:        u.path
 				line:        line0 + 1
 				col:         col0 + 1
-				rule_id:     'VL008'
+				rule_id:     'build-comptime-guard-mismatch'
 				severity:    sev
 				message:     'call to comptime-guarded symbol outside matching \$if flag ? guard'
-				fingerprint: config.make_fingerprint(u.path, 'VL008', line_text)
+				fingerprint: config.make_fingerprint(u.path, 'build-comptime-guard-mismatch',
+					line_text)
 			}
 			unsafe { line_text.free() }
 		}
@@ -606,19 +607,19 @@ fn short_fn_name(name string) string {
 	return name
 }
 
-// check_build_file evaluates VL010, VL012 and VL046 on a Makefile or build script.
+// check_build_file checks for unchecked vet output and unsafe floating-point build flags.
 pub fn check_build_file(file_path string, content string, pol config.Policy) []config.Finding {
-	sev_vl010 := pol.effective_severity('VL010', file_path)
-	sev_vl012 := pol.effective_severity('VL012', file_path)
-	sev_vl046 := pol.effective_severity('VL046', file_path)
-	if sev_vl010 == .off && sev_vl012 == .off && sev_vl046 == .off {
+	sev_vet_stdout := pol.effective_severity('build-vet-stdout-unchecked', file_path)
+	sev_prod_fp := pol.effective_severity('build-prod-fp-contract-hazard', file_path)
+	sev_fast_math := pol.effective_severity('build-fast-math-fp-conflict', file_path)
+	if sev_vet_stdout == .off && sev_prod_fp == .off && sev_fast_math == .off {
 		return []config.Finding{}
 	}
 
-	flags := if sev_vl012 != .off { global_ffp_variables(content) } else { map[string]bool{} }
+	flags := if sev_prod_fp != .off { global_ffp_variables(content) } else { map[string]bool{} }
 	defer { unsafe { flags.free() } }
 	global_ffp_contract_off := flags['CFLAGS'] || flags['VFLAGS']
-	mut vars := if sev_vl046 != .off {
+	mut vars := if sev_fast_math != .off {
 		build_fast_math_variables(content)
 	} else {
 		BuildFlagVariables{}
@@ -642,36 +643,38 @@ pub fn check_build_file(file_path string, content string, pol config.Policy) []c
 		trimmed := trim_ascii_spaces(raw_line)
 
 		if trimmed.len > 0 && trimmed[0] != `#` {
-			if sev_vl010 != .off && is_v_vet_line(trimmed) && !vet_checks_stdout(trimmed) {
+			if sev_vet_stdout != .off && is_v_vet_line(trimmed) && !vet_checks_stdout(trimmed) {
 				out << config.Finding{
 					file:        file_path
 					line:        line_nr
 					col:         1
-					rule_id:     'VL010'
-					severity:    sev_vl010
+					rule_id:     'build-vet-stdout-unchecked'
+					severity:    sev_vet_stdout
 					message:     'v vet exits 0 even with notices/warnings on stderr; capture combined output and fail if non-empty'
-					fingerprint: config.make_fingerprint(file_path, 'VL010', raw_line)
+					fingerprint: config.make_fingerprint(file_path, 'build-vet-stdout-unchecked',
+						raw_line)
 				}
 			}
 		}
-		if ((sev_vl012 != .off && !global_ffp_contract_off) || sev_vl046 != .off)
+		if ((sev_prod_fp != .off && !global_ffp_contract_off) || sev_fast_math != .off)
 			&& pos > command_end {
 			command_end = build_command_end(content, pos)
 			command := trim_ascii_spaces(unsafe { content.substr_unsafe(pos, command_end) })
-			if sev_vl012 != .off && !global_ffp_contract_off && command.len > 0
+			if sev_prod_fp != .off && !global_ffp_contract_off && command.len > 0
 				&& command[0] != `#` && is_v_prod_line(command)
 				&& !recipe_has_ffp_contract_off(command, flags) {
 				out << config.Finding{
 					file:        file_path
 					line:        line_nr
 					col:         1
-					rule_id:     'VL012'
-					severity:    sev_vl012
+					rule_id:     'build-prod-fp-contract-hazard'
+					severity:    sev_prod_fp
 					message:     'v -prod build missing -ffp-contract=off to prevent cross-arch FMA drift'
-					fingerprint: config.make_fingerprint(file_path, 'VL012', raw_line)
+					fingerprint: config.make_fingerprint(file_path, 'build-prod-fp-contract-hazard',
+						raw_line)
 				}
 			}
-			if sev_vl046 != .off && command.len > 0 && command[0] != `#` {
+			if sev_fast_math != .off && command.len > 0 && command[0] != `#` {
 				if raw_line[0] != `\t` && vars.scoped.len > 0 {
 					target = build_recipe_target(command) or { target }
 				}
@@ -680,10 +683,11 @@ pub fn check_build_file(file_path string, content string, pol config.Policy) []c
 						file:        file_path
 						line:        line_nr
 						col:         1
-						rule_id:     'VL046'
-						severity:    sev_vl046
+						rule_id:     'build-fast-math-fp-conflict'
+						severity:    sev_fast_math
 						message:     'fast-math build flag (-ffast-math / -Ofast / /fp:fast) breaks IEEE-754 NaN/Inf guards (e.g. math.is_nan/is_inf); remove or isolate to a dedicated benchmark recipe'
-						fingerprint: config.make_fingerprint(file_path, 'VL046', raw_line)
+						fingerprint: config.make_fingerprint(file_path, 'build-fast-math-fp-conflict',
+							raw_line)
 					}
 				}
 			}
