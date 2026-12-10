@@ -201,7 +201,7 @@ when.gc_none = true
 when.v_version = "0.5.4"
 then.exit_code = 0
 then.ok = true
-then.enabled_rules = ["VL061", "VL062"]
+then.enabled_rules = ["VL058", "VL061", "VL062"]
 
 [decisions.v-version-policy-default]
 kind = "choice"
@@ -229,7 +229,7 @@ options.policy-table-overrides = { does = "Catalog + CompilerCaps plus optional 
 options.whole-rule-only = { does = "Gate entire rules on/off by (since, until) only, with no sub-rule compiler fusion checks.", complexity = "1/4", effort_h = 2.0, risk = "2/4", undo = "easy" }
 
 [approval]
-behavior_ref = "dr2b:0daf1aa2c9bf"
+behavior_ref = "dr2b:50a9f5a20ee2"
 assurance_ref = "dr2a:9b65d47a615f"
 by = "Lukasz Radkiewicz"
-at = 2026-12-10T00:23:09Z
+at = 2026-12-10T01:05:30Z

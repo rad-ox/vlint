@@ -183,7 +183,7 @@ fn check_vl058_return_expr(raw &MemFlatNode, recv_name string, sev config.Severi
 			for f in n.init_fields {
 				if is_direct_receiver_ref(f.expr, recv_name) {
 					mc.emit('VL058', sev, f.pos.line_nr, f.pos.col,
-						'returning a struct capturing &Container receiver heap-promotes stack containers via memdup under V 0.5.3 -gc none; capture internal pointers or metadata instead')
+						'returning a struct capturing &Container receiver risks heap escape or dangling references under -gc none; capture internal pointers or metadata instead')
 				}
 			}
 		}

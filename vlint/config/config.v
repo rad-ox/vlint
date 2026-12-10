@@ -209,7 +209,7 @@ pub:
 // rule_applies_to_version reports whether the rule supports the configured target.
 pub fn (p Policy) rule_applies_to_version(rule_id string) bool {
 	affected := rule_version_range(rule_id)
-	if rule_id in ['VL048', 'VL057', 'VL058', 'VL059', 'VL060']! {
+	if rule_id in ['VL048', 'VL057', 'VL059', 'VL060']! {
 		// Compiler-bug advisories pinned to a specific V release require an explicit pin.
 		return p.v_range == affected
 	}

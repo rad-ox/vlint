@@ -295,7 +295,7 @@ fn version_fixture_config(name string, version_value string) string {
 			'VL050 = "error"\nVL051 = "error"\nVL052 = "error"\nVL053 = "warn"\nVL054 = "error"\nVL055 = "error"\nVL056 = "error"'
 		}
 		'vl057-to-vl062' {
-			'VL057 = "error"\nVL058 = "error"\nVL059 = "warn"\nVL060 = "error"\nVL061 = "error"\nVL062 = "error"'
+			'VL057 = "error"\nVL058 = "warn"\nVL059 = "warn"\nVL060 = "error"\nVL061 = "error"\nVL062 = "error"'
 		}
 		else { return '' }
 	}
@@ -619,17 +619,23 @@ fn test_rule_catalogue_and_spans() {
 fn test_rule_catalogue_origin_metadata() {
 	issue := 'https://github.com/vlang/v/issues/33522'
 	issue_33658 := 'https://github.com/vlang/v/issues/33658'
+	issue_33697 := 'https://github.com/vlang/v/issues/33697'
+	issue_33698 := 'https://github.com/vlang/v/issues/33698'
 	for id in known_rules {
 		meta := rule_meta(id) or { panic(err) }
-		assert meta.origin == if id in ['VL020', 'VL048', 'VL057', 'VL058', 'VL059', 'VL060']! {
+		assert meta.origin == if id in ['VL020', 'VL048', 'VL057', 'VL059', 'VL060']! {
 			RuleOrigin.compiler_bug
 		} else {
 			.code_invariant
 		}
 		assert meta.upstream_issue == if id == 'VL048' {
 			issue
+		} else if id == 'VL057' {
+			issue_33697
 		} else if id == 'VL059' {
 			issue_33658
+		} else if id == 'VL060' {
+			issue_33698
 		} else {
 			''
 		}

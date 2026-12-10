@@ -198,14 +198,12 @@ const rule_catalogue = [
 		...describe_rule('VL057', 'generic-fixed-array-memdup', 'memory', 'correctness', 'high',
 			true, '0.5.3', 'A generic struct with a fixed-size array field and mut methods heap-promotes stack locals via memdup under V 0.5.3 -gc none.',
 			'Replace the fixed-size array field with explicit scalar fields or explicit heap backing storage.')
-		origin: .compiler_bug
+		origin:         .compiler_bug
+		upstream_issue: 'https://github.com/vlang/v/issues/33697'
 	},
-	RuleMeta{
-		...describe_rule('VL058', 'iterator-captures-receiver-ref', 'memory', 'correctness',
-			'high', true, '0.5.3', 'A method returning a struct literal that captures its &Container receiver heap-promotes stack containers via memdup under V 0.5.3 -gc none.',
-			'Capture the internal backing pointer and metadata fields rather than &Container.')
-		origin: .compiler_bug
-	},
+	describe_rule('VL058', 'iterator-captures-receiver-ref', 'memory', 'correctness', 'medium',
+		true, 'all', 'A method returning a struct literal that captures its &Container receiver risks heap escape or dangling references under -gc none.',
+		'Capture the internal backing pointer and metadata fields rather than &Container.'),
 	RuleMeta{
 		...describe_rule('VL059', 'narrow-result-unwrap-with-owned-locals', 'memory', 'correctness',
 			'medium', true, '0.5.3', 'Unwrapping a narrow-scalar Result (!) alongside stack-owned deferred resources can trigger V 0.5.3 memdup heap-promotion leaks.',
@@ -215,9 +213,10 @@ const rule_catalogue = [
 	},
 	RuleMeta{
 		...describe_rule('VL060', 'or-block-discard-void-codegen', 'memory', 'correctness', 'high',
-			false, '0.5.3', 'Blank-discard `_ = call() or { ... }` with a non-diverging or-block can emit invalid C under V 0.5.3 GCC combined-test builds.',
+			false, '0.5.3', 'Blank-discard `_ = call() or { ... }` with a non-diverging or-block can lower as multi-return and emit invalid C under V 0.5.3 GCC when an unrelated same-named method returns a tuple.',
 			'Rewrite as `if _ := call() {} else { ... }` or diverge from the or-block.')
-		origin: .compiler_bug
+		origin:         .compiler_bug
+		upstream_issue: 'https://github.com/vlang/v/issues/33698'
 	},
 	describe_rule('VL061', 'unchecked-vcalloc-alloc', 'memory', 'safety', 'high', true, 'all',
 		'vcalloc/vcalloc_noscan uses an unchecked size multiplication or omits a nil check under -gc none.',
@@ -393,7 +392,7 @@ pub fn policy_template(name string) !string {
 		severity := if name != 'gc-none-v053' && meta.gc_none_only {
 			'off'
 		} else if meta.id in ['VL015', 'VL018', 'VL019', 'VL021', 'VL022', 'VL023', 'VL024', 'VL025',
-			'VL026', 'VL029', 'VL030', 'VL035', 'VL036', 'VL039', 'VL048', 'VL053', 'VL059']! {
+			'VL026', 'VL029', 'VL030', 'VL035', 'VL036', 'VL039', 'VL048', 'VL053', 'VL058', 'VL059']! {
 			'warn'
 		} else {
 			'error'

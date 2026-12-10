@@ -11,7 +11,7 @@ User-visible changes, newest release first.
 - Add `VL050` (`anon-slice-arg-leak`), `VL051` (`owned-alloc-leak-on-error-return`), and `VL052` (`signed-int-add-bounds-overflow`) under memory rules, and add rollback `defer` cleanup in `cmd/vlint/main.v` and `vlint/config/config.v` plus remaining-length bounds in `vlint/rules/build_rules.v`.
 - Add `VL053` (`float-product-sign-check`), `VL054` (`unchecked-div64-hi`), and `VL055` (`local-c-header-portability-hazard` for unguarded ISA intrinsics and Win32 Vista+/Win7+ APIs unsupported by bundled `tcc`) under FFI rules.
 - Add `VL056` (`submodule-shadows-vlib`) under build rules to flag bare `vlib` imports shadowed by top-level submodule directories.
-- Add `VL057` (`generic-fixed-array-memdup`), `VL058` (`iterator-captures-receiver-ref`), `VL059` (`narrow-result-unwrap-with-owned-locals`, linking `vlang/v#33658`), `VL060` (`or-block-discard-void-codegen`), `VL061` (`unchecked-vcalloc-alloc`), and `VL062` (`unsigned-ceiling-add-overflow`) under memory rules, and recognize `destroy_error(err)` as valid `IError` disposal in `VL006`.
+- Add `VL057` (`generic-fixed-array-memdup`, `vlang/v#33697`), `VL058` (`iterator-captures-receiver-ref`), `VL059` (`narrow-result-unwrap-with-owned-locals`, `vlang/v#33658`), `VL060` (`or-block-discard-void-codegen`, `vlang/v#33698`), `VL061` (`unchecked-vcalloc-alloc`), and `VL062` (`unsigned-ceiling-add-overflow`) under memory rules, and recognize `destroy_error(err)` as valid `IError` disposal in `VL006`.
 
 ## 0.2.1 — 2026-12-08
 
