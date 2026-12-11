@@ -11,4 +11,12 @@ const ffi_portability_catalogue = [
 		origin:            .compiler_bug
 		upstream_issue:    'https://github.com/vlang/v/issues/33856'
 	},
+	RuleMeta{
+		...describe_rule('ffi-win-proto-conflict', ffi_portability_family, 'portability', 'high', false,
+			'0.5.3', 'Declaring fn C.* for Win32 <windows.h> symbols omitted from V 0.5.3 c_winapi_extern_symbols (e.g. FlushFileBuffers, GetCurrentProcessId, GetTickCount64) emits conflicting C prototypes after <windows.h> when #flag directives are present.',
+			'Reuse vlib declarations (import os, os.getpid(), etc.) or wrap the call in a C header shim instead of redeclaring the Win32 fn C.* prototype in V source.')
+		exact_version_pin: true
+		origin:            .compiler_bug
+		upstream_issue:    'https://github.com/vlang/v/issues/33872'
+	},
 ]!

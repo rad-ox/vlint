@@ -96,6 +96,27 @@ fn shadow(os Local, s string) {
 }
 '
 		}
+		'mem-posix-stat-leak_wrappers.v' {
+			'module demo
+import os
+import os as myos
+fn is_dir(s string) bool { return false }
+fn probe(p string, dst string) ! {
+	_ = os.is_dir(p)
+	_ = os.is_file(p)
+	_ = os.is_link(p)
+	_ = os.file_size(p)
+	os.mkdir_all(p)!
+	myos.rmdir_all(p)!
+	os.copy_file(p, dst)!
+	_ = is_dir(p)
+	$if windows || freestanding || syscalls {
+		_ = os.is_dir(p)
+		_ = os.is_file(p)
+	}
+}
+'
+		}
 		'mem-loop-alloc-and-mem-loop-case-alloc_fused_eq.v' {
 			'module demo
 fn work(lines []string) bool {
@@ -337,6 +358,21 @@ fn test_posix_stat_leak_respects_gc_default() {
 
 fn test_posix_stat_leak_excludes_v054() {
 	run_mem_case('mem-posix-stat-leak-excludes-v054', 'test_posix_stat_leak_excludes_v054', 0)
+}
+
+fn test_posix_stat_leak_reports_transitive_os_wrappers() {
+	run_mem_case('mem-posix-stat-leak-reports-transitive-os-wrappers-on-v053',
+		'test_posix_stat_leak_reports_transitive_os_wrappers', 1)
+	src := mem_fixture_src('mem-posix-stat-leak_wrappers.v') or { panic(err) }
+	a := parse_mem_fixture('wrappers.v', src)
+	pol := config.Policy{
+		...mem_policy(true)
+		v_version: '0.5.3'
+		v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
+	}
+	findings := check_memory_rules('wrappers.v', src, a, pol)
+	defer { free_core_results(pol, findings) }
+	assert findings.map(it.line) == [6, 7, 8, 9, 10, 11, 12]
 }
 
 fn test_append_uncapped_alloc_checks_locals_but_not_map_index_appends() {

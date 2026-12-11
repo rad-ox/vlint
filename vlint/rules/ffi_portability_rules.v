@@ -9,6 +9,16 @@ import vlint.config
 const windows_socket_macro_names = ['s_imp', 's_net', 's_host', 's_lh', 's_impno', 's_addr', 'h_addr',
 	's6_addr']!
 
+// Win32 <windows.h> API symbols omitted from V 0.5.3 c_winapi_extern_symbols
+// (vlang/v#33872). Declaring fn C.<sym>(...) in V emits conflicting C prototypes
+// after #include <windows.h> whenever a #flag directive is active.
+const windows_omitted_extern_winapi_names = ['ConnectNamedPipe', 'CreateEvent', 'CreateFileMappingW',
+	'CreateMutex', 'CreateNamedPipeW', 'CreateSemaphore', 'DisconnectNamedPipe', 'ExitProcess',
+	'FlushFileBuffers', 'FlushViewOfFile', 'GetCurrentProcessId', 'GetEnvironmentVariableW',
+	'GetFileAttributesExW', 'GetTickCount64', 'LockFileEx', 'MapViewOfFile', 'ReleaseMutex',
+	'ReleaseSemaphore', 'ReplaceFileW', 'SetEnvironmentVariableW', 'SetEvent', 'UnlockFileEx',
+	'UnmapViewOfFile', 'WideCharToMultiByte']!
+
 fn is_windows_socket_macro(name string) bool {
 	for m in windows_socket_macro_names {
 		if name == m {
@@ -16,6 +26,56 @@ fn is_windows_socket_macro(name string) bool {
 		}
 	}
 	return false
+}
+
+fn is_windows_omitted_extern_winapi(name string) bool {
+	for s in windows_omitted_extern_winapi_names {
+		if name == s {
+			return true
+		}
+	}
+	return false
+}
+
+fn emit_win_proto_conflict(file_path string, src string, ast &flat.FlatAst, sev config.Severity, pos token.Pos, mut out []config.Finding) {
+	line0, col0 := flat_pos_line_col(ast, src, pos)
+	line_text := config.line_at(src, line0 + 1)
+	defer { unsafe { line_text.free() } }
+	out << config.Finding{
+		file:        file_path
+		line:        line0 + 1
+		col:         col0 + 1
+		rule_id:     'ffi-win-proto-conflict'
+		severity:    sev
+		message:     'Win32 fn C.* symbol is omitted from V 0.5.3 c_winapi_extern_symbols (vlang/v#33872) and emits a conflicting prototype after <windows.h>; reuse vlib declarations or a C header shim'
+		fingerprint: config.make_fingerprint(file_path, 'ffi-win-proto-conflict', line_text)
+	}
+}
+
+fn walk_win_proto_conflicts(file_path string, src string, ast &flat.FlatAst, sev config.Severity, id flat.NodeId, mut out []config.Finding) {
+	if id < 0 {
+		return
+	}
+	n := ast.node(id)
+	if n.kind == .c_fn_decl {
+		if n.value.starts_with('C:') && is_windows_omitted_extern_winapi(short_fn_name(n.value)) {
+			emit_win_proto_conflict(file_path, src, ast, sev, n.pos, mut out)
+		}
+		return
+	}
+	for child in ast.children_of(n) {
+		walk_win_proto_conflicts(file_path, src, ast, sev, child, mut out)
+	}
+}
+
+fn append_win_proto_conflicts(file_path string, src string, ast &flat.FlatAst, pol config.Policy, mut out []config.Finding) {
+	sev := pol.effective_severity('ffi-win-proto-conflict', file_path)
+	if sev == .off {
+		return
+	}
+	for raw_id in ast.file_node_ids {
+		walk_win_proto_conflicts(file_path, src, ast, sev, flat.NodeId(raw_id), mut out)
+	}
 }
 
 fn emit_win_macro_conflict(file_path string, src string, ast &flat.FlatAst, sev config.Severity, pos token.Pos, mut out []config.Finding) {
@@ -140,10 +200,15 @@ fn append_win_macro_conflicts(file_path string, src string, ast &flat.FlatAst, p
 	}
 }
 
+fn append_ffi_portability_rules(file_path string, src string, ast &flat.FlatAst, pol config.Policy, mut out []config.Finding) {
+	append_win_macro_conflicts(file_path, src, ast, pol, mut out)
+	append_win_proto_conflicts(file_path, src, ast, pol, mut out)
+}
+
 // check_ffi_portability_rules evaluates the FFI portability rules on a parsed V file.
 pub fn check_ffi_portability_rules(file_path string, src string, ast &flat.FlatAst, pol config.Policy) []config.Finding {
 	mut out := []config.Finding{cap: 4}
 	unsafe { out.flags.set(.noslices) }
-	append_win_macro_conflicts(file_path, src, ast, pol, mut out)
+	append_ffi_portability_rules(file_path, src, ast, pol, mut out)
 	return out
 }

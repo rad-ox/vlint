@@ -462,7 +462,7 @@ fn collect_local_c_header_findings(root string, file_path string, src string, as
 		resolved := resolve_local_header_path(root, file_path, n.typ_text())
 		if resolved != '' {
 			defer { unsafe { resolved.free() } }
-			if os.is_file(resolved) {
+			if config.path_is_file(resolved) {
 				hdr := os.read_file(resolved) or {
 					unsafe { err.free() }
 					return

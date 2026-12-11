@@ -12,13 +12,17 @@ fn test_tasks_rules_state_is_reclaimed_between_runs() {
 			'mem-struct-ptr-eq-hazard': config.Severity.error
 			'mem-interface-box-leak':   config.Severity.error
 			'mem-io-break-hazard':      config.Severity.warn
+			'mem-vlib-log-leak':        config.Severity.error
 			'ffi-win-macro-conflict':   config.Severity.error
+			'ffi-win-proto-conflict':   config.Severity.error
 			'build-os-suffix-hazard':   config.Severity.error
 		}
 	}
 	sources := {
 		'reactor/reactor_other.c.v': 'module demo
 import io
+import log
+fn C.FlushFileBuffers(hFile voidptr) bool
 interface ReaderLike {
 mut:
 	read(mut buf []u8) !int
@@ -59,7 +63,7 @@ fn probe(a &Node, b &Node) ! {
 	for _ in 0 .. 6 {
 		report := run_on_memory(policy, sources, build, '')
 		defer { release_lifetime_findings(report.findings) }
-		assert report.findings.len == 5
+		assert report.findings.len == 7
 	}
 }
 

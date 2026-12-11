@@ -171,8 +171,19 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.mem-posix-stat-leak-reports-transitive-os-wrappers-on-v053]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-posix-stat-leak_wrappers.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["mem-posix-stat-leak"] }
+then.diagnostic_count = 7
+
 [approval]
-behavior_ref = "dr2b:abaa6ba84037"
+behavior_ref = "dr2b:acc16f52e958"
 assurance_ref = "dr2a:fd4a8caf145d"
 by = "Lukasz Radkiewicz"
-at = 2026-12-10T15:50:06Z
+at = 2026-12-11T13:15:13Z

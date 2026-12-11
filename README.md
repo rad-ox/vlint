@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5d87bf.svg)
-[![66 rules](https://img.shields.io/badge/rules-66-2ea44f.svg)](#rule-catalogue)
+[![68 rules](https://img.shields.io/badge/rules-68-2ea44f.svg)](#rule-catalogue)
 [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-rad--ox-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/rad-ox)
 
 Incremental AST and policy linter for V repositories, written in zero-dependency
@@ -388,6 +388,7 @@ rule's category or applicability.
 | `ffi-local-header-hazard` | `ffi` | `ffi_numeric` | `portability` | `high` | `vlint-rules-ffi-numeric` | `code_invariant` | - |
 | `ffi-tos-c-call-hazard` | `ffi` | `ffi` | `safety` | `critical` | `vlint-rules-ffi` | `code_invariant` | - |
 | `ffi-win-macro-conflict` | `ffi` | `ffi_portability` | `portability` | `high` | `vlint-rules-ffi-portability` | `compiler_bug` | https://github.com/vlang/v/issues/33856 |
+| `ffi-win-proto-conflict` | `ffi` | `ffi_portability` | `portability` | `high` | `vlint-rules-ffi-portability` | `compiler_bug` | https://github.com/vlang/v/issues/33872 |
 | `mem-anon-slice-arg-leak` | `memory` | `memory_kernels` | `correctness` | `high` | `vlint-rules-memory-kernels` | `code_invariant` | - |
 | `mem-append-uncapped-alloc` | `memory` | `memory_core` | `performance` | `high` | `vlint-rules-memory-core` | `code_invariant` | - |
 | `mem-arena-protocol-hazard` | `memory` | `memory_hardware` | `safety` | `critical` | `vlint-rules-memory-hardware` | `code_invariant` | - |
@@ -436,17 +437,4 @@ rule's category or applicability.
 | `mem-unsigned-add-overflow` | `memory` | `memory_collections` | `safety` | `high` | `vlint-rules-memory-collections` | `code_invariant` | - |
 | `mem-vcalloc-unchecked` | `memory` | `memory_collections` | `safety` | `high` | `vlint-rules-memory-collections` | `code_invariant` | - |
 | `mem-view-owner-free-uaf` | `memory` | `memory_hardware` | `safety` | `critical` | `vlint-rules-memory-hardware` | `code_invariant` | - |
-
-## Support and contributions
-
-- [Contributing](CONTRIBUTING.md) and [code of conduct](CODE_OF_CONDUCT.md)
-- [Support](SUPPORT.md) and [security reporting](SECURITY.md)
-- [Changelog](CHANGELOG.md)
-
-## Sponsor
-
-Support development on GitHub Sponsors: [https://github.com/sponsors/rad-ox](https://github.com/sponsors/rad-ox).
-
-## License
-
-MIT License ([`LICENSE`](LICENSE)).
+| `mem-vlib-log-leak` | `memory` | `memory_tasks` | `correctness` | `high` | `vlint-rules-memory-tasks` | `vlib_bug` | https://github.com/vlang/v/issues/33871 |

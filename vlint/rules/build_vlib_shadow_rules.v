@@ -55,7 +55,7 @@ pub fn collect_shadowed_vlib_dirs(root string) map[string]bool {
 			continue
 		}
 		sub := os.join_path(root, e)
-		is_mod := os.is_dir(sub) && dir_contains_v_source(sub)
+		is_mod := config.path_is_dir(sub) && dir_contains_v_source(sub)
 		unsafe { sub.free() }
 		if is_mod {
 			shadowed[e] = true

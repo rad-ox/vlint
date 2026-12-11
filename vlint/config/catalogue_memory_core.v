@@ -16,8 +16,8 @@ const memory_core_catalogue = [
 		'A string.to_wide() buffer is discarded or left owned on a local exit.', 'Name the buffer and free it after the last use, or transfer ownership.'),
 	RuleMeta{
 		...describe_rule('mem-posix-stat-leak', memory_core_family, 'correctness', 'medium',
-			true, '0.5.3', 'V 0.5.3 can leak the heap-promoted libc stat buffer under -gc none.',
-			'Use a verified compiler fix or a platform wrapper that keeps the libc buffer on the stack.')
+			true, '0.5.3', 'V 0.5.3 can leak the heap-promoted libc stat buffer via os.stat/os.lstat and transitive vlib/os wrappers (os.is_dir, os.is_file, os.is_link, os.file_size, os.mkdir_all, etc.) under -gc none.',
+			'Use a verified compiler fix or a platform wrapper that owns or keeps the libc stat buffer explicitly.')
 		exact_version_pin:   true
 		template_severity:   .warn
 		in_minimal_template: true

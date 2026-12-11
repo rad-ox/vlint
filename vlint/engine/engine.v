@@ -129,7 +129,7 @@ fn read_lint_input(path string) !string {
 
 fn load_baseline_text(root string, pol config.Policy, baseline_override string) string {
 	resolved_base := resolve_baseline_path(root, pol, baseline_override)
-	if resolved_base != '' && os.is_file(resolved_base) {
+	if resolved_base != '' && config.path_is_file(resolved_base) {
 		return os.read_file(resolved_base) or { '' }
 	}
 	return ''
@@ -373,7 +373,7 @@ fn run_file_inputs(root string, policy_path string, baseline_override string, ta
 				continue
 			}
 			sib_full := os.join_path(dir_disk, entry)
-			if os.is_dir(sib_full) {
+			if config.path_is_dir(sib_full) {
 				continue
 			}
 			txt := read_lint_input(sib_full) or { return unreadable_os_input(sib_full, err) }

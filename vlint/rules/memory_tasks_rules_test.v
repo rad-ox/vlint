@@ -142,6 +142,24 @@ fn drain(mut s Stream) ! {
 }
 '
 		}
+		'mem-vlib-log-leak_bad.v' {
+			'module demo
+import log
+fn probe() {
+	_ = log.get_level()
+}
+'
+		}
+		'mem-vlib-log-leak_good.v' {
+			'module demo
+import storage.log
+import os
+fn probe() {
+	_ = os.max_path_len
+	_ = log.version
+}
+'
+		}
 		else {
 			error('unknown memory_tasks fixture: ${name}')
 		}
@@ -205,6 +223,7 @@ fn run_memory_tasks_case(case_id string, test_name string, check_contains bool) 
 				'mem-struct-ptr-eq-hazard': config.Severity.error
 				'mem-interface-box-leak':   config.Severity.error
 				'mem-io-break-hazard':      config.Severity.warn
+				'mem-vlib-log-leak':        config.Severity.error
 			}
 			v_version: version
 			v_range:   range
@@ -285,4 +304,24 @@ fn test_io_break_hazard_flags_unconditional_break_and_io_cp() {
 fn test_io_break_hazard_allows_explicit_eof_check() {
 	run_memory_tasks_case('mem-io-break-hazard-allows-explicit-eof-check-and-error-propagation',
 		'test_io_break_hazard_allows_explicit_eof_check', false)
+}
+
+fn test_vlib_log_leak_flags_on_v053_gc_none() {
+	run_memory_tasks_case('mem-vlib-log-leak-flags-vlib-log-import-on-v053-gc-none',
+		'test_vlib_log_leak_flags_on_v053_gc_none', true)
+}
+
+fn test_vlib_log_leak_allows_submodule_log_import() {
+	run_memory_tasks_case('mem-vlib-log-leak-allows-submodule-log-import',
+		'test_vlib_log_leak_allows_submodule_log_import', false)
+}
+
+fn test_vlib_log_leak_excludes_default_gc() {
+	run_memory_tasks_case('mem-vlib-log-leak-excludes-default-gc',
+		'test_vlib_log_leak_excludes_default_gc', false)
+}
+
+fn test_vlib_log_leak_excludes_v054() {
+	run_memory_tasks_case('mem-vlib-log-leak-excludes-v054',
+		'test_vlib_log_leak_excludes_v054', false)
 }

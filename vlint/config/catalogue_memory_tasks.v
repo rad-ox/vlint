@@ -27,4 +27,12 @@ const memory_tasks_catalogue = [
 		origin:            .compiler_bug
 		upstream_issue:    'https://github.com/vlang/v/issues/33854'
 	},
+	RuleMeta{
+		...describe_rule('mem-vlib-log-leak', memory_tasks_family, 'correctness', 'high', true,
+			'0.5.3', 'Importing vlib log under V 0.5.3 -gc none leaks a 24-byte boxed os.File (output_stream = stderr) in log.init() and every Log/ThreadSafeLog instance because Log.free() never releases it.',
+			'Avoid importing vlib log in -gc none code (use an explicit manual-memory logger or stderr write helper) until vlib/log releases boxed output_stream.')
+		exact_version_pin: true
+		origin:            .vlib_bug
+		upstream_issue:    'https://github.com/vlang/v/issues/33871'
+	},
 ]!
