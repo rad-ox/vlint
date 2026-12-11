@@ -509,7 +509,7 @@ fn test_rule_catalogue_and_spans() {
 	scratch.push()
 	defer { scratch.pop() }
 	validate_catalogue() or { panic(err) }
-	assert rule_count() == 61
+	assert rule_count() == 66
 	metas := all_rule_meta()
 	ids := known_rule_ids()
 	assert metas.len == rule_count()
@@ -563,11 +563,18 @@ fn test_rule_catalogue_origin_metadata() {
 	issue_33658 := 'https://github.com/vlang/v/issues/33658'
 	issue_33697 := 'https://github.com/vlang/v/issues/33697'
 	issue_33698 := 'https://github.com/vlang/v/issues/33698'
+	issue_33854 := 'https://github.com/vlang/v/issues/33854'
+	issue_33855 := 'https://github.com/vlang/v/issues/33855'
+	issue_33856 := 'https://github.com/vlang/v/issues/33856'
+	issue_33857 := 'https://github.com/vlang/v/issues/33857'
 	for id in ids {
 		meta := rule_meta(id) or { panic(err) }
 		assert meta.origin == if id in ['mem-loop-defer-hazard', 'mem-posix-stat-leak',
-			'mem-generic-fixed-array-leak', 'mem-narrow-result-leak', 'mem-or-discard-codegen-bug']! {
+			'mem-generic-fixed-array-leak', 'mem-narrow-result-leak', 'mem-or-discard-codegen-bug',
+			'mem-struct-ptr-eq-hazard', 'mem-interface-box-leak', 'ffi-win-macro-conflict']! {
 			RuleOrigin.compiler_bug
+		} else if id == 'mem-io-break-hazard' {
+			RuleOrigin.vlib_bug
 		} else {
 			.code_invariant
 		}
@@ -579,6 +586,14 @@ fn test_rule_catalogue_origin_metadata() {
 			issue_33658
 		} else if id == 'mem-or-discard-codegen-bug' {
 			issue_33698
+		} else if id == 'mem-struct-ptr-eq-hazard' {
+			issue_33854
+		} else if id == 'mem-interface-box-leak' {
+			issue_33855
+		} else if id == 'ffi-win-macro-conflict' {
+			issue_33856
+		} else if id == 'mem-io-break-hazard' {
+			issue_33857
 		} else {
 			''
 		}

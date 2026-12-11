@@ -4,6 +4,11 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.3.1 — 2026-12-11
+
+- Add `mem-struct-ptr-eq-hazard` (`vlang/v#33854`), `mem-interface-box-leak` (`vlang/v#33855`), `mem-io-break-hazard` (`vlang/v#33857`), `ffi-win-macro-conflict` (`vlang/v#33856`), and `build-os-suffix-hazard` across new `memory_tasks`, `ffi_portability`, and `build_platform` rule families.
+- Replace internal `&MemFlatNode` pointer equality checks in `vlint/rules/memory_rules.v` and `vlint/rules/memory_lifetime_rules.v` with `voidptr(...)` identity comparisons to avoid V 0.5.3 deep struct copies.
+
 ## 0.3.0 — 2026-12-11
 
 - **Breaking: anti-collision rule overhaul.** Policy now requires `version = 2`

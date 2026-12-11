@@ -55,6 +55,7 @@ fn check_memory_tree(file_path string, src string, tree &MemFlatTree, pol config
 	check_hardware_rules(tree, mut mc)
 	check_kernels_memory_rules(tree, mut mc)
 	check_collections_memory_rules(tree, mut mc)
+	check_tasks_memory_rules(tree, mut mc)
 	unsafe {
 		mc.findings.flags.clear(.noslices)
 		mc.no_cap_decl_depth.free()
@@ -3612,9 +3613,9 @@ fn (mut t MemFlatTree) node_with_ident_use(id flat.NodeId, ident_use bool) &MemF
 			out.init = t.node(mem_flat_child(ids, 0))
 			out.cond = t.node(mem_flat_child(ids, 1))
 			out.inc = t.node(mem_flat_child(ids, 2))
-			out.has_init = out.init != t.empty
-			out.has_cond = out.cond != t.empty
-			out.has_inc = out.inc != t.empty
+			out.has_init = voidptr(out.init) != voidptr(t.empty)
+			out.has_cond = voidptr(out.cond) != voidptr(t.empty)
+			out.has_inc = voidptr(out.inc) != voidptr(t.empty)
 			out.is_inf = !out.has_cond
 			if ids.len > 3 { out.stmts = t.statements(ids[3..]) }
 		}
@@ -3625,11 +3626,11 @@ fn (mut t MemFlatTree) node_with_ident_use(id flat.NodeId, ident_use bool) &MemF
 			mut first := t.node_with_ident_use(mem_flat_child(ids, 0), false)
 			mut second := t.node_with_ident_use(mem_flat_child(ids, 1), false)
 			container := t.node(mem_flat_child(ids, 2))
-			val := if second == t.empty { first } else { second }
+			val := if voidptr(second) == voidptr(t.empty) { first } else { second }
 			out.left = val
 			out.val_var = val.name
 			out.vv_pos = val.pos
-			if second != t.empty {
+			if voidptr(second) != voidptr(t.empty) {
 				out.key_var = first.name
 				out.kv_pos = first.pos
 			}
@@ -3647,11 +3648,11 @@ fn (mut t MemFlatTree) node_with_ident_use(id flat.NodeId, ident_use bool) &MemF
 			}
 			t.loop_depth++
 			defer { t.loop_depth-- }
-			if first != t.empty {
+			if voidptr(first) != voidptr(t.empty) {
 				first.decl = out
 				t.bind(mut first)
 			}
-			if second != t.empty {
+			if voidptr(second) != voidptr(t.empty) {
 				second.decl = out
 				t.bind(mut second)
 			}
@@ -3823,8 +3824,8 @@ fn (mut t MemFlatTree) node_with_ident_use(id flat.NodeId, ident_use bool) &MemF
 				r.kind = .range_expr
 				r.low = t.node(mem_flat_child(ids, 1))
 				r.high = t.node(mem_flat_child(ids, 2))
-				r.has_low = r.low != t.empty
-				r.has_high = r.high != t.empty
+				r.has_low = voidptr(r.low) != voidptr(t.empty)
+				r.has_high = voidptr(r.high) != voidptr(t.empty)
 				out.index = r
 			} else {
 				out.index = t.node(mem_flat_child(ids, 1))
@@ -3835,8 +3836,8 @@ fn (mut t MemFlatTree) node_with_ident_use(id flat.NodeId, ident_use bool) &MemF
 			out.kind = .range_expr
 			out.low = t.node(mem_flat_child(ids, 0))
 			out.high = t.node(mem_flat_child(ids, 1))
-			out.has_low = out.low != t.empty
-			out.has_high = out.high != t.empty
+			out.has_low = voidptr(out.low) != voidptr(t.empty)
+			out.has_high = voidptr(out.high) != voidptr(t.empty)
 		}
 		.string_interp {
 			out.kind = .string_inter_literal
@@ -3941,7 +3942,7 @@ fn (mut t MemFlatTree) node_with_ident_use(id flat.NodeId, ident_use bool) &MemF
 			position := t.anchor_after(t.ast.node(mem_flat_child(ids, 0)).pos, fallback.pos)
 			statements := t.scoped_nodes(t.ast.children_of(fallback))
 			or_block := MemFlatOr{ kind: mode, pos: position, stmts: statements, err_used: t.has_err(mem_flat_child(ids, 1)) }
-			if inner == t.empty { return out }
+			if voidptr(inner) == voidptr(t.empty) { return out }
 			inner.or_expr = or_block
 			inner.or_block = or_block
 			if inner.kind !in [.call_expr, .ident, .index_expr, .selector_expr, .prefix_expr] {

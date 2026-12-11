@@ -2,6 +2,67 @@ module engine
 
 import vlint.config
 
+fn test_tasks_rules_state_is_reclaimed_between_runs() {
+	policy := config.Policy{
+		version:   2
+		gc_none:   true
+		v_version: '0.5.3'
+		v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
+		rules:     {
+			'mem-struct-ptr-eq-hazard': config.Severity.error
+			'mem-interface-box-leak':   config.Severity.error
+			'mem-io-break-hazard':      config.Severity.warn
+			'ffi-win-macro-conflict':   config.Severity.error
+			'build-os-suffix-hazard':   config.Severity.error
+		}
+	}
+	sources := {
+		'reactor/reactor_other.c.v': 'module demo
+import io
+interface ReaderLike {
+mut:
+	read(mut buf []u8) !int
+}
+struct Node {
+mut:
+	next &Node = unsafe { nil }
+}
+fn (mut n Node) read(mut buf []u8) !int { return 0 }
+fn take_reader(mut r ReaderLike) !int {
+	mut buf := []u8{len: 8}
+	return r.read(mut buf)
+}
+fn probe(a &Node, b &Node) ! {
+	s_imp := 1
+	_ = s_imp
+	if a.next == b {
+		return
+	}
+	mut n := Node{}
+	_ := take_reader(mut &n)!
+	mut buf := []u8{len: 8}
+	for {
+		got := n.read(mut buf) or { break }
+		if got == 0 { break }
+	}
+}
+'
+	}
+	build := map[string]string{}
+	defer {
+		unsafe {
+			policy.rules.free()
+			sources.free()
+			build.free()
+		}
+	}
+	for _ in 0 .. 6 {
+		report := run_on_memory(policy, sources, build, '')
+		defer { release_lifetime_findings(report.findings) }
+		assert report.findings.len == 5
+	}
+}
+
 fn test_collections_rule_state_is_reclaimed_between_runs() {
 	policy := config.Policy{
 		gc_none:   true
