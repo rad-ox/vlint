@@ -1,0 +1,57 @@
+name: Release
+
+'on':
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pinned commit
+        with:
+          persist-credentials: false
+
+      - name: Verify release tag
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          manifest_ver="$(sed -n "s/^[[:space:]]*version: '\(.*\)'$/\1/p" v.mod)"
+          if [[ ! "$ver" =~ ^[0-9][0-9A-Za-z.+-]*$ || "$ver" != "$manifest_ver" ]]; then
+            printf 'Release tag %s does not match v.mod version %s\n' "$GITHUB_REF_NAME" "$manifest_ver" >&2
+            exit 1
+          fi
+          printf 'VER=%s\n' "$ver" >> "$GITHUB_ENV"
+
+      - name: Install pinned V toolchain
+        run: make toolchain
+
+      - name: Build and verify release binary
+        run: |
+          make build PROD=1
+          .build/vlint --version | grep -F "vlint $VER "
+          make test-unit
+          make self-lint PROD=1
+          make lsan
+
+      - name: Package and verify checksum
+        run: |
+          make package
+          (cd .build/dist && sha256sum --strict -c SHA256SUMS)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            ".build/dist/vlint-${VER}-linux-x64.tar.gz" .build/dist/SHA256SUMS \
+            --verify-tag --title "vlint ${VER}" --generate-notes
