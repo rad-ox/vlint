@@ -4,6 +4,8 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.3.0 — 2026-12-11
+
 - **Breaking: anti-collision rule overhaul.** Policy now requires `version = 2`
   and `vlint init` emits category tables `[rules.build]`, `[rules.ffi]`, and
   `[rules.memory]`. All 61 rules in the `VL001`–`VL062` range now have
@@ -21,6 +23,7 @@ User-visible changes, newest release first.
 - Add `ffi-float-product-sign-bug`, `ffi-div64-hi-unchecked`, and `ffi-local-header-hazard` (for unguarded ISA intrinsics and Win32 Vista+/Win7+ APIs unsupported by bundled `tcc`).
 - Add `build-submodule-vlib-conflict` to flag bare `vlib` imports shadowed by top-level submodule directories.
 - Add `mem-generic-fixed-array-leak` (`vlang/v#33697`), `mem-iterator-receiver-leak`, `mem-narrow-result-leak` (`vlang/v#33658`), `mem-or-discard-codegen-bug` (`vlang/v#33698`), `mem-vcalloc-unchecked`, and `mem-unsigned-add-overflow`, and recognize `destroy_error(err)` as valid `IError` disposal in `mem-or-err-leak`.
+- Publish the verified Linux x64 archive and `SHA256SUMS` automatically from release tags.
 
 ## 0.2.1 — 2026-12-08
 
