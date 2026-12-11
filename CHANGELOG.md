@@ -4,6 +4,12 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.3.2 — 2026-12-11
+
+- Add `ffi-win-proto-conflict` (`vlang/v#33872`) in `ffi_portability` to flag `fn C.*` declarations of Win32 `<windows.h>` APIs omitted from V 0.5.3 `c_winapi_extern_symbols`.
+- Add `mem-vlib-log-leak` (`vlang/v#33871`) in `memory_tasks` to flag `import log` under V 0.5.3 `-gc none`, where `Log.free()` and `log.init()` leak the 24-byte boxed `output_stream` (`os.File`).
+- Extend `mem-posix-stat-leak` (`vlang/v#33522`) to flag transitive POSIX `vlib/os` wrappers (`os.is_dir`, `os.is_file`, `os.is_link`, `os.file_size`, `os.mkdir_all`, `os.rmdir_all`, `os.walk*`, `os.mmap_open`, etc.), and replace `vlint`'s own POSIX `os.is_file`/`os.is_dir` calls with explicitly owned `C.stat` helpers (`vlint/config/fs_probe.v`).
+
 ## 0.3.1 — 2026-12-11
 
 - Add `mem-struct-ptr-eq-hazard` (`vlang/v#33854`), `mem-interface-box-leak` (`vlang/v#33855`), `mem-io-break-hazard` (`vlang/v#33857`), `ffi-win-macro-conflict` (`vlang/v#33856`), and `build-os-suffix-hazard` across new `memory_tasks`, `ffi_portability`, and `build_platform` rule families.

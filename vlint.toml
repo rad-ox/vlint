@@ -41,6 +41,7 @@ ffi-isa-header-hazard = "error"
 ffi-local-header-hazard = "error"
 ffi-tos-c-call-hazard = "error"
 ffi-win-macro-conflict = "error"
+ffi-win-proto-conflict = "error"
 
 [rules.memory]
 mem-anon-slice-arg-leak = "error"
@@ -91,7 +92,8 @@ mem-typed-array-uaf = "error"
 mem-unsigned-add-overflow = "error"
 mem-vcalloc-unchecked = "error"
 mem-view-owner-free-uaf = "error"
+mem-vlib-log-leak = "error"
 
 [[override]]
 glob = "**/*_test.v"
-rules = { mem-anon-slice-arg-leak = "off" }
+rules = { mem-anon-slice-arg-leak = "off", mem-posix-stat-leak = "off" }

@@ -25,6 +25,13 @@ fn check_tasks_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 	ptr_eq_sev := mc.severity('mem-struct-ptr-eq-hazard')
 	iface_box_sev := mc.gc_none_severity('mem-interface-box-leak')
 	io_break_sev := mc.severity('mem-io-break-hazard')
+	vlib_log_sev := mc.gc_none_severity('mem-vlib-log-leak')
+	if ptr_eq_sev == .off && iface_box_sev == .off && io_break_sev == .off && vlib_log_sev == .off {
+		return
+	}
+	if vlib_log_sev != .off {
+		check_vlib_log_imports(tree.ast, vlib_log_sev, mut mc)
+	}
 	if ptr_eq_sev == .off && iface_box_sev == .off && io_break_sev == .off {
 		return
 	}
@@ -75,6 +82,22 @@ fn tasks_find_io_alias(ast &flat.FlatAst) string {
 		}
 	}
 	return ''
+}
+
+fn check_vlib_log_imports(ast &flat.FlatAst, sev config.Severity, mut mc MemoryChecker) {
+	if isnil(ast) || ast.file_node_ids.len == 0 {
+		return
+	}
+	for raw_id in ast.file_node_ids {
+		for id in ast.children_of(ast.node(flat.NodeId(raw_id))) {
+			n := ast.node(id)
+			if n.kind == .import_decl && n.value == 'log' {
+				line0, col0 := flat_pos_line_col(ast, mc.src, n.pos)
+				mc.emit('mem-vlib-log-leak', sev, line0, col0,
+					'importing vlib log leaks a 24-byte boxed os.File (output_stream) in log.init() and every Log instance under -gc none (vlang/v#33871)')
+			}
+		}
+	}
 }
 
 fn tasks_collect_local_interfaces(ast &flat.FlatAst, mut out []string) {

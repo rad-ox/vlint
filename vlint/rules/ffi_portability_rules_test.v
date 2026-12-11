@@ -38,6 +38,27 @@ fn probe(host_id int) int {
 }
 '
 		}
+		'ffi-win-proto-conflict_bad.v' {
+			'module demo
+$if windows {
+	#flag windows -lbcrypt
+	fn C.FlushFileBuffers(hFile voidptr) bool
+	fn C.GetCurrentProcessId() u32
+	fn C.GetTickCount64() u64
+}
+'
+		}
+		'ffi-win-proto-conflict_good.v' {
+			'module demo
+$if windows {
+	fn C.CreateFileW(lpFileName &u16, dwDesiredAccess u32, dwShareMode u32, lpSecurityAttributes voidptr, dwCreationDisposition u32, dwFlagsAndAttributes u32, hTemplateFile voidptr) voidptr
+	fn C.CloseHandle(hObject voidptr) bool
+	fn C.GetTickCount() u32
+	fn C.my_custom_helper(x i32) i32
+}
+fn flush_file_buffers() {}
+'
+		}
 		else {
 			error('unknown ffi_portability fixture: ${name}')
 		}
@@ -100,6 +121,7 @@ fn run_ffi_portability_case(case_id string, test_name string, check_contains boo
 			v_range:   range
 			rules:     {
 				'ffi-win-macro-conflict': config.Severity.error
+				'ffi-win-proto-conflict': config.Severity.error
 			}
 		}
 		findings := check_ffi_portability_rules(src_name, src, ast, pol)
@@ -153,4 +175,19 @@ fn test_win_macro_conflict_allows_clean_names_and_c_structs() {
 fn test_win_macro_conflict_excludes_v054() {
 	run_ffi_portability_case('ffi-win-macro-conflict-excludes-v054',
 		'test_win_macro_conflict_excludes_v054', false)
+}
+
+fn test_win_proto_conflict_flags_on_v053() {
+	run_ffi_portability_case('ffi-win-proto-conflict-flags-omitted-winapi-on-v053',
+		'test_win_proto_conflict_flags_on_v053', true)
+}
+
+fn test_win_proto_conflict_allows_covered_winapi_and_custom_c() {
+	run_ffi_portability_case('ffi-win-proto-conflict-allows-covered-winapi-and-custom-c',
+		'test_win_proto_conflict_allows_covered_winapi_and_custom_c', false)
+}
+
+fn test_win_proto_conflict_excludes_v054() {
+	run_ffi_portability_case('ffi-win-proto-conflict-excludes-v054',
+		'test_win_proto_conflict_excludes_v054', false)
 }

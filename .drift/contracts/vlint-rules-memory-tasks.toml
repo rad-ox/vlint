@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "vlint-rules-memory-tasks"
-intent = "Detect V 0.5.3 deep-copy &Struct pointer comparisons, -gc none concrete-to-interface memdup boxing leaks, and silent non-EOF error swallowing in .read() or-blocks or vlib io.cp/io.read_all."
+intent = "Detect V 0.5.3 deep-copy &Struct pointer comparisons, -gc none concrete-to-interface memdup boxing leaks, vlib log boxed output_stream leaks under -gc none, and silent non-EOF error swallowing in .read() or-blocks or vlib io.cp/io.read_all."
 
 [use]
 profile = "vlint-cli@1"
@@ -98,8 +98,49 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.mem-vlib-log-leak-flags-vlib-log-import-on-v053-gc-none]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-vlib-log-leak_bad.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-vlib-log-leak"] }
+then.diagnostic_count = 1
+
+[cases.mem-vlib-log-leak-allows-submodule-log-import]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-vlib-log-leak_good.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-vlib-log-leak-excludes-default-gc]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-vlib-log-leak_bad.v"
+when.gc_none = false
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-vlib-log-leak-excludes-v054]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-vlib-log-leak_bad.v"
+when.gc_none = true
+when.v_version = "0.5.4"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
 [approval]
-behavior_ref = "dr2b:30a3062de4f9"
+behavior_ref = "dr2b:1c6edad12236"
 assurance_ref = "dr2a:b99eb9ef7b8f"
 by = "Lukasz Radkiewicz"
-at = 2026-12-11T10:01:25Z
+at = 2026-12-11T13:15:13Z

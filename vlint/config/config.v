@@ -4,7 +4,7 @@ import hash.fnv1a
 import os
 import strings
 
-pub const vlint_version = '0.3.1'
+pub const vlint_version = '0.3.2'
 pub const pinned_v_version = '0.5.3'
 
 pub enum Severity {
@@ -278,7 +278,7 @@ pub fn extract_error_code(msg string) string {
 
 // load_policy reads and validates a vlint.toml file fail-closed (VL-E001 if missing).
 pub fn load_policy(path string) !Policy {
-	if path == '' || !os.is_file(path) {
+	if path == '' || !path_is_file(path) {
 		return error('VL-E001: policy file not found: ${path}')
 	}
 	text := read_policy_file(path)!

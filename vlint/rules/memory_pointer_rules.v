@@ -143,9 +143,34 @@ fn (mut mc MemoryChecker) check_pointer_mismatch(call &MemFlatNode, allocator Po
 	}
 }
 
+fn is_posix_stat_os_call(name string, argc int) bool {
+	return match name {
+		'os.stat', 'os.lstat', 'os.is_dir', 'os.is_file', 'os.is_link', 'os.file_size',
+		'os.is_executable', 'os.file_last_mod_unix', 'os.inode', 'os.rmdir_all',
+		'os.ensure_folder_is_writable' {
+			argc == 1
+		}
+		'os.mkdir_all' {
+			argc == 1 || argc == 2
+		}
+		'os.same_file', 'os.copy_file', 'os.walk', 'os.walk_dir', 'os.mmap_open' {
+			argc == 2
+		}
+		'os.cp' {
+			argc == 2 || argc == 3
+		}
+		'os.cp_all', 'os.walk_with_context', 'os.posix_set_permission_bit' {
+			argc == 3
+		}
+		else {
+			false
+		}
+	}
+}
+
 fn (mut mc MemoryChecker) check_pointer_call(call &MemFlatNode) {
 	if !mc.stat_excluded && !call.is_method && !call.has_local_callee
-		&& call.language == .v && call.args.len == 1 && call.name in ['os.stat', 'os.lstat'] {
+		&& call.language == .v && is_posix_stat_os_call(call.name, call.args.len) {
 		mc.emit('mem-posix-stat-leak', mc.gc_none_severity('mem-posix-stat-leak'), call.pos.line_nr,
 			call.pos.col,
 			'V 0.5.3 can leak the libc stat buffer under -gc none (vlang/v#33522)')
