@@ -174,6 +174,7 @@ pub fn check_ffi_rules_with_guards(file_path string, src string, ast &flat.FlatA
 	for raw_id in ast.file_node_ids {
 		fc.walk(flat.NodeId(raw_id), scope, mut vars)
 	}
+	append_win_macro_conflicts(file_path, src, ast, pol, mut fc.findings)
 	return check_pointer_pairs(file_path, src, ast, fc.severity('ffi-aligned-alloc-hazard'), fc.findings)
 }
 

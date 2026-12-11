@@ -85,15 +85,18 @@ struct RuleFamily {
 
 const rule_families = [
 	RuleFamily{build_family, unsafe { &build_catalogue[0] }, build_catalogue.len},
+	RuleFamily{build_platform_family, unsafe { &build_platform_catalogue[0] }, build_platform_catalogue.len},
 	RuleFamily{build_shadow_family, unsafe { &build_shadow_catalogue[0] }, build_shadow_catalogue.len},
 	RuleFamily{ffi_family, unsafe { &ffi_catalogue[0] }, ffi_catalogue.len},
 	RuleFamily{ffi_numeric_family, unsafe { &ffi_numeric_catalogue[0] }, ffi_numeric_catalogue.len},
+	RuleFamily{ffi_portability_family, unsafe { &ffi_portability_catalogue[0] }, ffi_portability_catalogue.len},
 	RuleFamily{memory_core_family, unsafe { &memory_core_catalogue[0] }, memory_core_catalogue.len},
 	RuleFamily{memory_alloc_family, unsafe { &memory_alloc_catalogue[0] }, memory_alloc_catalogue.len},
 	RuleFamily{memory_lifetime_family, unsafe { &memory_lifetime_catalogue[0] }, memory_lifetime_catalogue.len},
 	RuleFamily{memory_hardware_family, unsafe { &memory_hardware_catalogue[0] }, memory_hardware_catalogue.len},
 	RuleFamily{memory_kernels_family, unsafe { &memory_kernels_catalogue[0] }, memory_kernels_catalogue.len},
 	RuleFamily{memory_collections_family, unsafe { &memory_collections_catalogue[0] }, memory_collections_catalogue.len},
+	RuleFamily{memory_tasks_family, unsafe { &memory_tasks_catalogue[0] }, memory_tasks_catalogue.len},
 ]!
 
 fn (family RuleFamily) at(i int) RuleMeta {

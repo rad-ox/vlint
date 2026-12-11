@@ -865,9 +865,10 @@ fn (mut shard LintShard) lint(root string, v_sources map[string]string, prefs &p
 		hdr := rules.check_local_c_headers(root, path, src, a, pol)
 		sym := rules.check_file_comptime(rules.ParsedUnit{path, src, a}, pol, guarded)
 		shd := rules.check_vlib_shadowing_with_dirs(path, src, a, pol, shadowed_vlib)
+		plt := rules.check_os_suffix_with_sources(path, src, v_sources, pol)
 		flat.end_payload_scope(payload)
 		scratch.pop()
-		for findings in [memory, ffi, hdr, sym, shd] {
+		for findings in [memory, ffi, hdr, sym, shd, plt] {
 			for f in findings {
 				owned := retain_finding(scratch, f)
 				out << if isnil(cached.scope) { owned } else { retain_finding(cached.scope, owned) }

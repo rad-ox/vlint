@@ -433,11 +433,19 @@ fn (t &MemFlatTree) memory_raw_expr_type(raw &MemFlatNode, fuel int) MemFlatType
 				iterable := t.fully_unaliased_type(t.memory_expr_type(expr.decl.cond, fuel - 1))
 				info := t.sym(iterable)
 				if info.kind == .map {
-					return if expr.decl.left == expr { info.value_type } else { info.key_type }
+					return if voidptr(expr.decl.left) == voidptr(expr) {
+						info.value_type
+					} else {
+						info.key_type
+					}
 				}
-				return if expr.decl.left == expr { info.elem_type } else { MemFlatType('int') }
+				return if voidptr(expr.decl.left) == voidptr(expr) {
+					info.elem_type
+				} else {
+					MemFlatType('int')
+				}
 			}
-			if expr.expr != t.empty {
+			if voidptr(expr.expr) != voidptr(t.empty) {
 				return t.memory_expr_type(expr.expr, fuel - 1)
 			}
 			if b := expr.bound_var() {

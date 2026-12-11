@@ -1,0 +1,48 @@
+drift = "0.3"
+id = "vlint-rules-build-platform"
+intent = "Detect non-standard OS fallback file suffixes such as _other.c.v or _fallback.v alongside OS-specific files while allowing recognized _default.v and _default.c.v fallbacks."
+
+[use]
+profile = "vlint-cli@1"
+
+[scope]
+surface = "vlint.rules.build_platform"
+writes = ["RULE_FINDINGS#build-platform"]
+reads = ["POLICY_MODEL", "V_SOURCE"]
+indirect = "none"
+out = ["RULE_FINDINGS#build-platform"]
+
+[bind]
+code = ["vlint/rules/build_platform_rules.v"]
+
+[cases.build-os-suffix-hazard-flags-unrecognized-other-c-v-suffix]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "reactor/reactor_other.c.v"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["build-os-suffix-hazard"] }
+then.diagnostic_count = 1
+
+[cases.build-os-suffix-hazard-flags-fallback-v-with-os-sibling]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "reactor/reactor_fallback.v"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["build-os-suffix-hazard"] }
+then.diagnostic_count = 1
+
+[cases.build-os-suffix-hazard-allows-default-c-v-and-standalone-other-v]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "reactor/reactor_default.c.v"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[approval]
+behavior_ref = "dr2b:63a48bd14085"
+assurance_ref = "dr2a:05184da5bff5"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T10:01:25Z
