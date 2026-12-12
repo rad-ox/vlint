@@ -115,6 +115,7 @@ The default root is the current directory. Value-taking flags accept both
 | `--null`, `-0` | With `--files-from`, use NUL separators instead, preserving spaces, commas, and embedded newlines in path entries. Empty entries are invalid; a final separator is allowed. |
 | `--jobs <N>` | Cap lint workers at a positive integer; omit for automatic sizing. |
 | `--check-suppressions` | Report applicable inline suppressions that no longer match a diagnostic. |
+| `--fail-on-warn` | Opt-in CLI switch: exit `1` when residual warnings remain after baseline and inline suppressions, without altering diagnostic severities in `text`, `json`, `github`, or `sarif` reports. |
 | `--baseline <file.jsonl>` | Override the policy's lint baseline. |
 | `--write-baseline <file.jsonl>` | Atomically record current findings, ignoring any existing baseline. Does not replace the file if any `VL000` diagnostic is present. |
 | `--check-baseline <file.jsonl>` | Report stale baseline entries in the selected output format without writing. Returns `1` for stale entries; check for new debt separately with ordinary lint. |
@@ -157,8 +158,8 @@ to lint the index.
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Clean or warn-only lint, or successful inspection/maintenance. |
-| `1` | Error diagnostics, stale baseline entries, or zero `check-config` matches. |
+| `0` | Clean lint (or warn-only lint without `--fail-on-warn`), or successful inspection/maintenance. |
+| `1` | Error diagnostics, residual warnings under `--fail-on-warn`, stale baseline entries, or zero `check-config` matches. |
 | `2` | Operational or integrity failure: `VL-E001` policy unavailable, `VL-E002` unknown rule, `VL-E003` invalid arguments/policy/input, `VL-E004` unreadable lint input, or `VL-E005` baseline integrity or maintenance failure. |
 
 An ordinary V parse or invalid suppression diagnostic is `VL000`. Baseline

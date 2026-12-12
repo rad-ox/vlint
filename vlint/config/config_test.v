@@ -1010,6 +1010,33 @@ fn test_policy_metadata_preparation_queries() {
 	assert !empty.any_rule_needs_comptime()
 	assert !empty.any_rule_needs_storage()
 	assert !empty.any_rule_needs_vlib_shadowing()
+	assert !empty.any_rule_needs_struct_layouts()
+	layouts_p := parse_policy('version = 2
+[profile]
+gc_none = true
+v_version = "0.5.3"
+[paths]
+include = ["**/*.v"]
+[rules.memory]
+mem-generic-fixed-array-leak = "error"
+[[override]]
+glob = "src/skip/**"
+[override.rules.memory]
+mem-generic-fixed-array-leak = "off"
+') or { panic(err) }
+	assert layouts_p.any_rule_needs_struct_layouts()
+	assert layouts_p.any_rule_needs_struct_layouts_for('src/a.v')
+	assert !layouts_p.any_rule_needs_struct_layouts_for('src/skip/a.v')
+	layouts_v054 := parse_policy('version = 2
+[profile]
+gc_none = true
+v_version = "0.5.4"
+[paths]
+include = ["**/*.v"]
+[rules.memory]
+mem-generic-fixed-array-leak = "error"
+') or { panic(err) }
+	assert !layouts_v054.any_rule_needs_struct_layouts()
 }
 
 fn test_hot_catalogue_queries_allocate_nothing() {
@@ -1047,6 +1074,8 @@ mem-loop-invariant-alloc = "warn"
 	assert p.any_rule_needs_storage()
 	assert p.any_rule_needs_storage_for('src/a.v')
 	assert p.any_rule_needs_vlib_shadowing()
+	assert !p.any_rule_needs_struct_layouts()
+	assert !p.any_rule_needs_struct_layouts_for('src/a.v')
 	if _ := rule_meta('VL001') {
 		assert false
 	} else {

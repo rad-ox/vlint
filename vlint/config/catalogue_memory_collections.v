@@ -5,9 +5,10 @@ const memory_collections_family = FamilyInfo{'memory', 'memory_collections', 'vl
 const memory_collections_catalogue = [
 	RuleMeta{
 		...describe_rule('mem-generic-fixed-array-leak', memory_collections_family, 'correctness', 'high',
-			true, '0.5.3', 'A generic struct with a fixed-size array field and mut methods heap-promotes stack locals via memdup under V 0.5.3 -gc none.',
-			'Replace the fixed-size array field with explicit scalar fields or explicit heap backing storage.')
+			true, '0.5.3', 'A generic struct with a direct or transitive intra-module by-value fixed-size array field and mut methods heap-promotes stack locals via memdup under V 0.5.3 -gc none.',
+			'Replace the fixed-size array field with explicit scalar fields, pointer/slice indirection, or explicit heap backing storage.')
 		exact_version_pin: true
+		prepare:           PrepareDeps{ struct_layouts: true }
 		origin:            .compiler_bug
 		upstream_issue:    'https://github.com/vlang/v/issues/33697'
 	},

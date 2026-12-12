@@ -187,8 +187,49 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.mem-generic-fixed-array-leak-flags-transitive-value-fields-across-module-files]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-generic-fixed-array-leak_transitive_bad_module"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-generic-fixed-array-leak"] }
+then.diagnostic_count = 1
+
+[cases.mem-generic-fixed-array-leak-stops-on-ptr-slice-cycle-and-unknown-types]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-generic-fixed-array-leak_transitive_good_module"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-generic-fixed-array-leak-transitive-respects-gc-default]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-generic-fixed-array-leak_transitive_bad_module"
+when.gc_none = false
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-generic-fixed-array-leak-transitive-excludes-v054]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-generic-fixed-array-leak_transitive_bad_module"
+when.gc_none = true
+when.v_version = "0.5.4"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
 [approval]
-behavior_ref = "dr2b:b8f988f42a29"
+behavior_ref = "dr2b:6cc206213c3b"
 assurance_ref = "dr2a:a63a68346a33"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T11:29:20Z
+at = 2026-12-12T12:16:31Z

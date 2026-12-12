@@ -164,6 +164,47 @@ then.exit_code = 1
 then.ok = false
 then.diagnostic_count = { min = 1 }
 
+[cases.fail-on-warn-exits-one-on-residual-warning]
+at = ["unit"]
+when.operation = "lint-fail-on-warn"
+when.source = "warn_only.v"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.severities = { contains = ["warn"] }
+then.diagnostic_count = 1
+
+[cases.fail-on-warn-exits-zero-when-warnings-suppressed-or-baselined]
+at = ["unit"]
+when.operation = "lint-fail-on-warn"
+when.source = "suppressed_and_baselined_warn.v"
+when.baseline = "pinned-warn"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+then.suppressed_count = 1
+then.baseline_suppressed_count = 1
+
+[cases.fail-on-warn-exits-zero-on-clean-source]
+at = ["unit"]
+when.operation = "lint-fail-on-warn"
+when.source = "clean.v"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.fail-on-warn-preserves-exit-two-on-unreadable-source]
+at = ["unit"]
+writes = []
+when.operation = "lint-fail-on-warn"
+when.source = "unreadable_file"
+when.format = "json"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E004"
+
 [decisions.baseline-format]
 kind = "choice"
 ask = "Which format should store pinned legacy violations for baseline ratcheting?"
@@ -175,7 +216,7 @@ options.jsonl = { does = "One sorted JSON line per legacy finding for clean git 
 options.toml = { does = "TOML array-of-tables [[finding]] file; readable but noisier diffs on large baselines.", complexity = "1/4", effort_h = 2.0, risk = "1/4", undo = "easy" }
 
 [approval]
-behavior_ref = "dr2b:a1d777a01e1f"
+behavior_ref = "dr2b:b72739308a0e"
 assurance_ref = "dr2a:0be6378de4bc"
 by = "Lukasz Radkiewicz"
-at = 2026-12-11T10:01:25Z
+at = 2026-12-12T12:16:31Z

@@ -1293,3 +1293,151 @@ fn test_count_matched_files_uses_tree_discovery_and_existing_build_paths() {
 	os.write_file(os.join_path(root, '.build', 'pkg', 'not-discovered.v'), '') or { panic(err) }
 	assert (count_matched_files(root, pol) or { panic(err) }) == 2
 }
+
+const warn_only_loop_source = 'module demo\nfn work(xs []string) int {\n\tmut n := 0\n\tfor s in xs {\n\t\tn += s.split(",").len\n\t}\n\treturn n\n}\n'
+
+fn test_fail_on_warn_exits_one_on_residual_warning() {
+	case_id := 'fail-on-warn-exits-one-on-residual-warning'
+	res := drift_v.run_drift_case(drift_v.RunOptions{
+		contract: 'vlint-engine'
+		test:     'vlint.engine.engine_test#test_fail_on_warn_exits_one_on_residual_warning'
+		cases:    [case_id]
+		level:    'unit'
+	}, fn [case_id] (mut ctx drift_v.DriftContext) ! {
+		assert ctx.when_str(case_id, 'operation')! == 'lint-fail-on-warn'
+		assert ctx.when_str(case_id, 'format')! == 'json'
+		src_name := ctx.when_str(case_id, 'source')!
+		rep := run_on_memory_with_options(engine_policy(.warn), {
+			src_name: warn_only_loop_source
+		}, map[string]string{}, '', RunOptions{
+			fail_on_warn: true
+		})
+		// Report severities stay warn/warning across all four renderers while exit_code is 1.
+		assert format_text(rep).contains(': warn [mem-loop-alloc] ')
+		assert format_github(rep).starts_with('::warning file=')
+		assert format_sarif(rep).contains('"level":"warning"')
+		assert format_summary_text(rep).contains('(0 errors, 1 warnings)')
+		assert format_summary_json(rep).contains('"exit_code":1,"ok":false')
+		check_engine_observation(mut ctx, case_id, format_json(rep))!
+		engine_require_nonempty_contains(mut ctx, case_id, 'severities')!
+	}) or { panic(err) }
+	assert res == 'passed'
+}
+
+fn test_fail_on_warn_exits_zero_when_warnings_suppressed_or_baselined() {
+	case_id := 'fail-on-warn-exits-zero-when-warnings-suppressed-or-baselined'
+	res := drift_v.run_drift_case(drift_v.RunOptions{
+		contract: 'vlint-engine'
+		test:     'vlint.engine.engine_test#test_fail_on_warn_exits_zero_when_warnings_suppressed_or_baselined'
+		cases:    [case_id]
+		level:    'unit'
+	}, fn [case_id] (mut ctx drift_v.DriftContext) ! {
+		assert ctx.when_str(case_id, 'operation')! == 'lint-fail-on-warn'
+		assert ctx.when_str(case_id, 'baseline')! == 'pinned-warn'
+		assert ctx.when_str(case_id, 'format')! == 'json'
+		src_name := ctx.when_str(case_id, 'source')!
+		src := 'module demo\nfn work(xs []string) int {\n\tmut n := 0\n\tfor s in xs {\n\t\t// vlint:allow(mem-loop-alloc): cold path\n\t\tn += s.split(",").len\n\t\tn += s.split(";").len\n\t}\n\treturn n\n}\n'
+		pol := engine_policy(.warn)
+		initial := run_on_memory(pol, {
+			src_name: src
+		}, map[string]string{}, '')
+		assert initial.findings.len == 1 && initial.suppressed_count == 1
+		baseline := format_baseline_jsonl(initial.findings)
+		rep := run_on_memory_with_options(pol, {
+			src_name: src
+		}, map[string]string{}, baseline, RunOptions{
+			fail_on_warn: true
+		})
+		check_engine_observation(mut ctx, case_id, format_json(rep))!
+	}) or { panic(err) }
+	assert res == 'passed'
+}
+
+fn test_fail_on_warn_exits_zero_on_clean_source() {
+	case_id := 'fail-on-warn-exits-zero-on-clean-source'
+	res := drift_v.run_drift_case(drift_v.RunOptions{
+		contract: 'vlint-engine'
+		test:     'vlint.engine.engine_test#test_fail_on_warn_exits_zero_on_clean_source'
+		cases:    [case_id]
+		level:    'unit'
+	}, fn [case_id] (mut ctx drift_v.DriftContext) ! {
+		assert ctx.when_str(case_id, 'operation')! == 'lint-fail-on-warn'
+		assert ctx.when_str(case_id, 'format')! == 'json'
+		src_name := ctx.when_str(case_id, 'source')!
+		rep := run_on_memory_with_options(engine_policy(.warn), {
+			src_name: 'module demo\nfn add(a int, b int) int { return a + b }\n'
+		}, map[string]string{}, '', RunOptions{
+			fail_on_warn: true
+		})
+		check_engine_observation(mut ctx, case_id, format_json(rep))!
+	}) or { panic(err) }
+	assert res == 'passed'
+}
+
+fn test_fail_on_warn_preserves_exit_two_on_unreadable_source() {
+	case_id := 'fail-on-warn-preserves-exit-two-on-unreadable-source'
+	res := drift_v.run_drift_case(drift_v.RunOptions{
+		contract: 'vlint-engine'
+		test:     'vlint.engine.engine_test#test_fail_on_warn_preserves_exit_two_on_unreadable_source'
+		cases:    [case_id]
+		level:    'unit'
+	}, fn [case_id] (mut ctx drift_v.DriftContext) ! {
+		assert ctx.when_str(case_id, 'operation')! == 'lint-fail-on-warn'
+		assert ctx.when_str(case_id, 'format')! == 'json'
+		source := ctx.when_str(case_id, 'source')!
+		root := os.join_path(os.getwd(), '.build', 'vlint-fow-unreadable-${os.getpid()}')
+		os.mkdir_all(root)!
+		defer { os.rmdir_all(root) or { panic(err) } }
+		cfg := os.join_path(root, 'vlint.toml')
+		os.write_file(cfg, input_test_config)!
+		os.mkdir(os.join_path(root, 'Makefile'))!
+		_ = source
+		rep := run_on_dir_with_options(root, cfg, '', RunOptions{
+			fail_on_warn: true
+		})
+		obs := inject_zero_lint_report_frame(format_json(rep))
+		check_engine_observation(mut ctx, case_id, obs)!
+	}) or { panic(err) }
+	assert res == 'passed'
+}
+
+fn test_transitive_generic_fixed_array_leak_via_engine_and_files() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	root := os.join_path(os.getwd(), '.build', 'vlint-transitive-tensor-${os.getpid()}')
+	tdir := os.join_path(root, 'tensor')
+	os.mkdir_all(tdir) or { panic(err) }
+	defer { os.rmdir_all(root) or { panic(err) } }
+	cfg := os.join_path(root, 'vlint.toml')
+	os.write_file(cfg, 'version = 2\n[profile]\ngc_none = true\nv_version = "0.5.3"\n[paths]\ninclude = ["**/*.v"]\n[rules.memory]\nmem-generic-fixed-array-leak = "error"\n') or {
+		panic(err)
+	}
+	os.write_file(os.join_path(tdir, 'shape.v'), 'module tensor\npub struct Shape {\n\tdims [16]i64\n\tndim int\n}\n') or {
+		panic(err)
+	}
+	os.write_file(os.join_path(tdir, 'layout.v'), 'module tensor\npub struct TensorLayout {\n\tshp Shape\n\toff i64\n}\n') or {
+		panic(err)
+	}
+	os.write_file(os.join_path(tdir, 'tensor.v'), 'module tensor\npub struct Tensor[T] {\n\tlayout TensorLayout\n\tval    T\n}\n') or {
+		panic(err)
+	}
+	os.write_file(os.join_path(tdir, 'ops.v'), 'module tensor\npub fn (mut t Tensor[T]) set(v T) {\n\tt.val = v\n}\n') or {
+		panic(err)
+	}
+
+	dir_rep := run_on_dir(root, cfg, '')
+	assert dir_rep.exit_code == 1
+	assert dir_rep.findings.len == 1
+	assert dir_rep.findings[0].file == 'tensor/tensor.v'
+	assert dir_rep.findings[0].rule_id == 'mem-generic-fixed-array-leak'
+	assert dir_rep.findings[0].message.contains('TensorLayout -> Shape')
+
+	// --files on tensor.v loads same-directory siblings so transitive traversal still fires.
+	file_rep := run_on_files(root, cfg, '', ['tensor/tensor.v'])
+	assert file_rep.exit_code == 1
+	assert file_rep.findings.len == 1
+	assert file_rep.findings[0].file == 'tensor/tensor.v'
+	assert file_rep.findings[0].rule_id == 'mem-generic-fixed-array-leak'
+}

@@ -43,6 +43,7 @@ mut:
 	prune_baseline     string
 	max_jobs           int
 	check_suppressions bool
+	fail_on_warn       bool
 	template           string
 	out                string
 }
@@ -65,6 +66,7 @@ Options (values accept --flag=value or --flag value):
   --null, -0              Read --files-from paths delimited by NUL
   --jobs <N>               Cap lint workers at a positive integer
   --check-suppressions    Report stale inline suppressions
+  --fail-on-warn          Exit 1 if any residual warnings remain
   --baseline <path>        Override the lint baseline
   --write-baseline <path>  Atomically record current findings
   --check-baseline <path>  Report stale baseline entries without writing
@@ -169,6 +171,7 @@ fn (mut cli CliArgs) set_switch(name string) !bool {
 		'--summary' { cli.summary = true }
 		'--null', '-0' { cli.null_delimited = true }
 		'--check-suppressions' { cli.check_suppressions = true }
+		'--fail-on-warn' { cli.fail_on_warn = true }
 		else { return false }
 	}
 	return true
@@ -249,7 +252,7 @@ fn (cli CliArgs) validate() ! {
 	}
 	if cli.command !in [.lint, .help] && (baseline_modes != 0 || cli.baseline != ''
 		|| cli.files.len > 0 || cli.manifest != '' || cli.summary || cli.format != 'text'
-		|| cli.max_jobs != 0 || cli.check_suppressions) {
+		|| cli.max_jobs != 0 || cli.check_suppressions || cli.fail_on_warn) {
 		return error('VL-E003: lint options cannot be combined with this command')
 	}
 	if cli.cfg != '' && cli.command !in [.lint, .help, .check_config, .explain_path] {
@@ -459,6 +462,7 @@ fn run_lint(cli CliArgs, root string, cfg string) int {
 	opts := engine.RunOptions{
 		max_jobs:           cli.max_jobs
 		check_suppressions: cli.check_suppressions
+		fail_on_warn:       cli.fail_on_warn
 	}
 	if cli.write_baseline != '' {
 		rep := engine.run_on_dir_unbaselined_with_options(root, cfg, opts)
