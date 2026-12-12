@@ -139,8 +139,27 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.mem-result-ierror-hazard-flags-result-ierror-return]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-result-ierror-hazard_bad.v"
+when.gc_none = false
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-result-ierror-hazard"] }
+then.diagnostic_count = 1
+
+[cases.mem-result-ierror-hazard-allows-void-optional-and-total-ierror]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-result-ierror-hazard_good.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
 [approval]
-behavior_ref = "dr2b:1c6edad12236"
+behavior_ref = "dr2b:8f5cdc0a9348"
 assurance_ref = "dr2a:b99eb9ef7b8f"
 by = "Lukasz Radkiewicz"
-at = 2026-12-11T13:15:13Z
+at = 2026-12-12T11:29:21Z

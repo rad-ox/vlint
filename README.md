@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5d87bf.svg)
-[![68 rules](https://img.shields.io/badge/rules-68-2ea44f.svg)](#rule-catalogue)
+[![72 rules](https://img.shields.io/badge/rules-72-2ea44f.svg)](#rule-catalogue)
 [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-rad--ox-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/rad-ox)
 
 Incremental AST and policy linter for V repositories, written in zero-dependency
@@ -403,6 +403,7 @@ rule's category or applicability.
 | `mem-double-map-perf` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-elem-deep-free-uaf` | `memory` | `memory_lifetime` | `safety` | `critical` | `vlint-rules-memory-lifetime` | `code_invariant` | - |
 | `mem-error-return-leak` | `memory` | `memory_kernels` | `correctness` | `high` | `vlint-rules-memory-kernels` | `code_invariant` | - |
+| `mem-fixed-array-slice-leak` | `memory` | `memory_kernels` | `correctness` | `high` | `vlint-rules-memory-kernels` | `code_invariant` | - |
 | `mem-for-sorted-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-generic-fixed-array-leak` | `memory` | `memory_collections` | `correctness` | `high` | `vlint-rules-memory-collections` | `compiler_bug` | https://github.com/vlang/v/issues/33697 |
 | `mem-interface-box-leak` | `memory` | `memory_tasks` | `correctness` | `high` | `vlint-rules-memory-tasks` | `compiler_bug` | https://github.com/vlang/v/issues/33855 |
@@ -419,6 +420,7 @@ rule's category or applicability.
 | `mem-map-keys-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-map-values-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-narrow-result-leak` | `memory` | `memory_collections` | `correctness` | `medium` | `vlint-rules-memory-collections` | `compiler_bug` | https://github.com/vlang/v/issues/33658 |
+| `mem-noscan-generic-hazard` | `memory` | `memory_kernels` | `safety` | `high` | `vlint-rules-memory-kernels` | `code_invariant` | - |
 | `mem-or-discard-codegen-bug` | `memory` | `memory_collections` | `correctness` | `high` | `vlint-rules-memory-collections` | `compiler_bug` | https://github.com/vlang/v/issues/33698 |
 | `mem-or-err-leak` | `memory` | `memory_core` | `correctness` | `high` | `vlint-rules-memory-core` | `code_invariant` | - |
 | `mem-posix-stat-leak` | `memory` | `memory_core` | `correctness` | `medium` | `vlint-rules-memory-core` | `compiler_bug` | https://github.com/vlang/v/issues/33522 |
@@ -426,6 +428,7 @@ rule's category or applicability.
 | `mem-range-affix-alloc` | `memory` | `memory_alloc` | `performance` | `high` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-range-probe-alloc` | `memory` | `memory_alloc` | `performance` | `high` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-range-result-leak` | `memory` | `memory_alloc` | `correctness` | `high` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-result-ierror-hazard` | `memory` | `memory_tasks` | `correctness` | `high` | `vlint-rules-memory-tasks` | `code_invariant` | - |
 | `mem-signed-add-overflow` | `memory` | `memory_kernels` | `safety` | `high` | `vlint-rules-memory-kernels` | `code_invariant` | - |
 | `mem-slice-delete-zero-perf` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-sort-join-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
@@ -435,6 +438,7 @@ rule's category or applicability.
 | `mem-to-wide-buf-leak` | `memory` | `memory_core` | `correctness` | `high` | `vlint-rules-memory-core` | `code_invariant` | - |
 | `mem-typed-array-uaf` | `memory` | `memory_alloc` | `safety` | `critical` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-unsigned-add-overflow` | `memory` | `memory_collections` | `safety` | `high` | `vlint-rules-memory-collections` | `code_invariant` | - |
+| `mem-unsigned-mul-overflow` | `memory` | `memory_collections` | `safety` | `high` | `vlint-rules-memory-collections` | `code_invariant` | - |
 | `mem-vcalloc-unchecked` | `memory` | `memory_collections` | `safety` | `high` | `vlint-rules-memory-collections` | `code_invariant` | - |
 | `mem-view-owner-free-uaf` | `memory` | `memory_hardware` | `safety` | `critical` | `vlint-rules-memory-hardware` | `code_invariant` | - |
 | `mem-vlib-log-leak` | `memory` | `memory_tasks` | `correctness` | `high` | `vlint-rules-memory-tasks` | `vlib_bug` | https://github.com/vlang/v/issues/33871 |

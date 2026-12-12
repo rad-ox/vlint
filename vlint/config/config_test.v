@@ -509,7 +509,7 @@ fn test_rule_catalogue_and_spans() {
 	scratch.push()
 	defer { scratch.pop() }
 	validate_catalogue() or { panic(err) }
-	assert rule_count() == 68
+	assert rule_count() == 72
 	metas := all_rule_meta()
 	ids := known_rule_ids()
 	assert metas.len == rule_count()

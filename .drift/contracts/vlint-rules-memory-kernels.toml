@@ -72,8 +72,55 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.mem-fixed-array-slice-leak-flags-anonymous-fixed-slices]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-fixed-array-slice-leak_bad.v"
+when.gc_none = true
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-fixed-array-slice-leak"] }
+then.diagnostic_count = 4
+
+[cases.mem-fixed-array-slice-leak-allows-dynamic-and-named-slices]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-fixed-array-slice-leak_good.v"
+when.gc_none = true
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-fixed-array-slice-leak-respects-gc-default]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-fixed-array-slice-leak_bad.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-noscan-generic-hazard-flags-noscan-generic-allocs]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-noscan-generic-hazard_bad.v"
+when.gc_none = false
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-noscan-generic-hazard"] }
+then.diagnostic_count = 2
+
+[cases.mem-noscan-generic-hazard-allows-scanned-and-concrete-allocs]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-noscan-generic-hazard_good.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
 [approval]
-behavior_ref = "dr2b:d50d98927cf7"
+behavior_ref = "dr2b:876b8f391323"
 assurance_ref = "dr2a:a0e9eaa9eada"
 by = "Lukasz Radkiewicz"
-at = 2026-12-10T15:50:06Z
+at = 2026-12-12T11:29:20Z

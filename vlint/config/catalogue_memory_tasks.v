@@ -19,6 +19,9 @@ const memory_tasks_catalogue = [
 		origin:            .vlib_bug
 		upstream_issue:    'https://github.com/vlang/v/issues/33857'
 	},
+	describe_rule('mem-result-ierror-hazard', memory_tasks_family, 'correctness', 'high', false,
+		'all', 'A !IError function with conditional or multiple non-error() returns treats IError-typed error guards as Ok(IError) instead of Err, silently bypassing or-blocks and ! propagation.',
+		'Return ! (void Result), ?IError, or a total IError instead of !IError, or fail only via error()/! propagation.'),
 	RuleMeta{
 		...describe_rule('mem-struct-ptr-eq-hazard', memory_tasks_family, 'safety', 'critical', false,
 			'0.5.3', 'Comparing &Struct pointers with == or != lowers to a deep by-value struct dereference on V 0.5.3, risking data races and hidden copies.',

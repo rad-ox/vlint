@@ -4,6 +4,11 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.3.3 — 2026-12-12
+
+- Add `mem-fixed-array-slice-leak` and `mem-noscan-generic-hazard` in `memory_kernels`, `mem-unsigned-mul-overflow` in `memory_collections`, and `mem-result-ierror-hazard` in `memory_tasks`.
+- Extend `mem-narrow-result-leak` (`vlang/v#33658`) to recognize local variables cleaned up via direct `.destroy()` / `.close()` calls in addition to `defer` cleanup.
+
 ## 0.3.2 — 2026-12-11
 
 - Add `ffi-win-proto-conflict` (`vlang/v#33872`) in `ffi_portability` to flag `fn C.*` declarations of Win32 `<windows.h>` APIs omitted from V 0.5.3 `c_winapi_extern_symbols`.

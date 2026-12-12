@@ -160,6 +160,43 @@ fn probe() {
 }
 '
 		}
+		'mem-result-ierror-hazard_bad.v' {
+			'module demo
+fn new_err(msg string) IError {
+	return error(msg)
+}
+fn maybe_err(ok bool) !IError {
+	if !ok {
+		return new_err("invalid")
+	}
+	return new_err("payload")
+}
+'
+		}
+		'mem-result-ierror-hazard_good.v' {
+			'module demo
+fn new_err(msg string) IError {
+	return error(msg)
+}
+fn step() !int { return 1 }
+fn build_err_propagating() !IError {
+	_ = step()!
+	return new_err("payload")
+}
+fn void_res() ! {
+	return error("boom")
+}
+fn opt_err() ?IError {
+	return error("boom")
+}
+fn total_err() IError {
+	return error("boom")
+}
+fn int_res() !int {
+	return 1
+}
+'
+		}
 		else {
 			error('unknown memory_tasks fixture: ${name}')
 		}
@@ -223,6 +260,7 @@ fn run_memory_tasks_case(case_id string, test_name string, check_contains bool) 
 				'mem-struct-ptr-eq-hazard': config.Severity.error
 				'mem-interface-box-leak':   config.Severity.error
 				'mem-io-break-hazard':      config.Severity.warn
+				'mem-result-ierror-hazard': config.Severity.error
 				'mem-vlib-log-leak':        config.Severity.error
 			}
 			v_version: version
@@ -324,4 +362,14 @@ fn test_vlib_log_leak_excludes_default_gc() {
 fn test_vlib_log_leak_excludes_v054() {
 	run_memory_tasks_case('mem-vlib-log-leak-excludes-v054',
 		'test_vlib_log_leak_excludes_v054', false)
+}
+
+fn test_result_ierror_hazard_flags_result_ierror_return() {
+	run_memory_tasks_case('mem-result-ierror-hazard-flags-result-ierror-return',
+		'test_result_ierror_hazard_flags_result_ierror_return', true)
+}
+
+fn test_result_ierror_hazard_allows_void_optional_and_total_ierror() {
+	run_memory_tasks_case('mem-result-ierror-hazard-allows-void-optional-and-total-ierror',
+		'test_result_ierror_hazard_allows_void_optional_and_total_ierror', false)
 }

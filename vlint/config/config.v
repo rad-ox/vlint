@@ -4,7 +4,7 @@ import hash.fnv1a
 import os
 import strings
 
-pub const vlint_version = '0.3.2'
+pub const vlint_version = '0.3.3'
 pub const pinned_v_version = '0.5.3'
 
 pub enum Severity {

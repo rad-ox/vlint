@@ -147,8 +147,48 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.mem-narrow-result-leak-flags-direct-destroy-without-defer]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-narrow-result-leak_direct_destroy_bad.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["mem-narrow-result-leak"] }
+then.diagnostic_count = 1
+
+[cases.mem-narrow-result-leak-allows-if-guard-unwrap]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-narrow-result-leak_if_guard_good.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-unsigned-mul-overflow-flags-unsigned-ceiling-mul-overflow]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-unsigned-mul-overflow_bad.v"
+when.gc_none = false
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-unsigned-mul-overflow"] }
+then.diagnostic_count = 2
+
+[cases.mem-unsigned-mul-overflow-allows-div-ceiling-and-constant-factor]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-unsigned-mul-overflow_good.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
 [approval]
-behavior_ref = "dr2b:ad023e1d6888"
+behavior_ref = "dr2b:b8f988f42a29"
 assurance_ref = "dr2a:a63a68346a33"
 by = "Lukasz Radkiewicz"
-at = 2026-12-10T15:50:06Z
+at = 2026-12-12T11:29:20Z
