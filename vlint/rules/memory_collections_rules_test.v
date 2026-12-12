@@ -172,6 +172,45 @@ fn fits(cur u64, delta u64, max u64) bool {
 }
 '
 		}
+		'mem-narrow-result-leak_direct_destroy_bad.v' {
+			'module demo
+struct Owner {
+mut:
+	raw &u8 = unsafe { nil }
+}
+fn (mut o Owner) destroy() {}
+fn try_push_flag(v int) !bool {
+	return v > 0
+}
+fn run() ! {
+	mut h := Owner{}
+	ok := try_push_flag(1)!
+	assert ok
+	h.destroy()
+}
+'
+		}
+		'mem-narrow-result-leak_if_guard_good.v' {
+			'module demo
+struct Owner {
+mut:
+	raw &u8 = unsafe { nil }
+}
+fn (mut o Owner) destroy() {}
+fn try_push_flag(v int) !bool {
+	return v > 0
+}
+fn run() ! {
+	mut h := Owner{}
+	defer { h.destroy() }
+	if ok := try_push_flag(1) {
+		assert ok
+	} else {
+		return err
+	}
+}
+'
+		}
 		'mem-unsigned-add-overflow_good.v' {
 			'module demo
 fn fits(cur u64, delta u64, max u64) bool {
@@ -179,6 +218,32 @@ fn fits(cur u64, delta u64, max u64) bool {
 		return false
 	}
 	if cur + u64(1) > max {
+		return false
+	}
+	return true
+}
+'
+		}
+		'mem-unsigned-mul-overflow_bad.v' {
+			'module demo
+fn fits_mul(w u64, n u64, max u64) bool {
+	if w * n > max {
+		return false
+	}
+	if u64(max_int) < w * n {
+		return false
+	}
+	return true
+}
+'
+		}
+		'mem-unsigned-mul-overflow_good.v' {
+			'module demo
+fn fits_mul(w u64, n u64, max u64) bool {
+	if n != 0 && w > max / n {
+		return false
+	}
+	if w * u64(8) > max {
 		return false
 	}
 	return true
@@ -226,6 +291,7 @@ fn run_memory_collections_case(case_id string, test_name string, check_contains 
 				'mem-or-discard-codegen-bug':   config.Severity.error
 				'mem-vcalloc-unchecked':        config.Severity.error
 				'mem-unsigned-add-overflow':    config.Severity.error
+				'mem-unsigned-mul-overflow':    config.Severity.error
 			}
 			v_version: version
 			v_range:   range
@@ -357,4 +423,24 @@ fn test_unsigned_add_overflow_flags_unsigned_ceiling_add_overflow() {
 fn test_unsigned_add_overflow_allows_remaining_headroom_comparison() {
 	run_memory_collections_case('mem-unsigned-add-overflow-allows-remaining-headroom-comparison',
 		'test_unsigned_add_overflow_allows_remaining_headroom_comparison', false)
+}
+
+fn test_narrow_result_leak_flags_direct_destroy_without_defer() {
+	run_memory_collections_case('mem-narrow-result-leak-flags-direct-destroy-without-defer',
+		'test_narrow_result_leak_flags_direct_destroy_without_defer', true)
+}
+
+fn test_narrow_result_leak_allows_if_guard_unwrap() {
+	run_memory_collections_case('mem-narrow-result-leak-allows-if-guard-unwrap',
+		'test_narrow_result_leak_allows_if_guard_unwrap', false)
+}
+
+fn test_unsigned_mul_overflow_flags_unsigned_ceiling_mul_overflow() {
+	run_memory_collections_case('mem-unsigned-mul-overflow-flags-unsigned-ceiling-mul-overflow',
+		'test_unsigned_mul_overflow_flags_unsigned_ceiling_mul_overflow', true)
+}
+
+fn test_unsigned_mul_overflow_allows_div_ceiling_and_constant_factor() {
+	run_memory_collections_case('mem-unsigned-mul-overflow-allows-div-ceiling-and-constant-factor',
+		'test_unsigned_mul_overflow_allows_div_ceiling_and_constant_factor', false)
 }

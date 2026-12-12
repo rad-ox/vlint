@@ -25,12 +25,22 @@ fn check_tasks_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 	ptr_eq_sev := mc.severity('mem-struct-ptr-eq-hazard')
 	iface_box_sev := mc.gc_none_severity('mem-interface-box-leak')
 	io_break_sev := mc.severity('mem-io-break-hazard')
+	result_ierror_sev := mc.severity('mem-result-ierror-hazard')
 	vlib_log_sev := mc.gc_none_severity('mem-vlib-log-leak')
-	if ptr_eq_sev == .off && iface_box_sev == .off && io_break_sev == .off && vlib_log_sev == .off {
+	if ptr_eq_sev == .off && iface_box_sev == .off && io_break_sev == .off
+		&& result_ierror_sev == .off && vlib_log_sev == .off {
 		return
 	}
 	if vlib_log_sev != .off {
 		check_vlib_log_imports(tree.ast, vlib_log_sev, mut mc)
+	}
+	if result_ierror_sev != .off {
+		for stmt in tree.root.stmts {
+			if stmt.kind == .fn_decl && !stmt.no_body
+				&& stmt.return_type == MemFlatType('!IError') {
+				check_result_ierror_fn(stmt, result_ierror_sev, mut mc)
+			}
+		}
 	}
 	if ptr_eq_sev == .off && iface_box_sev == .off && io_break_sev == .off {
 		return
@@ -65,6 +75,68 @@ fn check_tasks_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 				check_io_break_stmts(stmt.stmts, 0, io_alias, io_break_sev, mut mc)
 			}
 		}
+	}
+}
+
+fn tasks_is_builtin_error_call(raw &MemFlatNode) bool {
+	if isnil(raw) {
+		return false
+	}
+	n := unwrap_par_expr(raw)
+	return n.kind == .call_expr && !n.is_method && n.name in ['error', 'error_with_code']!
+}
+
+struct ResultIErrorCounts {
+mut:
+	total    int
+	branched int
+}
+
+fn collect_non_builtin_ierror_returns(stmts []&MemFlatNode, in_branch bool, mut counts ResultIErrorCounts) {
+	for s in stmts {
+		collect_non_builtin_ierror_returns_node(s, in_branch, mut counts)
+	}
+}
+
+fn collect_non_builtin_ierror_returns_node(raw &MemFlatNode, in_branch bool, mut counts ResultIErrorCounts) {
+	if isnil(raw) {
+		return
+	}
+	match raw.kind {
+		.return_stmt {
+			if raw.exprs.len == 1 && !tasks_is_builtin_error_call(raw.exprs[0]) {
+				counts.total++
+				if in_branch {
+					counts.branched++
+				}
+			}
+		}
+		.expr_stmt {
+			collect_non_builtin_ierror_returns_node(raw.expr, in_branch, mut counts)
+		}
+		.if_expr {
+			for b in raw.branches {
+				collect_non_builtin_ierror_returns(b.stmts, true, mut counts)
+			}
+		}
+		.match_expr {
+			for b in raw.branches {
+				collect_non_builtin_ierror_returns(b.stmts, true, mut counts)
+			}
+		}
+		.for_stmt, .for_c_stmt, .for_in_stmt, .block, .unsafe_expr, .lock_expr {
+			collect_non_builtin_ierror_returns(raw.stmts, true, mut counts)
+		}
+		else {}
+	}
+}
+
+fn check_result_ierror_fn(fn_node &MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
+	mut counts := ResultIErrorCounts{}
+	collect_non_builtin_ierror_returns(fn_node.stmts, false, mut counts)
+	if counts.total >= 2 || counts.branched > 0 {
+		mc.emit('mem-result-ierror-hazard', sev, fn_node.pos.line_nr, fn_node.pos.col,
+			'function returning !IError has conditional/multiple non-error() returns that all lower to Ok(IError) instead of Err; return !, ?IError, or IError instead')
 	}
 }
 

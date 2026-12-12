@@ -1,5 +1,6 @@
 module rules
 
+import v.flat
 import vlint.config
 
 struct OwnedLocalAlloc {
@@ -13,15 +14,21 @@ mut:
 
 fn check_kernels_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 	anon_slice_arg_sev := mc.gc_none_severity('mem-anon-slice-arg-leak')
+	fixed_array_slice_sev := mc.gc_none_severity('mem-fixed-array-slice-leak')
+	noscan_generic_sev := mc.severity('mem-noscan-generic-hazard')
 	error_return_sev := mc.gc_none_severity('mem-error-return-leak')
 	signed_add_sev := mc.severity('mem-signed-add-overflow')
-	if anon_slice_arg_sev == .off && error_return_sev == .off && signed_add_sev == .off {
+	if anon_slice_arg_sev == .off && fixed_array_slice_sev == .off && noscan_generic_sev == .off
+		&& error_return_sev == .off && signed_add_sev == .off {
 		return
+	}
+	if noscan_generic_sev != .off {
+		check_noscan_generic_hazard(tree, noscan_generic_sev, mut mc)
 	}
 	for stmt in tree.root.stmts {
 		if stmt.kind == .fn_decl && !stmt.no_body {
-			if anon_slice_arg_sev != .off {
-				check_vl050_stmts(stmt.stmts, anon_slice_arg_sev, mut mc)
+			if anon_slice_arg_sev != .off || fixed_array_slice_sev != .off {
+				check_vl050_stmts(stmt.stmts, anon_slice_arg_sev, fixed_array_slice_sev, mut mc)
 			}
 			if error_return_sev != .off && stmt.return_type.has_option_or_result() {
 				check_vl051_block(stmt.stmts, error_return_sev, mut mc)
@@ -31,6 +38,38 @@ fn check_kernels_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 			}
 		}
 	}
+}
+
+fn is_fixed_array_expr(tree &MemFlatTree, raw &MemFlatNode, fuel int) bool {
+	if isnil(raw) || fuel <= 0 {
+		return false
+	}
+	expr := unwrap_par_expr(raw)
+	if expr.kind == .array_init {
+		return expr.is_fixed
+	}
+	if is_fixed_array_type_text(tree.memory_expr_type(expr, 8).idx()) {
+		return true
+	}
+	if expr.kind == .ident {
+		if voidptr(expr.expr) != voidptr(tree.empty) && is_fixed_array_expr(tree, expr.expr, fuel - 1) {
+			return true
+		}
+		if b := expr.bound_var() {
+			if is_fixed_array_expr(tree, b, fuel - 1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn is_fixed_array_slice_arg(tree &MemFlatTree, raw &MemFlatNode) bool {
+	expr := unwrap_par_expr(raw)
+	if expr.kind != .index_expr || isnil(expr.index) || expr.index.kind != .range_expr {
+		return false
+	}
+	return is_fixed_array_expr(tree, expr.left, 4)
 }
 
 fn is_anon_heap_slice_arg(tree &MemFlatTree, raw &MemFlatNode) bool {
@@ -57,13 +96,13 @@ fn is_vl050_exempt_callee(call &MemFlatNode) bool {
 	return false
 }
 
-fn check_vl050_stmts(stmts []&MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
+fn check_vl050_stmts(stmts []&MemFlatNode, anon_sev config.Severity, fixed_sev config.Severity, mut mc MemoryChecker) {
 	for stmt in stmts {
-		check_vl050_node(stmt, sev, mut mc)
+		check_vl050_node(stmt, anon_sev, fixed_sev, mut mc)
 	}
 }
 
-fn check_vl050_node(raw &MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
+fn check_vl050_node(raw &MemFlatNode, anon_sev config.Severity, fixed_sev config.Severity, mut mc MemoryChecker) {
 	if isnil(raw) {
 		return
 	}
@@ -72,96 +111,101 @@ fn check_vl050_node(raw &MemFlatNode, sev config.Severity, mut mc MemoryChecker)
 			if !is_vl050_exempt_callee(raw) {
 				for arg in raw.args {
 					aexpr := if !isnil(arg.expr) { arg.expr } else { arg }
-					if is_anon_heap_slice_arg(mc.tree, aexpr) {
-						mc.emit('mem-anon-slice-arg-leak', sev, aexpr.pos.line_nr, aexpr.pos.col,
+					if anon_sev != .off && is_anon_heap_slice_arg(mc.tree, aexpr) {
+						mc.emit('mem-anon-slice-arg-leak', anon_sev, aexpr.pos.line_nr,
+							aexpr.pos.col,
 							'anonymous slice literal or .bytes() argument allocates on the heap and leaks under -gc none; bind to a variable and free it')
+					} else if fixed_sev != .off && is_fixed_array_slice_arg(mc.tree, aexpr) {
+						mc.emit('mem-fixed-array-slice-leak', fixed_sev, aexpr.pos.line_nr,
+							aexpr.pos.col,
+							'slicing a fixed-size array as an anonymous call argument heap-copies via new_array_from_c_array and leaks under -gc none; bind and free or pass by value')
 					} else {
-						check_vl050_node(aexpr, sev, mut mc)
+						check_vl050_node(aexpr, anon_sev, fixed_sev, mut mc)
 					}
 				}
 			}
-			check_vl050_node(raw.left, sev, mut mc)
-			check_vl050_stmts(raw.or_block.stmts, sev, mut mc)
+			check_vl050_node(raw.left, anon_sev, fixed_sev, mut mc)
+			check_vl050_stmts(raw.or_block.stmts, anon_sev, fixed_sev, mut mc)
 		}
 		.expr_stmt, .return_stmt, .assert_stmt, .par_expr, .prefix_expr, .postfix_expr,
 		.cast_expr, .as_cast, .dump_expr, .likely, .selector_expr {
-			check_vl050_node(raw.expr, sev, mut mc)
-			check_vl050_stmts(raw.exprs, sev, mut mc)
+			check_vl050_node(raw.expr, anon_sev, fixed_sev, mut mc)
+			check_vl050_stmts(raw.exprs, anon_sev, fixed_sev, mut mc)
 		}
 		.assign_stmt {
-			check_vl050_stmts(raw.lefts, sev, mut mc)
-			check_vl050_stmts(raw.rights, sev, mut mc)
+			check_vl050_stmts(raw.lefts, anon_sev, fixed_sev, mut mc)
+			check_vl050_stmts(raw.rights, anon_sev, fixed_sev, mut mc)
 		}
 		.infix_expr {
-			check_vl050_node(raw.left, sev, mut mc)
-			check_vl050_node(raw.right, sev, mut mc)
+			check_vl050_node(raw.left, anon_sev, fixed_sev, mut mc)
+			check_vl050_node(raw.right, anon_sev, fixed_sev, mut mc)
 		}
 		.index_expr {
-			check_vl050_node(raw.left, sev, mut mc)
-			check_vl050_node(raw.index, sev, mut mc)
-			check_vl050_stmts(raw.or_expr.stmts, sev, mut mc)
+			check_vl050_node(raw.left, anon_sev, fixed_sev, mut mc)
+			check_vl050_node(raw.index, anon_sev, fixed_sev, mut mc)
+			check_vl050_stmts(raw.or_expr.stmts, anon_sev, fixed_sev, mut mc)
 		}
 		.range_expr {
-			check_vl050_node(raw.low, sev, mut mc)
-			check_vl050_node(raw.high, sev, mut mc)
+			check_vl050_node(raw.low, anon_sev, fixed_sev, mut mc)
+			check_vl050_node(raw.high, anon_sev, fixed_sev, mut mc)
 		}
 		.array_init {
-			check_vl050_stmts(raw.exprs, sev, mut mc)
-			check_vl050_node(raw.len_expr, sev, mut mc)
-			check_vl050_node(raw.cap_expr, sev, mut mc)
-			check_vl050_node(raw.init_expr, sev, mut mc)
+			check_vl050_stmts(raw.exprs, anon_sev, fixed_sev, mut mc)
+			check_vl050_node(raw.len_expr, anon_sev, fixed_sev, mut mc)
+			check_vl050_node(raw.cap_expr, anon_sev, fixed_sev, mut mc)
+			check_vl050_node(raw.init_expr, anon_sev, fixed_sev, mut mc)
 		}
 		.struct_init {
-			check_vl050_node(raw.update_expr, sev, mut mc)
+			check_vl050_node(raw.update_expr, anon_sev, fixed_sev, mut mc)
 			for f in raw.init_fields {
-				check_vl050_node(f.expr, sev, mut mc)
+				check_vl050_node(f.expr, anon_sev, fixed_sev, mut mc)
 			}
 		}
 		.map_init {
-			check_vl050_stmts(raw.keys, sev, mut mc)
-			check_vl050_stmts(raw.vals, sev, mut mc)
+			check_vl050_stmts(raw.keys, anon_sev, fixed_sev, mut mc)
+			check_vl050_stmts(raw.vals, anon_sev, fixed_sev, mut mc)
 		}
 		.if_expr {
 			for b in raw.branches {
-				check_vl050_node(b.cond, sev, mut mc)
-				check_vl050_stmts(b.stmts, sev, mut mc)
+				check_vl050_node(b.cond, anon_sev, fixed_sev, mut mc)
+				check_vl050_stmts(b.stmts, anon_sev, fixed_sev, mut mc)
 			}
 		}
 		.if_guard_expr {
-			check_vl050_node(raw.expr, sev, mut mc)
+			check_vl050_node(raw.expr, anon_sev, fixed_sev, mut mc)
 		}
 		.match_expr {
-			check_vl050_node(raw.cond, sev, mut mc)
+			check_vl050_node(raw.cond, anon_sev, fixed_sev, mut mc)
 			for b in raw.branches {
-				check_vl050_stmts(b.exprs, sev, mut mc)
-				check_vl050_stmts(b.stmts, sev, mut mc)
+				check_vl050_stmts(b.exprs, anon_sev, fixed_sev, mut mc)
+				check_vl050_stmts(b.stmts, anon_sev, fixed_sev, mut mc)
 			}
 		}
 		.for_in_stmt {
-			check_vl050_node(raw.cond, sev, mut mc)
-			check_vl050_node(raw.high, sev, mut mc)
-			check_vl050_stmts(raw.stmts, sev, mut mc)
+			check_vl050_node(raw.cond, anon_sev, fixed_sev, mut mc)
+			check_vl050_node(raw.high, anon_sev, fixed_sev, mut mc)
+			check_vl050_stmts(raw.stmts, anon_sev, fixed_sev, mut mc)
 		}
 		.for_c_stmt {
-			check_vl050_node(raw.init, sev, mut mc)
-			check_vl050_node(raw.cond, sev, mut mc)
-			check_vl050_node(raw.inc, sev, mut mc)
-			check_vl050_stmts(raw.stmts, sev, mut mc)
+			check_vl050_node(raw.init, anon_sev, fixed_sev, mut mc)
+			check_vl050_node(raw.cond, anon_sev, fixed_sev, mut mc)
+			check_vl050_node(raw.inc, anon_sev, fixed_sev, mut mc)
+			check_vl050_stmts(raw.stmts, anon_sev, fixed_sev, mut mc)
 		}
 		.for_stmt {
-			check_vl050_node(raw.cond, sev, mut mc)
-			check_vl050_stmts(raw.stmts, sev, mut mc)
+			check_vl050_node(raw.cond, anon_sev, fixed_sev, mut mc)
+			check_vl050_stmts(raw.stmts, anon_sev, fixed_sev, mut mc)
 		}
 		.block, .unsafe_expr, .defer_stmt, .lock_expr, .lambda_expr {
-			check_vl050_node(raw.expr, sev, mut mc)
-			check_vl050_stmts(raw.stmts, sev, mut mc)
+			check_vl050_node(raw.expr, anon_sev, fixed_sev, mut mc)
+			check_vl050_stmts(raw.stmts, anon_sev, fixed_sev, mut mc)
 		}
 		.or_expr {
-			check_vl050_node(raw.expr, sev, mut mc)
-			check_vl050_stmts(raw.stmts, sev, mut mc)
+			check_vl050_node(raw.expr, anon_sev, fixed_sev, mut mc)
+			check_vl050_stmts(raw.stmts, anon_sev, fixed_sev, mut mc)
 		}
 		.string_inter_literal {
-			check_vl050_stmts(raw.exprs, sev, mut mc)
+			check_vl050_stmts(raw.exprs, anon_sev, fixed_sev, mut mc)
 		}
 		else {}
 	}
@@ -485,5 +529,121 @@ fn check_vl052_node(raw &MemFlatNode, sev config.Severity, mut mc MemoryChecker)
 			check_vl052_stmts(raw.stmts, sev, mut mc)
 		}
 		else {}
+	}
+}
+
+fn is_ident_byte(b u8) bool {
+	return (b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`) || (b >= `0` && b <= `9`) || b == `_`
+}
+
+fn type_text_contains_generic_param(text string, gparams []string) bool {
+	if text == '' || gparams.len == 0 {
+		return false
+	}
+	mut i := 0
+	for i < text.len {
+		if !is_ident_byte(text[i]) {
+			i++
+			continue
+		}
+		start := i
+		for i < text.len && is_ident_byte(text[i]) {
+			i++
+		}
+		tok := unsafe { text.substr_unsafe(start, i) }
+		if tok in gparams {
+			return true
+		}
+	}
+	return false
+}
+
+fn flat_subtree_has_generic_sizeof(ast &flat.FlatAst, id flat.NodeId, gparams []string) bool {
+	n := ast.node(id)
+	if n.kind == .sizeof_expr {
+		if type_text_contains_generic_param(n.value_text(), gparams)
+			|| type_text_contains_generic_param(n.typ_text(), gparams) {
+			return true
+		}
+		for cid in ast.children_of(n) {
+			cn := ast.node(cid)
+			if type_text_contains_generic_param(cn.value_text(), gparams)
+				|| type_text_contains_generic_param(cn.typ_text(), gparams) {
+				return true
+			}
+			if flat_subtree_has_generic_sizeof(ast, cid, gparams) {
+				return true
+			}
+		}
+		return false
+	}
+	for cid in ast.children_of(n) {
+		if flat_subtree_has_generic_sizeof(ast, cid, gparams) {
+			return true
+		}
+	}
+	return false
+}
+
+fn flat_is_generic_ptr_cast(n &flat.Node, gparams []string) bool {
+	if n.kind !in [.cast_expr, .as_expr] {
+		return false
+	}
+	t1 := n.typ_text()
+	t2 := n.value_text()
+	return (t1.starts_with('&') && type_text_contains_generic_param(t1, gparams))
+		|| (t2.starts_with('&') && type_text_contains_generic_param(t2, gparams))
+}
+
+fn check_noscan_generic_node(tree &MemFlatTree, id flat.NodeId, gparams []string, in_generic_ptr_cast bool, sev config.Severity, mut mc MemoryChecker) {
+	ast := tree.ast
+	n := ast.node(id)
+	if n.kind == .call && n.children_count >= 1 {
+		callee := ast.child_node(n, 0)
+		if callee.kind == .ident && callee.value in ['malloc_noscan', 'vcalloc_noscan']! {
+			mut has_generic_sizeof := false
+			children := ast.children_of(n)
+			for i := 1; i < children.len; i++ {
+				if flat_subtree_has_generic_sizeof(ast, children[i], gparams) {
+					has_generic_sizeof = true
+					break
+				}
+			}
+			if has_generic_sizeof || in_generic_ptr_cast {
+				pos := tree.source_pos(n.pos)
+				mc.emit('mem-noscan-generic-hazard', sev, pos.line_nr, pos.col,
+					'allocating generic type with ${callee.value} hides heap pointers from Boehm GC; use GC-scanned malloc or vcalloc')
+			}
+		}
+	}
+	next_cast := if flat_is_generic_ptr_cast(n, gparams) {
+		true
+	} else if n.kind in [.paren, .block] {
+		in_generic_ptr_cast
+	} else {
+		false
+	}
+	for cid in ast.children_of(n) {
+		check_noscan_generic_node(tree, cid, gparams, next_cast, sev, mut mc)
+	}
+}
+
+fn check_noscan_generic_hazard(tree &MemFlatTree, sev config.Severity, mut mc MemoryChecker) {
+	if isnil(tree.ast) || tree.ast.file_node_ids.len == 0 {
+		return
+	}
+	root := tree.ast.node(flat.NodeId(tree.ast.file_node_ids.last()))
+	for id in tree.ast.children_of(root) {
+		n := tree.ast.node(id)
+		if n.kind != .fn_decl {
+			continue
+		}
+		gparams := n.generic_params()
+		if gparams.len == 0 {
+			continue
+		}
+		for cid in tree.ast.children_of(n) {
+			check_noscan_generic_node(tree, cid, gparams, false, sev, mut mc)
+		}
 	}
 }

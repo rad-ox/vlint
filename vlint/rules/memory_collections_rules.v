@@ -10,8 +10,10 @@ fn check_collections_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 	or_discard_sev := mc.severity('mem-or-discard-codegen-bug')
 	vcalloc_sev := mc.gc_none_severity('mem-vcalloc-unchecked')
 	unsigned_add_sev := mc.severity('mem-unsigned-add-overflow')
+	unsigned_mul_sev := mc.severity('mem-unsigned-mul-overflow')
 	if generic_fixed_array_sev == .off && iterator_receiver_sev == .off && narrow_result_sev == .off
-		&& or_discard_sev == .off && vcalloc_sev == .off && unsigned_add_sev == .off {
+		&& or_discard_sev == .off && vcalloc_sev == .off && unsigned_add_sev == .off
+		&& unsigned_mul_sev == .off {
 		return
 	}
 	if generic_fixed_array_sev != .off {
@@ -38,6 +40,9 @@ fn check_collections_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 			}
 			if unsigned_add_sev != .off {
 				check_vl062_stmts(stmt.stmts, unsigned_add_sev, mut mc)
+			}
+			if unsigned_mul_sev != .off {
+				check_unsigned_mul_stmts(stmt.stmts, unsigned_mul_sev, mut mc)
 			}
 		}
 	}
@@ -251,9 +256,84 @@ fn collect_narrow_result_fns(stmts []&MemFlatNode, mut narrow map[string]bool) {
 	}
 }
 
-fn node_has_deferred_destroy_or_close(stmts []&MemFlatNode) bool {
+fn collect_local_decl_names(stmts []&MemFlatNode, mut locals map[string]bool) {
+	for stmt in stmts {
+		if isnil(stmt) {
+			continue
+		}
+		match stmt.kind {
+			.assign_stmt {
+				if stmt.op == .decl_assign {
+					for l in stmt.lefts {
+						u := unwrap_par_expr(l)
+						if u.kind == .ident && u.name != '' && u.name != '_' {
+							locals[u.name] = true
+						}
+					}
+				}
+			}
+			.if_expr {
+				for b in stmt.branches {
+					collect_local_decl_names(b.stmts, mut locals)
+				}
+			}
+			.match_expr {
+				for b in stmt.branches {
+					collect_local_decl_names(b.stmts, mut locals)
+				}
+			}
+			.for_stmt, .for_c_stmt, .for_in_stmt, .block, .unsafe_expr, .lock_expr {
+				collect_local_decl_names(stmt.stmts, mut locals)
+			}
+			else {}
+		}
+	}
+}
+
+fn node_calls_local_destroy_or_close(raw &MemFlatNode, locals map[string]bool) bool {
+	if isnil(raw) {
+		return false
+	}
+	if raw.kind == .call_expr && raw.is_method && raw.name in ['destroy', 'close']! {
+		recv := unwrap_par_expr(raw.left)
+		if recv.kind == .ident && locals[recv.name] {
+			return true
+		}
+	}
+	if node_calls_local_destroy_or_close(raw.expr, locals)
+		|| node_calls_local_destroy_or_close(raw.left, locals)
+		|| node_calls_local_destroy_or_close(raw.right, locals) {
+		return true
+	}
+	for s in raw.stmts {
+		if node_calls_local_destroy_or_close(s, locals) {
+			return true
+		}
+	}
+	for b in raw.branches {
+		for s in b.stmts {
+			if node_calls_local_destroy_or_close(s, locals) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn fn_has_owned_destroy_or_close(stmts []&MemFlatNode) bool {
 	for stmt in stmts {
 		if stmt.kind == .defer_stmt && defer_calls_destroy_or_close(stmt) {
+			return true
+		}
+	}
+	mut locals := map[string]bool{}
+	defer { unsafe { locals.free() } }
+	collect_local_decl_names(stmts, mut locals)
+	if locals.len == 0 {
+		return false
+	}
+	for stmt in stmts {
+		if node_calls_local_destroy_or_close(stmt, locals) {
 			return true
 		}
 	}
@@ -290,7 +370,7 @@ fn check_vl059_fn(fn_node &MemFlatNode, narrow map[string]bool, sev config.Sever
 	if !fn_node.return_type.has_option_or_result() {
 		return
 	}
-	if !node_has_deferred_destroy_or_close(fn_node.stmts) {
+	if !fn_has_owned_destroy_or_close(fn_node.stmts) {
 		return
 	}
 	check_vl059_stmts(fn_node.stmts, narrow, sev, mut mc)
@@ -741,6 +821,97 @@ fn check_vl062_node(raw &MemFlatNode, sev config.Severity, mut mc MemoryChecker)
 		.match_expr {
 			for b in raw.branches {
 				check_vl062_stmts(b.stmts, sev, mut mc)
+			}
+		}
+		else {}
+	}
+}
+
+// mem-unsigned-mul-overflow: multiplying two non-constant unsigned integers inside a ceiling comparison
+// (`a * b > max`, `a * b >= max`, `max < a * b`, `max <= a * b` can wrap around before comparison).
+fn is_unsigned_expr(tree &MemFlatTree, raw &MemFlatNode) bool {
+	if isnil(raw) {
+		return false
+	}
+	n := unwrap_par_expr(raw)
+	if n.kind == .call_expr && !n.is_method && n.name in ['u8', 'u16', 'u32', 'u64', 'usize']!
+		&& n.args.len == 1 {
+		return true
+	}
+	if n.kind == .cast_expr && string(n.typ) in ['u8', 'u16', 'u32', 'u64', 'usize']! {
+		return true
+	}
+	typ := tree.memory_expr_type(n, 8).idx()
+	return typ in ['u8', 'u16', 'u32', 'u64', 'usize']!
+}
+
+fn is_unsigned_dynamic_mul(tree &MemFlatTree, raw &MemFlatNode) bool {
+	if isnil(raw) {
+		return false
+	}
+	n := unwrap_par_expr(raw)
+	if n.kind != .infix_expr || n.op != .mul {
+		return false
+	}
+	return is_unsigned_non_const_expr(tree, n.left) && is_unsigned_non_const_expr(tree, n.right)
+}
+
+fn check_unsigned_mul_cond(raw &MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
+	if isnil(raw) {
+		return
+	}
+	n := unwrap_par_expr(raw)
+	if n.kind == .infix_expr {
+		if n.op in [.and, .logical_or] {
+			check_unsigned_mul_cond(n.left, sev, mut mc)
+			check_unsigned_mul_cond(n.right, sev, mut mc)
+			return
+		}
+		if (n.op in [.gt, .ge] && is_unsigned_dynamic_mul(mc.tree, n.left)
+			&& is_unsigned_expr(mc.tree, n.right))
+			|| (n.op in [.lt, .le] && is_unsigned_expr(mc.tree, n.left)
+				&& is_unsigned_dynamic_mul(mc.tree, n.right)) {
+			mc.emit('mem-unsigned-mul-overflow', sev, n.pos.line_nr, n.pos.col,
+				'unsigned multiplication in ceiling comparison (a * b > max) can wrap around; validate b != 0 and compare against ceiling division (a > max / b) or use checked_mul_u64')
+		}
+	}
+}
+
+fn check_unsigned_mul_stmts(stmts []&MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
+	for stmt in stmts {
+		check_unsigned_mul_node(stmt, sev, mut mc)
+	}
+}
+
+fn check_unsigned_mul_node(raw &MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
+	if isnil(raw) {
+		return
+	}
+	match raw.kind {
+		.expr_stmt, .return_stmt, .par_expr, .assert_stmt {
+			check_unsigned_mul_node(raw.expr, sev, mut mc)
+			check_unsigned_mul_stmts(raw.exprs, sev, mut mc)
+		}
+		.assign_stmt {
+			check_unsigned_mul_stmts(raw.rights, sev, mut mc)
+		}
+		.if_expr {
+			for b in raw.branches {
+				check_unsigned_mul_cond(b.cond, sev, mut mc)
+				check_unsigned_mul_stmts(b.stmts, sev, mut mc)
+			}
+		}
+		.for_stmt, .for_c_stmt {
+			check_unsigned_mul_cond(raw.cond, sev, mut mc)
+			check_unsigned_mul_stmts(raw.stmts, sev, mut mc)
+		}
+		.for_in_stmt, .block, .unsafe_expr, .defer_stmt, .lock_expr, .lambda_expr {
+			check_unsigned_mul_node(raw.expr, sev, mut mc)
+			check_unsigned_mul_stmts(raw.stmts, sev, mut mc)
+		}
+		.match_expr {
+			for b in raw.branches {
+				check_unsigned_mul_stmts(b.stmts, sev, mut mc)
 			}
 		}
 		else {}

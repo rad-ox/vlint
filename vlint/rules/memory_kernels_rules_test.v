@@ -92,6 +92,60 @@ fn scan(buf []u8) int {
 }
 '
 		}
+		'mem-fixed-array-slice-leak_bad.v' {
+			'module demo
+struct Holder {
+	buf [4]u8
+}
+fn sink(xs []u8) int { return xs.len }
+fn probe(param [4]u8, h Holder) {
+	arr := [u8(1), 2, 3]!
+	_ = sink(arr[..])
+	_ = sink([u8(4), 5]![..])
+	_ = sink(param[1..3])
+	_ = sink(h.buf[..])
+}
+'
+		}
+		'mem-fixed-array-slice-leak_good.v' {
+			'module demo
+fn sink(xs []u8) int { return xs.len }
+fn fixed_sink(xs [2]u8) int { return xs.len }
+fn probe(dyn []u8) {
+	arr := [u8(1), 2]!
+	_ = fixed_sink(arr)
+	_ = fixed_sink([u8(1), 2]!)
+	_ = sink(dyn[..])
+	s := arr[..]
+	defer { unsafe { s.free() } }
+	_ = sink(s)
+}
+'
+		}
+		'mem-noscan-generic-hazard_bad.v' {
+			'module demo
+fn alloc_sizeof[T]() &T {
+	return unsafe { &T(malloc_noscan(int(sizeof(T)))) }
+}
+fn alloc_vcalloc[T]() &T {
+	return unsafe { &T(vcalloc_noscan(64)) }
+}
+'
+		}
+		'mem-noscan-generic-hazard_good.v' {
+			'module demo
+fn alloc_scanned[T]() &T {
+	p := unsafe { &T(malloc(int(sizeof(T)))) }
+	_ = unsafe { vcalloc(int(sizeof(T))) }
+	return p
+}
+fn alloc_concrete[T]() &u64 {
+	raw := unsafe { malloc_noscan(64) }
+	_ = raw
+	return unsafe { &u64(malloc_noscan(int(sizeof(u64)))) }
+}
+'
+		}
 		else {
 			error('unknown memory kernels fixture: ${name}')
 		}
@@ -114,9 +168,11 @@ fn run_memory_kernels_case(case_id string, test_name string, check_contains bool
 			version: 2
 			gc_none: gc_none.bool()
 			rules:   {
-				'mem-anon-slice-arg-leak': config.Severity.error
-				'mem-error-return-leak':   config.Severity.error
-				'mem-signed-add-overflow': config.Severity.error
+				'mem-anon-slice-arg-leak':    config.Severity.error
+				'mem-error-return-leak':      config.Severity.error
+				'mem-fixed-array-slice-leak': config.Severity.error
+				'mem-noscan-generic-hazard':  config.Severity.error
+				'mem-signed-add-overflow':    config.Severity.error
 			}
 		}
 		findings := check_memory_rules(src_name, src, file, policy)
@@ -211,4 +267,29 @@ fn test_signed_add_overflow_flags_signed_int_add_bounds_overflow() {
 fn test_signed_add_overflow_allows_remaining_length_guard() {
 	run_memory_kernels_case('mem-signed-add-overflow-allows-remaining-length-guard',
 		'test_signed_add_overflow_allows_remaining_length_guard', false)
+}
+
+fn test_fixed_array_slice_leak_flags_anonymous_fixed_slices() {
+	run_memory_kernels_case('mem-fixed-array-slice-leak-flags-anonymous-fixed-slices',
+		'test_fixed_array_slice_leak_flags_anonymous_fixed_slices', true)
+}
+
+fn test_fixed_array_slice_leak_allows_dynamic_and_named_slices() {
+	run_memory_kernels_case('mem-fixed-array-slice-leak-allows-dynamic-and-named-slices',
+		'test_fixed_array_slice_leak_allows_dynamic_and_named_slices', false)
+}
+
+fn test_fixed_array_slice_leak_respects_gc_default() {
+	run_memory_kernels_case('mem-fixed-array-slice-leak-respects-gc-default',
+		'test_fixed_array_slice_leak_respects_gc_default', false)
+}
+
+fn test_noscan_generic_hazard_flags_noscan_generic_allocs() {
+	run_memory_kernels_case('mem-noscan-generic-hazard-flags-noscan-generic-allocs',
+		'test_noscan_generic_hazard_flags_noscan_generic_allocs', true)
+}
+
+fn test_noscan_generic_hazard_allows_scanned_and_concrete_allocs() {
+	run_memory_kernels_case('mem-noscan-generic-hazard-allows-scanned-and-concrete-allocs',
+		'test_noscan_generic_hazard_allows_scanned_and_concrete_allocs', false)
 }

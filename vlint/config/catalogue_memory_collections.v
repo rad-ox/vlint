@@ -19,7 +19,7 @@ const memory_collections_catalogue = [
 	},
 	RuleMeta{
 		...describe_rule('mem-narrow-result-leak', memory_collections_family, 'correctness',
-			'medium', true, '0.5.3', 'Unwrapping a narrow-scalar Result (!) alongside stack-owned deferred resources can trigger V 0.5.3 memdup heap-promotion leaks.',
+			'medium', true, '0.5.3', 'Direct propagation (!) of a narrow-scalar Result alongside local resources cleaned up via defer or direct .destroy()/.close() can trigger V 0.5.3 memdup heap-promotion leaks.',
 			'Isolate narrow-scalar Result checks in a helper function taking mut &T or &T.')
 		exact_version_pin: true
 		template_severity: .warn
@@ -40,4 +40,7 @@ const memory_collections_catalogue = [
 	describe_rule('mem-unsigned-add-overflow', memory_collections_family, 'safety', 'high', false,
 		'all', 'Adding two non-constant unsigned integers inside a ceiling comparison (a + b > max) can wrap around.',
 		'Validate b <= max and compare remaining headroom (a > max - b) instead.'),
+	describe_rule('mem-unsigned-mul-overflow', memory_collections_family, 'safety', 'high', false,
+		'all', 'Multiplying two non-constant unsigned integers inside a ceiling comparison (a * b > max) can wrap around before comparison.',
+		'Validate b != 0 and compare against ceiling division (a > max / b) or use checked_mul_u64.'),
 ]!
