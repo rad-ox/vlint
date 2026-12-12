@@ -440,7 +440,330 @@ fn test_unsigned_mul_overflow_flags_unsigned_ceiling_mul_overflow() {
 		'test_unsigned_mul_overflow_flags_unsigned_ceiling_mul_overflow', true)
 }
 
+fn collections_multifile_fixtures(name string) !map[string]string {
+	return match name {
+		'mem-generic-fixed-array-leak_transitive_bad_module' {
+			{
+				'tensor/shape.v':  'module tensor
+pub struct Shape {
+pub mut:
+	dims [16]i64
+	ndim int
+}
+'
+				'tensor/layout.v': 'module tensor
+pub struct TensorLayout {
+pub mut:
+	shp Shape
+	off i64
+}
+'
+				'tensor/tensor.v': 'module tensor
+pub struct Tensor[T] {
+pub mut:
+	layout TensorLayout
+	val    T
+}
+'
+				'tensor/ops.v':    'module tensor
+pub fn (mut t Tensor[T]) reset() {
+	t.layout.off = 0
+}
+'
+			}
+		}
+		'mem-generic-fixed-array-leak_transitive_good_module' {
+			{
+				'tensor/shape.v':  'module tensor
+pub struct Shape {
+pub mut:
+	dims [16]i64
+	ndim int
+}
+'
+				'other/shape.v':   'module other
+pub struct Shape {
+pub mut:
+	dims [16]i64
+}
+'
+				'tensor/layout.v': 'module tensor
+pub struct PtrLayout {
+pub mut:
+	shp &Shape = unsafe { nil }
+}
+pub struct SliceLayout {
+pub mut:
+	shps []Shape
+}
+pub struct CycleA {
+pub mut:
+	b CycleB
+}
+pub struct CycleB {
+pub mut:
+	a CycleA
+}
+pub struct ForeignWrap {
+pub mut:
+	ext other.Shape
+}
+'
+				'tensor/tensor.v': 'module tensor
+pub struct PtrTensor[T] {
+pub mut:
+	direct &Shape = unsafe { nil }
+	inner  PtrLayout
+	val    T
+}
+pub fn (mut t PtrTensor[T]) set(v T) { t.val = v }
+
+pub struct SliceTensor[T] {
+pub mut:
+	direct []Shape
+	inner  SliceLayout
+	val    T
+}
+pub fn (mut t SliceTensor[T]) set(v T) { t.val = v }
+
+pub struct CycleTensor[T] {
+pub mut:
+	a   CycleA
+	val T
+}
+pub fn (mut t CycleTensor[T]) set(v T) { t.val = v }
+
+pub struct UnknownTensor[T] {
+pub mut:
+	ext ForeignWrap
+	raw UnknownExternal
+	val T
+}
+pub fn (mut t UnknownTensor[T]) set(v T) { t.val = v }
+
+pub struct ReadOnlyTensor[T] {
+pub:
+	shp Shape
+	val T
+}
+
+pub struct NonGenericOwner {
+pub mut:
+	shp Shape
+}
+pub fn (mut n NonGenericOwner) clear() { n.shp.ndim = 0 }
+'
+			}
+		}
+		else {
+			error('unknown memory collections multifile fixture: ${name}')
+		}
+	}
+}
+
+fn run_memory_collections_multifile_case(case_id string, test_name string, check_contains bool) {
+	check := fn [case_id, check_contains] (mut ctx drift_v.DriftContext) ! {
+		src_name := ctx.when_str(case_id, 'source')!
+		gc_none := ctx.when_any(case_id, 'gc_none')!
+		files := collections_multifile_fixtures(src_name)!
+		defer { unsafe { files.free() } }
+		version := ctx.when_str(case_id, 'v_version') or {
+			msg := err.msg()
+			unsafe {
+				err.free()
+				msg.free()
+			}
+			''
+		}
+		range := if version == '' {
+			config.VersionRange{}
+		} else {
+			config.parse_v_version_range(version)!
+		}
+		policy := config.Policy{
+			version:   2
+			gc_none:   gc_none.bool()
+			rules:     {
+				'mem-generic-fixed-array-leak': config.Severity.error
+			}
+			v_version: version
+			v_range:   range
+		}
+		defer { unsafe { policy.rules.free() } }
+		mut paths := []string{cap: files.len}
+		defer { unsafe { (&array(&paths)).free() } }
+		for path, _ in files {
+			paths << path
+		}
+		paths.sort()
+		mut parsed := []&flat.FlatAst{cap: paths.len}
+		defer { unsafe { (&array(&parsed)).free() } }
+		mut layouts := StructLayouts{}
+		defer { layouts.free() }
+		prefs := &pref.Preferences{
+			is_fmt:                         true
+			preserve_comptime_conditionals: true
+		}
+		for path in paths {
+			mut p := parser.Parser.new(prefs)
+			ast := p.parse_text(path, files[path])
+			assert p.diagnostics.len == 0, '${path}: ${p.diagnostics}'
+			parsed << ast
+			layouts.collect(path, ast)
+		}
+		mut all_findings := []config.Finding{cap: 8}
+		unsafe { all_findings.flags.set(.noslices) }
+		defer {
+			unsafe {
+				for finding in all_findings {
+					finding.fingerprint.free()
+				}
+				all_findings.free()
+			}
+		}
+		for i, path in paths {
+			found := check_memory_rules_with_layouts(path, files[path], parsed[i], policy, &layouts)
+			for f in found {
+				all_findings << f
+			}
+			unsafe { found.free() }
+		}
+		obs := collections_observation(all_findings)
+		defer { unsafe { obs.free() } }
+		ctx.check_projection(case_id, obs)!
+		ctx.record_observation(case_id, json2.decode[json2.Any](obs)!)
+		if check_contains {
+			raw := ctx.then_any(case_id, 'rule_ids')!
+			m := raw.as_map()
+			c := m['contains'] or { return error('rule_ids must have a contains predicate') }
+			if c.as_array().len != 1 {
+				return error('rule_ids contains predicate must cover one rule')
+			}
+		}
+	}
+	mut scratch := arena.new(chunk_size: 8 * 1024 * 1024)
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	payload := flat.begin_payload_scope()
+	defer { flat.end_payload_scope(payload) }
+	res := drift_v.run_drift_case(drift_v.RunOptions{
+		contract: 'vlint-rules-memory-collections'
+		test:     'vlint.rules.memory_collections_rules_test#${test_name}'
+		cases:    [case_id]
+		level:    'unit'
+	}, check) or { panic(err) }
+	assert res == 'passed'
+}
+
 fn test_unsigned_mul_overflow_allows_div_ceiling_and_constant_factor() {
 	run_memory_collections_case('mem-unsigned-mul-overflow-allows-div-ceiling-and-constant-factor',
 		'test_unsigned_mul_overflow_allows_div_ceiling_and_constant_factor', false)
+}
+
+fn test_generic_fixed_array_leak_flags_transitive_value_fields_across_module_files() {
+	run_memory_collections_multifile_case('mem-generic-fixed-array-leak-flags-transitive-value-fields-across-module-files',
+		'test_generic_fixed_array_leak_flags_transitive_value_fields_across_module_files', true)
+}
+
+fn test_generic_fixed_array_leak_stops_on_ptr_slice_cycle_and_unknown_types() {
+	run_memory_collections_multifile_case('mem-generic-fixed-array-leak-stops-on-ptr-slice-cycle-and-unknown-types',
+		'test_generic_fixed_array_leak_stops_on_ptr_slice_cycle_and_unknown_types', false)
+}
+
+fn test_generic_fixed_array_leak_transitive_respects_gc_default() {
+	run_memory_collections_multifile_case('mem-generic-fixed-array-leak-transitive-respects-gc-default',
+		'test_generic_fixed_array_leak_transitive_respects_gc_default', false)
+}
+
+fn test_generic_fixed_array_leak_transitive_excludes_v054() {
+	run_memory_collections_multifile_case('mem-generic-fixed-array-leak-transitive-excludes-v054',
+		'test_generic_fixed_array_leak_transitive_excludes_v054', false)
+}
+
+fn test_generic_fixed_array_leak_embedded_option_and_cross_dir_isolation() {
+	mut scratch := arena.new(chunk_size: 4 * 1024 * 1024)
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	payload := flat.begin_payload_scope()
+	defer { flat.end_payload_scope(payload) }
+	policy := config.Policy{
+		version:   2
+		gc_none:   true
+		v_version: '0.5.3'
+		v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
+		rules:     {
+			'mem-generic-fixed-array-leak': config.Severity.error
+		}
+	}
+	defer { unsafe { policy.rules.free() } }
+	files := {
+		'dir_a/shape.v':  'module tensor
+pub struct Shape {
+	dims [16]i64
+}
+pub struct EmbeddedLayout {
+	Shape
+}
+pub struct Inner[U] {
+	dims [8]i64
+	u    U
+}
+pub struct EmbeddedTensor[T] {
+	EmbeddedLayout
+	opt_val   ?Shape
+	opt_ptr   ?&Shape
+	opt_slice ?[]Shape
+	mid       Inner[T]
+	val       T
+}
+pub fn (mut t EmbeddedTensor[T]) touch(v T) { t.val = v }
+'
+		'dir_b/tensor.v': 'module tensor
+pub struct IsolatedTensor[T] {
+	shp Shape
+	val T
+}
+pub fn (mut t IsolatedTensor[T]) touch(v T) { t.val = v }
+'
+	}
+	defer { unsafe { files.free() } }
+	mut layouts := StructLayouts{}
+	defer { layouts.free() }
+	mut parsed := []&flat.FlatAst{cap: 2}
+	defer { unsafe { (&array(&parsed)).free() } }
+	prefs := &pref.Preferences{
+		is_fmt:                         true
+		preserve_comptime_conditionals: true
+	}
+	pair := ['dir_a/shape.v', 'dir_b/tensor.v']!
+	for path in pair {
+		mut p := parser.Parser.new(prefs)
+		ast := p.parse_text(path, files[path])
+		assert p.diagnostics.len == 0
+		parsed << ast
+		layouts.collect(path, ast)
+	}
+	a_findings := check_memory_rules_with_layouts('dir_a/shape.v', files['dir_a/shape.v'],
+		parsed[0], policy, &layouts)
+	defer {
+		unsafe {
+			for f in a_findings {
+				f.fingerprint.free()
+			}
+			a_findings.free()
+		}
+	}
+	// EmbeddedLayout, opt_val (?Shape), and mid (Inner[T]) trigger; opt_ptr and opt_slice do not.
+	assert a_findings.len == 3
+	assert a_findings[0].message.contains('EmbeddedLayout -> Shape')
+	assert a_findings[1].message.contains('via Shape')
+	assert a_findings[2].message.contains('via Inner')
+
+	// dir_b/tensor.v shares the module name but lives in a separate directory: Shape is unknown there.
+	b_findings := check_memory_rules_with_layouts('dir_b/tensor.v', files['dir_b/tensor.v'],
+		parsed[1], policy, &layouts)
+	defer { unsafe { b_findings.free() } }
+	assert b_findings.len == 0
 }

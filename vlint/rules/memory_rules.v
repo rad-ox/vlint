@@ -32,12 +32,21 @@ fn (mc &MemoryChecker) gc_none_severity(rule_id string) config.Severity {
 
 // check_memory_rules evaluates the memory rules on a parsed V AST file.
 pub fn check_memory_rules(file_path string, src string, ast_file &flat.FlatAst, pol config.Policy) []config.Finding {
+	return check_memory_rules_with_layouts(file_path, src, ast_file, pol, unsafe { nil })
+}
+
+// check_memory_rules_with_layouts evaluates the memory rules using an optional intra-module struct layout index.
+pub fn check_memory_rules_with_layouts(file_path string, src string, ast_file &flat.FlatAst, pol config.Policy, layouts &StructLayouts) []config.Finding {
 	mut tree := mem_flat_tree(ast_file)
 	defer { tree.release() }
-	return check_memory_tree(file_path, src, tree, pol)
+	return check_memory_tree_with_layouts(file_path, src, tree, pol, layouts)
 }
 
 fn check_memory_tree(file_path string, src string, tree &MemFlatTree, pol config.Policy) []config.Finding {
+	return check_memory_tree_with_layouts(file_path, src, tree, pol, unsafe { nil })
+}
+
+fn check_memory_tree_with_layouts(file_path string, src string, tree &MemFlatTree, pol config.Policy, layouts &StructLayouts) []config.Finding {
 	mut mc := MemoryChecker{
 		tree:              tree
 		file_path:         file_path
@@ -54,7 +63,7 @@ fn check_memory_tree(file_path string, src string, tree &MemFlatTree, pol config
 	check_lifetime_rules(tree, mut mc)
 	check_hardware_rules(tree, mut mc)
 	check_kernels_memory_rules(tree, mut mc)
-	check_collections_memory_rules(tree, mut mc)
+	check_collections_memory_rules(tree, mut mc, layouts)
 	check_tasks_memory_rules(tree, mut mc)
 	unsafe {
 		mc.findings.flags.clear(.noslices)
@@ -796,11 +805,11 @@ pub fn (mut p StorageProgram) order_prepared() {
 }
 
 // check_file_memory shares a read-only semantic tree across all memory rule families.
-pub fn check_file_memory(file string, src string, ast &flat.FlatAst, pol config.Policy, mut storage StorageProgram) []config.Finding {
+pub fn check_file_memory(file string, src string, ast &flat.FlatAst, pol config.Policy, mut storage StorageProgram, layouts &StructLayouts) []config.Finding {
 	mut tree := mem_flat_tree(ast)
 	defer { tree.release() }
 	mut scoped := check_scoped_alloc_tree(file, src, tree, pol, mut storage)
-	mem := check_memory_tree(file, src, tree, pol)
+	mem := check_memory_tree_with_layouts(file, src, tree, pol, layouts)
 	alloc := check_alloc_tree(file, src, tree, pol)
 	unsafe { scoped.flags.set(.noslices) }
 	append_owned_findings(mut scoped, mem)

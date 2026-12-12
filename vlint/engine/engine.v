@@ -33,6 +33,7 @@ pub struct RunOptions {
 pub:
 	max_jobs           int  // Positive values cap the automatic shard count.
 	check_suppressions bool // Report motivated inline directives that match no finding.
+	fail_on_warn       bool // Exit 1 when residual warnings remain after baseline and suppressions.
 }
 
 struct InlineAllow {
@@ -507,7 +508,7 @@ fn run_lint_batch(root string, pol config.Policy, v_sources map[string]string, b
 	}
 
 	return finalize_findings(raw_findings, allows_by_file, baseline_jsonl, filter_targets,
-		target_set, pol, opts.check_suppressions, parse_failed_files)
+		target_set, pol, opts.check_suppressions, opts.fail_on_warn, parse_failed_files)
 }
 
 struct CachedParse {
@@ -518,16 +519,17 @@ struct CachedParse {
 
 struct LintShard {
 mut:
-	paths        []string
-	valid_paths  []string
-	parse_errors []config.Finding
-	float_guards map[string]bool
-	guarded      rules.ComptimeDecls
-	storage      rules.StorageProgram
-	scope        arena.Arena
-	summaries    arena.Arena
-	cache        arena.Arena
-	parsed       map[string]CachedParse
+	paths          []string
+	valid_paths    []string
+	parse_errors   []config.Finding
+	float_guards   map[string]bool
+	guarded        rules.ComptimeDecls
+	struct_layouts rules.StructLayouts
+	storage        rules.StorageProgram
+	scope          arena.Arena
+	summaries      arena.Arena
+	cache          arena.Arena
+	parsed         map[string]CachedParse
 }
 
 struct LintWeight {
@@ -615,7 +617,9 @@ fn lint_v_files(root string, paths []string, sources map[string]string, prefs &p
 	mut lint_paths := []string{cap: paths.len}
 	mut prove_storage := false
 	mut prove_comptime := false
+	mut prove_struct_layouts := false
 	check_comptime := rules.needs_comptime_prepare(pol)
+	check_struct_layouts := rules.needs_struct_layouts_prepare(pol)
 	mut cache_bytes := i64(0)
 	for path in paths {
 		if filter_targets && path !in target_set {
@@ -627,6 +631,10 @@ fn lint_v_files(root string, paths []string, sources map[string]string, prefs &p
 		}
 		if check_comptime && !prove_comptime && pol.any_rule_needs_comptime_for(path) {
 			prove_comptime = true
+		}
+		if check_struct_layouts && !prove_struct_layouts
+			&& rules.needs_struct_layouts_prepare_for(pol, path) {
+			prove_struct_layouts = true
 		}
 		cache_bytes += sources[path].len
 	}
@@ -643,11 +651,12 @@ fn lint_v_files(root string, paths []string, sources map[string]string, prefs &p
 	}
 	if prepared {
 		prepare_shards(mut shards, root, sources, prefs, prove_storage, prove_comptime,
-			filter_targets, target_set, cache_targets)
+			prove_struct_layouts, filter_targets, target_set, cache_targets)
 	}
 
 	mut float_guards := map[string]bool{}
 	mut guarded := rules.ComptimeDecls{}
+	mut struct_layouts := rules.StructLayouts{}
 	shadowed_vlib := if pol.any_rule_needs_vlib_shadowing() {
 		rules.collect_shadowed_vlib_dirs(root)
 	} else {
@@ -655,6 +664,7 @@ fn lint_v_files(root string, paths []string, sources map[string]string, prefs &p
 	}
 	defer {
 		guarded.free()
+		struct_layouts.free()
 		unsafe { shadowed_vlib.free() }
 	}
 	for shard in shards {
@@ -662,9 +672,17 @@ fn lint_v_files(root string, paths []string, sources map[string]string, prefs &p
 			float_guards[name] = true
 		}
 		guarded.merge(shard.guarded)
+		if prove_struct_layouts {
+			struct_layouts.merge(shard.struct_layouts)
+		}
 		for f in shard.parse_errors {
 			out << retain_finding(shard.scope, f)
 		}
+	}
+	layouts_ptr := if prove_struct_layouts {
+		&struct_layouts
+	} else {
+		&rules.StructLayouts(unsafe { nil })
 	}
 	if split {
 		// Replay storage proofs in their original path order, with exactly one
@@ -682,18 +700,18 @@ fn lint_v_files(root string, paths []string, sources map[string]string, prefs &p
 		merged.valid_paths.sort()
 		merged.storage.order_prepared()
 		lint_shard(mut merged, root, sources, prefs, pol, true, float_guards, guarded,
-			shadowed_vlib, mut out)
+			layouts_ptr, shadowed_vlib, mut out)
 		return
 	}
 	if shards.len == 1 {
 		mut shard := shards[0]
 		lint_shard(mut shard, root, sources, prefs, pol, prepared, float_guards, guarded,
-			shadowed_vlib, mut out)
+			layouts_ptr, shadowed_vlib, mut out)
 	} else {
 		mut threads := []thread []config.Finding{cap: shards.len}
 		for mut shard in shards {
 			threads << spawn shard.lint(root, sources, prefs, pol, prepared, float_guards,
-				guarded, shadowed_vlib)
+				guarded, layouts_ptr, shadowed_vlib)
 		}
 		for i, t in threads {
 			for f in t.wait() {
@@ -703,23 +721,24 @@ fn lint_v_files(root string, paths []string, sources map[string]string, prefs &p
 	}
 }
 
-fn lint_shard(mut shard LintShard, root string, sources map[string]string, prefs &pref.Preferences, pol config.Policy, prepared bool, float_guards map[string]bool, guarded rules.ComptimeDecls, shadowed_vlib map[string]bool, mut out []config.Finding) {
-	for f in shard.lint(root, sources, prefs, pol, prepared, float_guards, guarded, shadowed_vlib) {
+fn lint_shard(mut shard LintShard, root string, sources map[string]string, prefs &pref.Preferences, pol config.Policy, prepared bool, float_guards map[string]bool, guarded rules.ComptimeDecls, layouts &rules.StructLayouts, shadowed_vlib map[string]bool, mut out []config.Finding) {
+	for f in shard.lint(root, sources, prefs, pol, prepared, float_guards, guarded, layouts,
+		shadowed_vlib) {
 		out << retain_finding(shard.scope, f)
 	}
 }
 
-fn prepare_shards(mut shards []&LintShard, root string, sources map[string]string, prefs &pref.Preferences, prove_storage bool, prove_comptime bool, filter_targets bool, target_set map[string]bool, cache_targets bool) {
+fn prepare_shards(mut shards []&LintShard, root string, sources map[string]string, prefs &pref.Preferences, prove_storage bool, prove_comptime bool, prove_struct_layouts bool, filter_targets bool, target_set map[string]bool, cache_targets bool) {
 	if shards.len == 1 {
 		mut shard := shards[0]
-		shard.prepare(root, sources, prefs, prove_storage, prove_comptime, filter_targets,
-			target_set, cache_targets)
+		shard.prepare(root, sources, prefs, prove_storage, prove_comptime, prove_struct_layouts,
+			filter_targets, target_set, cache_targets)
 		return
 	}
 	mut threads := []thread{cap: shards.len}
 	for mut shard in shards {
 		threads << spawn shard.prepare(root, sources, prefs, prove_storage, prove_comptime,
-			filter_targets, target_set, cache_targets)
+			prove_struct_layouts, filter_targets, target_set, cache_targets)
 	}
 	threads.wait()
 }
@@ -767,7 +786,7 @@ fn parse_lint_source(mut p parser.Parser, root string, path string, src string) 
 	return p.parse_text(if root == '' { path } else { os.join_path(root, path) }, src)
 }
 
-fn (mut shard LintShard) prepare(root string, v_sources map[string]string, prefs &pref.Preferences, prove_storage bool, prove_comptime bool, filter_targets bool, target_set map[string]bool, cache_targets bool) {
+fn (mut shard LintShard) prepare(root string, v_sources map[string]string, prefs &pref.Preferences, prove_storage bool, prove_comptime bool, prove_struct_layouts bool, filter_targets bool, target_set map[string]bool, cache_targets bool) {
 	shard.scope.push()
 	defer { shard.scope.pop() }
 	mut scratch := arena.new(chunk_size: 16 * 1024 * 1024)
@@ -807,6 +826,9 @@ fn (mut shard LintShard) prepare(root string, v_sources map[string]string, prefs
 		if prove_comptime {
 			shard.guarded.collect(a)
 		}
+		if prove_struct_layouts {
+			shard.struct_layouts.collect(path, a)
+		}
 		if prove_storage {
 			shard.storage.index_declarations(path, shard.summaries, decls)
 			scratch.push()
@@ -825,7 +847,7 @@ fn (mut shard LintShard) prepare(root string, v_sources map[string]string, prefs
 	}
 }
 
-fn (mut shard LintShard) lint(root string, v_sources map[string]string, prefs &pref.Preferences, pol config.Policy, prepared bool, float_guards map[string]bool, guarded rules.ComptimeDecls, shadowed_vlib map[string]bool) []config.Finding {
+fn (mut shard LintShard) lint(root string, v_sources map[string]string, prefs &pref.Preferences, pol config.Policy, prepared bool, float_guards map[string]bool, guarded rules.ComptimeDecls, layouts &rules.StructLayouts, shadowed_vlib map[string]bool) []config.Finding {
 	shard.scope.push()
 	defer { shard.scope.pop() }
 	mut scratch := arena.new(chunk_size: 16 * 1024 * 1024)
@@ -857,7 +879,7 @@ fn (mut shard LintShard) lint(root string, v_sources map[string]string, prefs &p
 			payload = flat.swap_payload_scope(cached.payload)
 		}
 		memory := if pol.any_rule_requires_lowering(path) {
-			rules.check_file_memory(path, src, a, pol, mut shard.storage)
+			rules.check_file_memory(path, src, a, pol, mut shard.storage, layouts)
 		} else {
 			[]config.Finding{}
 		}
@@ -880,7 +902,7 @@ fn (mut shard LintShard) lint(root string, v_sources map[string]string, prefs &p
 	return out
 }
 
-fn finalize_findings(raw_findings []config.Finding, allows_by_file map[string][]InlineAllow, baseline_jsonl string, filter_targets bool, target_set map[string]bool, pol config.Policy, check_suppressions bool, parse_failed_files map[string]bool) RunReport {
+fn finalize_findings(raw_findings []config.Finding, allows_by_file map[string][]InlineAllow, baseline_jsonl string, filter_targets bool, target_set map[string]bool, pol config.Policy, check_suppressions bool, fail_on_warn bool, parse_failed_files map[string]bool) RunReport {
 	mut baseline_counts := parse_baseline_jsonl(baseline_jsonl)
 	defer { unsafe { baseline_counts.free() } }
 	mut active := []config.Finding{cap: raw_findings.len}
@@ -935,16 +957,16 @@ fn finalize_findings(raw_findings []config.Finding, allows_by_file map[string][]
 
 	active.sort_with_compare(compare_findings)
 
-	mut has_error := false
+	mut has_failure := false
 	for f in active {
-		if f.severity == .error {
-			has_error = true
+		if f.severity == .error || (fail_on_warn && f.severity == .warn) {
+			has_failure = true
 			break
 		}
 	}
 	return RunReport{
-		exit_code:                 if has_error { 1 } else { 0 }
-		ok:                        !has_error
+		exit_code:                 if has_failure { 1 } else { 0 }
+		ok:                        !has_failure
 		error_code:                ''
 		findings:                  active
 		suppressed_count:          suppressed_count

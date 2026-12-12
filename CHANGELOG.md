@@ -4,6 +4,11 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.3.4 — 2026-12-12
+
+- Add opt-in CLI flag `--fail-on-warn` to exit `1` when residual warnings remain after baseline and inline suppressions, uniformly across `text`, `json`, `github`, and `sarif` outputs without altering reported severities.
+- Extend `mem-generic-fixed-array-leak` (`vlang/v#33697`) to traverse intra-module by-value struct fields transitively across files in the same module (stopping on cycles, pointers `&T`, slices `[]T`, and unknown/cross-module types), keeping the exact V 0.5.3 and `gc_none = true` gates.
+
 ## 0.3.3 — 2026-12-12
 
 - Add `mem-fixed-array-slice-leak` and `mem-noscan-generic-hazard` in `memory_kernels`, `mem-unsigned-mul-overflow` in `memory_collections`, and `mem-result-ierror-hazard` in `memory_tasks`.

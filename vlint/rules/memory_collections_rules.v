@@ -1,9 +1,258 @@
 module rules
 
+import strings
 import v.flat
 import vlint.config
 
-fn check_collections_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
+struct StructLayoutEntry {
+mut:
+	has_direct_fixed_array bool
+	value_deps             []string
+}
+
+// StructLayouts indexes intra-module struct value-field edges and mut-receiver types across files.
+// Keys and dependency names are owned strings so the index never borrows parser storage.
+pub struct StructLayouts {
+mut:
+	structs     map[string]StructLayoutEntry
+	mut_methods map[string]bool
+}
+
+// free releases owned dependency slices and index maps.
+pub fn (mut sl StructLayouts) free() {
+	unsafe {
+		for _, entry in sl.structs {
+			for dep in entry.value_deps {
+				dep.free()
+			}
+			entry.value_deps.free()
+		}
+		sl.structs.free()
+		sl.mut_methods.free()
+	}
+}
+
+fn copy_collections_builder(mut sb strings.Builder) string {
+	return sb.str()
+}
+
+fn struct_layout_dir(path string) string {
+	mut last_sep := -1
+	for i := 0; i < path.len; i++ {
+		if path[i] == `/` || path[i] == `\\` {
+			last_sep = i
+		}
+	}
+	if last_sep < 0 {
+		return ''
+	}
+	return unsafe { path.substr_unsafe(0, last_sep) }
+}
+
+fn struct_layout_module(a &flat.FlatAst) string {
+	for file_id in a.file_node_ids {
+		for id in a.children_of(a.node(flat.NodeId(file_id))) {
+			n := a.node(id)
+			if n.kind == .module_decl {
+				name := n.value_text()
+				if name != '' {
+					return name
+				}
+			}
+		}
+	}
+	return 'main'
+}
+
+fn struct_layout_key(dir string, mod string, name string) string {
+	mut sb := strings.new_builder(dir.len + mod.len + name.len + 2)
+	defer { unsafe { sb.free() } }
+	for b in dir {
+		sb.write_u8(if b == `\\` { `/` } else { b })
+	}
+	sb.write_u8(0)
+	sb.write_string(mod)
+	sb.write_u8(0)
+	sb.write_string(name)
+	return copy_collections_builder(mut sb)
+}
+
+fn (mut sl StructLayouts) ensure_struct_entry(key string, has_fixed bool) {
+	if key in sl.structs {
+		if has_fixed {
+			mut entry := sl.structs[key]
+			entry.has_direct_fixed_array = true
+			sl.structs[key] = entry
+		}
+		return
+	}
+	mut deps := []string{cap: 4}
+	unsafe { deps.flags.set(.noslices) }
+	sl.structs[key] = StructLayoutEntry{
+		has_direct_fixed_array: has_fixed
+		value_deps:             deps
+	}
+}
+
+fn (mut sl StructLayouts) add_struct_dep(key string, dep string) {
+	if key !in sl.structs {
+		sl.ensure_struct_entry(key, false)
+	}
+	mut entry := sl.structs[key]
+	for existing in entry.value_deps {
+		if existing == dep {
+			return
+		}
+	}
+	entry.value_deps << dep.clone()
+	sl.structs[key] = entry
+}
+
+// collect indexes intra-module struct definitions and mut receiver methods from one parsed AST.
+pub fn (mut sl StructLayouts) collect(path string, a &flat.FlatAst) {
+	if isnil(a) || a.file_node_ids.len == 0 {
+		return
+	}
+	dir := struct_layout_dir(path)
+	mod := struct_layout_module(a)
+	for raw_id in a.file_node_ids {
+		sl.collect_node(a, flat.NodeId(raw_id), dir, mod)
+	}
+}
+
+fn (mut sl StructLayouts) collect_node(a &flat.FlatAst, id flat.NodeId, dir string, mod string) {
+	if id < 0 {
+		return
+	}
+	n := a.node(id)
+	match n.kind {
+		.file, .block {
+			for child in a.children_of(n) {
+				sl.collect_node(a, child, dir, mod)
+			}
+		}
+		.comptime_if {
+			for branch := 0; branch < n.children_count && branch < 2; branch++ {
+				sl.collect_node(a, a.child(n, branch), dir, mod)
+			}
+		}
+		.fn_decl {
+			if n.children_count > 0 {
+				recv := a.child_node(n, 0)
+				if recv.kind == .param && recv.op == .dot && recv.is_mut {
+					base := strip_generic_type_base(recv.typ_text())
+					if base != '' {
+						key := struct_layout_key(dir, mod, base)
+						sl.mut_methods[key] = true
+						unsafe { key.free() }
+					}
+				}
+			}
+		}
+		.struct_decl {
+			raw_name := n.value_text()
+			if raw_name.contains('.') || raw_name.contains(':') {
+				return
+			}
+			struct_name := strip_generic_type_base(raw_name)
+			if struct_name == '' {
+				return
+			}
+			key := struct_layout_key(dir, mod, struct_name)
+			defer { unsafe { key.free() } }
+			sl.ensure_struct_entry(key, false)
+			for cid in a.children_of(n) {
+				f := a.node(cid)
+				if f.kind != .field_decl {
+					continue
+				}
+				ftyp := struct_field_type_text(f)
+				if is_fixed_array_value_type(ftyp) {
+					sl.ensure_struct_entry(key, true)
+				} else {
+					dep := value_struct_field_target(ftyp)
+					if dep != '' {
+						sl.add_struct_dep(key, dep)
+					}
+				}
+			}
+		}
+		else {}
+	}
+}
+
+// merge copies another shard's struct layout index into sl with owned strings.
+pub fn (mut sl StructLayouts) merge(other StructLayouts) {
+	for key, _ in other.mut_methods {
+		sl.mut_methods[key] = true
+	}
+	for key, entry in other.structs {
+		sl.ensure_struct_entry(key, entry.has_direct_fixed_array)
+		for dep in entry.value_deps {
+			sl.add_struct_dep(key, dep)
+		}
+	}
+}
+
+fn (sl &StructLayouts) has_mut_method(dir string, mod string, struct_name string) bool {
+	key := struct_layout_key(dir, mod, struct_name)
+	found := sl.mut_methods[key]
+	unsafe { key.free() }
+	return found
+}
+
+fn (sl &StructLayouts) find_transitive_fixed_array_chain(dir string, mod string, owner_name string, start_target string) string {
+	mut visited := map[string]bool{}
+	mut chain := []string{cap: 8}
+	unsafe { chain.flags.set(.noslices) }
+	defer {
+		unsafe {
+			visited.free()
+			(&array(&chain)).free()
+		}
+	}
+	visited[owner_name] = true
+	if !sl.dfs_fixed_array(dir, mod, start_target, mut visited, mut chain) {
+		return ''
+	}
+	mut sb := strings.new_builder(chain.len * 16)
+	defer { unsafe { sb.free() } }
+	for i, part in chain {
+		if i > 0 {
+			sb.write_string(' -> ')
+		}
+		sb.write_string(part)
+	}
+	return copy_collections_builder(mut sb)
+}
+
+fn (sl &StructLayouts) dfs_fixed_array(dir string, mod string, name string, mut visited map[string]bool, mut chain []string) bool {
+	if name == '' || name in visited {
+		return false
+	}
+	visited[name] = true
+	key := struct_layout_key(dir, mod, name)
+	found := key in sl.structs
+	if !found {
+		unsafe { key.free() }
+		return false
+	}
+	entry := sl.structs[key]
+	unsafe { key.free() }
+	chain << name
+	if entry.has_direct_fixed_array {
+		return true
+	}
+	for dep in entry.value_deps {
+		if sl.dfs_fixed_array(dir, mod, dep, mut visited, mut chain) {
+			return true
+		}
+	}
+	chain.delete_last()
+	return false
+}
+
+fn check_collections_memory_rules(tree &MemFlatTree, mut mc MemoryChecker, layouts &StructLayouts) {
 	generic_fixed_array_sev := mc.gc_none_severity('mem-generic-fixed-array-leak')
 	iterator_receiver_sev := mc.gc_none_severity('mem-iterator-receiver-leak')
 	narrow_result_sev := mc.gc_none_severity('mem-narrow-result-leak')
@@ -17,7 +266,7 @@ fn check_collections_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 		return
 	}
 	if generic_fixed_array_sev != .off {
-		check_vl057_generic_fixed_arrays(tree, generic_fixed_array_sev, mut mc)
+		check_vl057_generic_fixed_arrays(tree, generic_fixed_array_sev, mut mc, layouts)
 	}
 	mut narrow_fns := map[string]bool{}
 	defer { unsafe { narrow_fns.free() } }
@@ -61,6 +310,17 @@ fn strip_generic_type_base(raw string) string {
 	return unsafe { s.substr_unsafe(start, end) }
 }
 
+fn struct_field_type_text(f &flat.Node) string {
+	raw := f.typ_text()
+	if raw != '' {
+		return raw
+	}
+	if mem_flat_embedded(f) {
+		return f.value_text()
+	}
+	return ''
+}
+
 fn is_fixed_array_type_text(raw string) bool {
 	if raw.len < 3 || raw[0] != `[` {
 		return false
@@ -76,48 +336,128 @@ fn is_fixed_array_type_text(raw string) bool {
 	return false
 }
 
-// mem-generic-fixed-array-leak: generic struct with a fixed-size array field and a mut receiver method.
-fn check_vl057_generic_fixed_arrays(tree &MemFlatTree, sev config.Severity, mut mc MemoryChecker) {
+fn is_fixed_array_value_type(raw string) bool {
+	mut s := trim_ascii_spaces(raw)
+	if s.len > 0 && s[0] == `?` {
+		s = trim_ascii_spaces(unsafe { s.substr_unsafe(1, s.len) })
+	}
+	return is_fixed_array_type_text(s)
+}
+
+// value_struct_field_target returns the intra-module struct base name for a by-value field,
+// or '' for pointers (&T), slices ([]T), maps, channels, shared, fn types, and qualified types.
+fn value_struct_field_target(raw string) string {
+	mut s := trim_ascii_spaces(raw)
+	if s.len == 0 {
+		return ''
+	}
+	if s[0] == `?` {
+		s = trim_ascii_spaces(unsafe { s.substr_unsafe(1, s.len) })
+		if s.len == 0 {
+			return ''
+		}
+	}
+	if s[0] in [`&`, `[`, `!`, `*`] {
+		return ''
+	}
+	if s.starts_with('map[') || s.starts_with('chan ') || s.starts_with('shared ')
+		|| s.starts_with('fn ') || s.starts_with('fn(') {
+		return ''
+	}
+	mut end := 0
+	for end < s.len && s[end] != `[` {
+		if s[end] == `.` || s[end] == ` ` || s[end] == `\t` {
+			return ''
+		}
+		end++
+	}
+	if end == 0 {
+		return ''
+	}
+	return unsafe { s.substr_unsafe(0, end) }
+}
+
+fn format_transitive_fixed_array_message(chain string) string {
+	prefix := 'generic struct transitively embeds a fixed-size array by value via '
+	suffix := ' and has mut methods, which heap-promotes stack locals via memdup under V 0.5.3 -gc none; use explicit scalar fields, a pointer/slice, or heap backing'
+	mut sb := strings.new_builder(prefix.len + chain.len + suffix.len)
+	defer { unsafe { sb.free() } }
+	sb.write_string(prefix)
+	sb.write_string(chain)
+	sb.write_string(suffix)
+	return copy_collections_builder(mut sb)
+}
+
+// mem-generic-fixed-array-leak: generic struct with a direct or transitive intra-module by-value fixed-size array field and a mut receiver method.
+fn check_vl057_generic_fixed_arrays(tree &MemFlatTree, sev config.Severity, mut mc MemoryChecker, layouts &StructLayouts) {
 	if isnil(tree.ast) || tree.ast.file_node_ids.len == 0 {
 		return
 	}
-	mut mut_method_types := map[string]bool{}
-	defer { unsafe { mut_method_types.free() } }
-	for stmt in tree.root.stmts {
-		if stmt.kind == .fn_decl && stmt.is_method && stmt.rec_mut && !isnil(stmt.receiver) {
-			base := strip_generic_type_base(string(stmt.receiver.typ))
-			if base != '' {
-				mut_method_types[base] = true
-			}
-		}
+	mut local := StructLayouts{}
+	defer { local.free() }
+	effective := if isnil(layouts) {
+		local.collect(mc.file_path, tree.ast)
+		&local
+	} else {
+		layouts
 	}
-	if mut_method_types.len == 0 {
+	dir := struct_layout_dir(mc.file_path)
+	mod := struct_layout_module(tree.ast)
+	for raw_id in tree.ast.file_node_ids {
+		check_vl057_node(tree, flat.NodeId(raw_id), dir, mod, sev, effective, mut mc)
+	}
+}
+
+fn check_vl057_node(tree &MemFlatTree, id flat.NodeId, dir string, mod string, sev config.Severity, layouts &StructLayouts, mut mc MemoryChecker) {
+	if id < 0 {
 		return
 	}
-	root := tree.ast.node(flat.NodeId(tree.ast.file_node_ids.last()))
-	for id in tree.ast.children_of(root) {
-		n := tree.ast.node(id)
-		if n.kind != .struct_decl {
-			continue
-		}
-		if n.generic_params().len == 0 {
-			continue
-		}
-		struct_name := strip_generic_type_base(n.value_text())
-		if !mut_method_types[struct_name] {
-			continue
-		}
-		for cid in tree.ast.children_of(n) {
-			f := tree.ast.node(cid)
-			if f.kind != .field_decl {
-				continue
-			}
-			if is_fixed_array_type_text(f.typ_text()) {
-				pos := tree.source_pos(f.pos)
-				mc.emit('mem-generic-fixed-array-leak', sev, pos.line_nr, pos.col,
-					'generic struct with fixed-size array field and mut methods heap-promotes stack locals via memdup under V 0.5.3 -gc none; use explicit scalar fields or heap backing')
+	n := tree.ast.node(id)
+	match n.kind {
+		.file, .block {
+			for child in tree.ast.children_of(n) {
+				check_vl057_node(tree, child, dir, mod, sev, layouts, mut mc)
 			}
 		}
+		.comptime_if {
+			for branch := 0; branch < n.children_count && branch < 2; branch++ {
+				check_vl057_node(tree, tree.ast.child(n, branch), dir, mod, sev, layouts, mut mc)
+			}
+		}
+		.struct_decl {
+			if n.generic_params().len == 0 {
+				return
+			}
+			struct_name := strip_generic_type_base(n.value_text())
+			if struct_name == '' || !layouts.has_mut_method(dir, mod, struct_name) {
+				return
+			}
+			for cid in tree.ast.children_of(n) {
+				f := tree.ast.node(cid)
+				if f.kind != .field_decl {
+					continue
+				}
+				ftyp := struct_field_type_text(f)
+				if is_fixed_array_value_type(ftyp) {
+					pos := tree.source_pos(f.pos)
+					mc.emit('mem-generic-fixed-array-leak', sev, pos.line_nr, pos.col,
+						'generic struct with fixed-size array field and mut methods heap-promotes stack locals via memdup under V 0.5.3 -gc none; use explicit scalar fields or heap backing')
+					continue
+				}
+				target := value_struct_field_target(ftyp)
+				if target == '' {
+					continue
+				}
+				chain := layouts.find_transitive_fixed_array_chain(dir, mod, struct_name, target)
+				if chain != '' {
+					pos := tree.source_pos(f.pos)
+					msg := format_transitive_fixed_array_message(chain)
+					unsafe { chain.free() }
+					mc.emit('mem-generic-fixed-array-leak', sev, pos.line_nr, pos.col, msg)
+				}
+			}
+		}
+		else {}
 	}
 }
 

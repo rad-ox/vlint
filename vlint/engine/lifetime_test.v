@@ -126,6 +126,39 @@ fn probe(cur u64, delta u64, max u64, n int) !&u8 {
 	}
 }
 
+fn test_transitive_generic_fixed_array_state_is_reclaimed_between_runs() {
+	policy := config.Policy{
+		version:   2
+		gc_none:   true
+		v_version: '0.5.3'
+		v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
+		rules:     {
+			'mem-generic-fixed-array-leak': config.Severity.error
+		}
+	}
+	sources := {
+		'tensor/shape.v':  'module tensor\npub struct Shape {\n\tdims [16]i64\n\tndim int\n}\n'
+		'tensor/layout.v': 'module tensor\npub struct TensorLayout {\n\tshp Shape\n\toff i64\n}\n'
+		'tensor/tensor.v': 'module tensor\npub struct Tensor[T] {\n\tlayout TensorLayout\n\tval    T\n}\n'
+		'tensor/ops.v':    'module tensor\npub fn (mut t Tensor[T]) set(v T) {\n\tt.val = v\n}\n'
+	}
+	build := map[string]string{}
+	defer {
+		unsafe {
+			policy.rules.free()
+			sources.free()
+			build.free()
+		}
+	}
+	for _ in 0 .. 6 {
+		report := run_on_memory(policy, sources, build, '')
+		defer { release_lifetime_findings(report.findings) }
+		assert report.findings.len == 1
+		assert report.findings[0].file == 'tensor/tensor.v'
+		assert report.findings[0].rule_id == 'mem-generic-fixed-array-leak'
+	}
+}
+
 fn test_kernel_and_numeric_rule_state_is_reclaimed_between_runs() {
 	policy := config.Policy{
 		gc_none: true

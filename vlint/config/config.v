@@ -4,7 +4,7 @@ import hash.fnv1a
 import os
 import strings
 
-pub const vlint_version = '0.3.3'
+pub const vlint_version = '0.3.4'
 pub const pinned_v_version = '0.5.3'
 
 pub enum Severity {
@@ -1314,6 +1314,7 @@ enum RuleNeed {
 	comptime
 	storage
 	vlib_shadowing
+	struct_layouts
 }
 
 fn (need RuleNeed) matches(meta RuleMeta) bool {
@@ -1323,6 +1324,7 @@ fn (need RuleNeed) matches(meta RuleMeta) bool {
 		.comptime { meta.prepare.comptime_decls }
 		.storage { meta.prepare.storage_effects }
 		.vlib_shadowing { meta.prepare.vlib_shadowing }
+		.struct_layouts { meta.prepare.struct_layouts }
 	}
 }
 
@@ -1385,6 +1387,16 @@ pub fn (p Policy) any_rule_needs_storage_for(file_path string) bool {
 // any_rule_needs_vlib_shadowing reports whether any policy layer enables vlib shadow preparation.
 pub fn (p Policy) any_rule_needs_vlib_shadowing() bool {
 	return p.any_rule_needs(.vlib_shadowing, false, '')
+}
+
+// any_rule_needs_struct_layouts reports whether any policy layer enables struct layout preparation.
+pub fn (p Policy) any_rule_needs_struct_layouts() bool {
+	return p.any_rule_needs(.struct_layouts, false, '')
+}
+
+// any_rule_needs_struct_layouts_for reports whether an effective rule needs struct layout preparation.
+pub fn (p Policy) any_rule_needs_struct_layouts_for(file_path string) bool {
+	return p.any_rule_needs(.struct_layouts, true, file_path)
 }
 
 pub struct PathExplanation {

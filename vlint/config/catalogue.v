@@ -26,6 +26,7 @@ pub:
 	comptime_decls  bool
 	storage_effects bool
 	vlib_shadowing  bool
+	struct_layouts  bool
 }
 
 pub struct RuleMeta {
