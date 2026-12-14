@@ -387,6 +387,17 @@ fn test_build_prod_lto_checks_multiline_shell_build() {
 	assert findings.len == 1 && findings[0].line == 2
 }
 
+fn test_build_prod_lto_handles_quoted_env_assignments() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	src := 'build-bad:\n\tTMPDIR=\'\$(CURDIR)/.build/tmp\' \'\$(V)\' -prod -cflags -ffp-contract=off cmd/app\n\tTMPDIR="\$(CURDIR)/tmp" VTMP="\$(CURDIR)/tmp" \\\n\t\t\'\$(V)\' -prod -cflags -ffp-contract=off cmd/app\nbuild-ok:\n\tTMPDIR=\'\$(CURDIR)/.build/tmp\' \'\$(V)\' -prod -cflags -ffp-contract=off -cflags -fno-lto cmd/app\n'
+	findings := check_build_file('Makefile', src, prod_lto_policy())
+	assert findings.map(it.line) == [2, 3]
+	assert findings.all(it.rule_id == 'build-prod-lto-perf' && it.severity == .warn)
+}
+
 fn test_build_fast_math_flags_build_recipe() {
 	run_build_file_case('build-fast-math-fp-conflict-flags-fast-math-in-build-recipe',
 		'test_build_fast_math_flags_build_recipe', true)

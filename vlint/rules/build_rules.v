@@ -1065,7 +1065,32 @@ fn build_compiler_args(command string, v_only bool) ?string {
 			'\${CC}', '$(CXX)', '\${CXX}'] {
 			return unsafe { command.substr_unsafe(end, command.len) }
 		}
-		if !word.contains('=') && name !in ['env', 'ccache', 'sccache', 'exec'] {
+		if word.contains('=') {
+			for end < command.len {
+				c := command[end]
+				if c in [`'`, `"`] {
+					end++
+					for end < command.len && command[end] != c {
+						if c == `"` && command[end] == `\\` && end + 1 < command.len {
+							end += 2
+							continue
+						}
+						end++
+					}
+					if end < command.len {
+						end++
+					}
+					continue
+				}
+				if build_word_break(c) {
+					break
+				}
+				end++
+			}
+			start = end
+			continue
+		}
+		if name !in ['env', 'ccache', 'sccache', 'exec'] {
 			return none
 		}
 		start = end
