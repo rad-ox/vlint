@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "vlint-rules-memory-lifetime"
-intent = "Detect push-then-free use-after-free, invalid deep frees of borrowed string slices, and element frees followed by a deep free."
+intent = "Detect push-then-free use-after-free, invalid string-slice deep frees, and unsafe mutable aliases of immutable references."
 
 [use]
 profile = "vlint-cli@1"
@@ -72,8 +72,27 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.mem-unsafe-mut-alias-hazard-flags-immutable-reference-aliases]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-unsafe-mut-alias-hazard_bad.v"
+when.gc_none = false
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-unsafe-mut-alias-hazard"] }
+then.diagnostic_count = 4
+
+[cases.mem-unsafe-mut-alias-hazard-allows-mutable-references-and-value-copies]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-unsafe-mut-alias-hazard_good.v"
+when.gc_none = true
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
 [approval]
-behavior_ref = "dr2b:7c74c610ea2d"
+behavior_ref = "dr2b:d5baf4b6d140"
 assurance_ref = "dr2a:9be820b1a5cf"
 by = "Lukasz Radkiewicz"
-at = 2026-12-10T15:50:06Z
+at = 2026-12-14T15:05:29Z

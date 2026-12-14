@@ -9,4 +9,7 @@ const memory_lifetime_catalogue = [
 		'all', 'Deep-freeing a string slice also frees borrowed strings.', 'Free only the backing storage unless every element is owned.'),
 	describe_rule('mem-elem-deep-free-uaf', memory_lifetime_family, 'safety', 'critical', true, 'all',
 		'Deep-freeing a string slice repeats earlier element frees.', 'Choose one element-release path and release backing storage exactly once.'),
+	describe_rule('mem-unsafe-mut-alias-hazard', memory_lifetime_family, 'safety', 'high',
+		false, 'all', 'A mutable alias inside unsafe bypasses an immutable reference binding.',
+		'Keep the alias immutable, copy the value, or require a mutable reference from the caller.'),
 ]!

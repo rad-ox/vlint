@@ -23,9 +23,10 @@ fn lifetime_test_policy(gc_none bool) config.Policy {
 		version:                  2
 		gc_none:                  gc_none
 		rules:                    {
-			'mem-push-free-uaf':      config.Severity.error
-			'mem-borrowed-slice-uaf': config.Severity.error
-			'mem-elem-deep-free-uaf': config.Severity.error
+			'mem-push-free-uaf':           config.Severity.error
+			'mem-borrowed-slice-uaf':      config.Severity.error
+			'mem-elem-deep-free-uaf':      config.Severity.error
+			'mem-unsafe-mut-alias-hazard': config.Severity.error
 		}
 		owned_string_slice_ctors: ['fixture.owned_words']
 	}
@@ -97,6 +98,81 @@ fn work(s string) {
 		unsafe { x.free() }
 	}
 	unsafe { (&array(&xs)).free() }
+}
+'
+		}
+		'mem-unsafe-mut-alias-hazard_bad.v' {
+			'module demo
+struct Item {
+mut:
+	val int
+}
+fn from_param(p &Item) {
+	unsafe {
+		mut q := p
+		q.val = 1
+	}
+}
+fn from_cast(p &Item) int {
+	return unsafe {
+		if p.val == 0 {
+			mut q := &Item((p))
+			q.val = 1
+		}
+		p.val
+	}
+}
+fn (p &Item) from_receiver() {
+	unsafe { mut q := (p) }
+}
+fn from_local() {
+	x := Item{}
+	p := (&x)
+	unsafe { mut q := p }
+}
+'
+		}
+		'mem-unsafe-mut-alias-hazard_good.v' {
+			'module demo
+struct Item {
+mut:
+	val int
+}
+fn (mut p Item) from_mutable_receiver() {
+	unsafe { mut q := p }
+}
+fn (p Item) from_value_receiver() {
+	unsafe { mut q := p }
+}
+fn from_mutable_param(mut p &Item) {
+	unsafe {
+		mut q := p
+		mut r := &Item(p)
+	}
+}
+fn no_alias(p &Item, n int) {
+	mut outside := unsafe { p }
+	mut local := &Item{}
+	x := 42
+	item := Item{}
+	mut addressed := Item{}
+	mut local_ref := &addressed
+	unsafe {
+		q := p
+		mut cloned := p.clone()
+		mut literal := Item{val: 1}
+		mut copied := *p
+		mut copy_again := copied
+		mut alias := local
+		mut alias_ref := &Item(local_ref)
+		mut integer := 0
+		mut ptr := nil
+		mut cast_nil := &u8(nil)
+		mut value := x
+		mut param_value := n
+		mut literal_value := item
+		mut from_integer := &Item(n)
+	}
 }
 '
 		}
@@ -209,6 +285,16 @@ fn test_elem_deep_free_uaf_flags_elem_free_then_deep_free() {
 fn test_elem_deep_free_uaf_allows_elem_free_then_backing_free() {
 	run_memory_lifetime_case('mem-elem-deep-free-uaf-allows-elem-free-then-backing-free',
 		'test_elem_deep_free_uaf_allows_elem_free_then_backing_free', false)
+}
+
+fn test_unsafe_mut_alias_hazard_flags_immutable_reference_aliases() {
+	run_memory_lifetime_case('mem-unsafe-mut-alias-hazard-flags-immutable-reference-aliases',
+		'test_unsafe_mut_alias_hazard_flags_immutable_reference_aliases', true)
+}
+
+fn test_unsafe_mut_alias_hazard_allows_mutable_references_and_value_copies() {
+	run_memory_lifetime_case('mem-unsafe-mut-alias-hazard-allows-mutable-references-and-value-copies',
+		'test_unsafe_mut_alias_hazard_allows_mutable_references_and_value_copies', false)
 }
 
 fn test_lifetime_rules_follow_reassignment_defer_and_slice_ownership() {

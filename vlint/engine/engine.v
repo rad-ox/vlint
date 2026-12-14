@@ -824,7 +824,7 @@ fn (mut shard LintShard) prepare(root string, v_sources map[string]string, prefs
 			shard.float_guards[helper] = true
 		}
 		if prove_comptime {
-			shard.guarded.collect(a)
+			shard.guarded.collect(path, a)
 		}
 		if prove_struct_layouts {
 			shard.struct_layouts.collect(path, a)

@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5d87bf.svg)
-[![72 rules](https://img.shields.io/badge/rules-72-2ea44f.svg)](#rule-catalogue)
+[![74 rules](https://img.shields.io/badge/rules-74-2ea44f.svg)](#rule-catalogue)
 [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-rad--ox-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/rad-ox)
 
 Incremental AST and policy linter for V repositories, written in zero-dependency
@@ -10,11 +10,11 @@ V (`-gc none`). Missing or invalid project policy fails closed.
 
 ## Why vlint?
 
-**Default GC:** 35 rules are GC-independent. They cover C interop, portability,
+**Default GC:** 45 rules are GC-independent. They cover C interop, portability,
 build recipes, correctness, and avoidable work. Which rules run still depends on
 the configured severities and target V version.
 
-**Manual memory:** `[profile] gc_none = true` makes 26 additional rules eligible,
+**Manual memory:** `[profile] gc_none = true` makes 29 additional rules eligible,
 subject to severity and version gates. They cover leaks, ownership, and lifetime
 hazards. Enable them in `[rules.memory]` or start with the `gc-none-v053` template.
 That template also enables the `mem-posix-stat-leak` advisory for direct libc-backed
@@ -375,6 +375,7 @@ rule's category or applicability.
 | `build-fast-math-fp-conflict` | `build` | `build` | `correctness` | `high` | `vlint-rules-build` | `code_invariant` | - |
 | `build-os-suffix-hazard` | `build` | `build_platform` | `portability` | `medium` | `vlint-rules-build-platform` | `code_invariant` | - |
 | `build-prod-fp-contract-hazard` | `build` | `build` | `correctness` | `high` | `vlint-rules-build` | `code_invariant` | - |
+| `build-prod-lto-perf` | `build` | `build` | `performance` | `medium` | `vlint-rules-build` | `compiler_bug` | https://github.com/vlang/v/issues/34194 |
 | `build-submodule-vlib-conflict` | `build` | `build_shadow` | `portability` | `high` | `vlint-rules-build-shadow` | `code_invariant` | - |
 | `build-vet-stdout-unchecked` | `build` | `build` | `correctness` | `high` | `vlint-rules-build` | `code_invariant` | - |
 | `ffi-aligned-alloc-hazard` | `ffi` | `ffi` | `portability` | `high` | `vlint-rules-ffi` | `code_invariant` | - |
@@ -438,6 +439,7 @@ rule's category or applicability.
 | `mem-struct-ptr-eq-hazard` | `memory` | `memory_tasks` | `safety` | `critical` | `vlint-rules-memory-tasks` | `compiler_bug` | https://github.com/vlang/v/issues/33854 |
 | `mem-to-wide-buf-leak` | `memory` | `memory_core` | `correctness` | `high` | `vlint-rules-memory-core` | `code_invariant` | - |
 | `mem-typed-array-uaf` | `memory` | `memory_alloc` | `safety` | `critical` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-unsafe-mut-alias-hazard` | `memory` | `memory_lifetime` | `safety` | `high` | `vlint-rules-memory-lifetime` | `code_invariant` | - |
 | `mem-unsigned-add-overflow` | `memory` | `memory_collections` | `safety` | `high` | `vlint-rules-memory-collections` | `code_invariant` | - |
 | `mem-unsigned-mul-overflow` | `memory` | `memory_collections` | `safety` | `high` | `vlint-rules-memory-collections` | `code_invariant` | - |
 | `mem-vcalloc-unchecked` | `memory` | `memory_collections` | `safety` | `high` | `vlint-rules-memory-collections` | `code_invariant` | - |

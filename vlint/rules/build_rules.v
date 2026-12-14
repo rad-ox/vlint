@@ -47,7 +47,7 @@ pub fn check_comptime_symmetry(units []ParsedUnit, pol config.Policy) []config.F
 	mut decls := ComptimeDecls{}
 	defer { decls.free() }
 	for unit in units {
-		decls.collect(unit.ast)
+		decls.collect(unit.path, unit.ast)
 	}
 	mut out := []config.Finding{cap: 8}
 	unsafe { out.flags.set(.noslices) }
@@ -168,8 +168,50 @@ fn comptime_module(a &flat.FlatAst) string {
 	return 'main'
 }
 
+fn file_comptime_guard(path string) string {
+	mut start := 0
+	for i, ch in path {
+		if ch in [`/`, `\\`] {
+			start = i + 1
+		}
+	}
+	file := unsafe { path.substr_unsafe(start, path.len) }
+	if !file.ends_with('.v') {
+		return ''
+	}
+	mut end := file.len - if file.ends_with('.c.v') { 4 } else { 2 }
+	stem := unsafe { file.substr_unsafe(0, end) }
+	if stem.ends_with('_test') {
+		end -= 5
+	}
+	// V prefers the first _notd_ marker to any _d_ marker in the basename.
+	notd := file.index('_notd_') or { -1 }
+	flag_start := if notd >= 0 {
+		notd + 6
+	} else {
+		(file.index('_d_') or { return '' }) + 3
+	}
+	if flag_start >= end || !(file[flag_start].is_letter() || file[flag_start] == `_`) {
+		return ''
+	}
+	flag := unsafe { file.substr_unsafe(flag_start, end) }
+	for ch in flag {
+		if !ch.is_alnum() && ch != `_` {
+			return ''
+		}
+	}
+	negation := if notd >= 0 { '!' } else { '' }
+	return '${negation}${flag} ?'
+}
+
 // collect indexes both feature-guarded declarations and declarations with no feature dependency.
-pub fn (mut index ComptimeDecls) collect(a &flat.FlatAst) {
+pub fn (mut index ComptimeDecls) collect(path string, a &flat.FlatAst) {
+	inherited := file_comptime_guard(path)
+	defer { unsafe { inherited.free() } }
+	// A conditional test stub cannot supply a fallback for a production declaration.
+	if inherited != '' && (path.ends_with('_test.v') || path.ends_with('_test.c.v')) {
+		return
+	}
 	attrs := comptime_attrs(a)
 	defer { unsafe { attrs.free() } }
 	mod := comptime_module(a)
@@ -181,7 +223,7 @@ pub fn (mut index ComptimeDecls) collect(a &flat.FlatAst) {
 	}
 	index.heads.reserve(u32(index.heads.len + count))
 	for raw_id in a.file_node_ids {
-		collect_comptime_decls(a, flat.NodeId(raw_id), mod, '', attrs, mut index)
+		collect_comptime_decls(a, flat.NodeId(raw_id), mod, inherited, attrs, mut index)
 	}
 }
 
@@ -193,6 +235,7 @@ pub fn check_file_comptime(u ParsedUnit, pol config.Policy, decls ComptimeDecls)
 	}
 	attrs := comptime_attrs(u.ast)
 	mod := comptime_module(u.ast)
+	inherited := file_comptime_guard(u.path)
 	mut active := []ComptimeGuard{cap: 8}
 	mut out := []config.Finding{cap: 8}
 	unsafe {
@@ -203,7 +246,11 @@ pub fn check_file_comptime(u ParsedUnit, pol config.Policy, decls ComptimeDecls)
 		unsafe {
 			active.free()
 			attrs.free()
+			inherited.free()
 		}
+	}
+	if inherited != '' {
+		active << ComptimeGuard{ text: inherited }
 	}
 	for raw_id in u.ast.file_node_ids {
 		check_unit_calls(u, flat.NodeId(raw_id), mod, flat.NodeId(-1), sev_comptime, decls, attrs,
@@ -607,26 +654,27 @@ fn short_fn_name(name string) string {
 	return name
 }
 
-// check_build_file checks for unchecked vet output and unsafe floating-point build flags.
+// check_build_file checks V toolchain commands and build flags.
 pub fn check_build_file(file_path string, content string, pol config.Policy) []config.Finding {
 	sev_vet_stdout := pol.effective_severity('build-vet-stdout-unchecked', file_path)
 	sev_prod_fp := pol.effective_severity('build-prod-fp-contract-hazard', file_path)
 	sev_fast_math := pol.effective_severity('build-fast-math-fp-conflict', file_path)
-	if sev_vet_stdout == .off && sev_prod_fp == .off && sev_fast_math == .off {
+	sev_prod_lto := pol.effective_severity('build-prod-lto-perf', file_path)
+	if sev_vet_stdout == .off && sev_prod_fp == .off && sev_fast_math == .off && sev_prod_lto == .off {
 		return []config.Finding{}
 	}
 
 	flags := if sev_prod_fp != .off { global_ffp_variables(content) } else { map[string]bool{} }
 	defer { unsafe { flags.free() } }
 	global_ffp_contract_off := flags['CFLAGS'] || flags['VFLAGS']
-	mut vars := if sev_fast_math != .off {
-		build_fast_math_variables(content)
+	mut vars := if sev_fast_math != .off || sev_prod_lto != .off {
+		build_flag_variables(content)
 	} else {
 		BuildFlagVariables{}
 	}
 	defer { vars.free() }
 	mut target := ''
-	mut out := []config.Finding{cap: (content.count('\n') + 1) * 3}
+	mut out := []config.Finding{cap: (content.count('\n') + 1) * 4}
 	mut line_nr := 1
 	mut pos := 0
 	mut command_end := -1
@@ -656,8 +704,8 @@ pub fn check_build_file(file_path string, content string, pol config.Policy) []c
 				}
 			}
 		}
-		if ((sev_prod_fp != .off && !global_ffp_contract_off) || sev_fast_math != .off)
-			&& pos > command_end {
+		if ((sev_prod_fp != .off && !global_ffp_contract_off) || sev_fast_math != .off
+			|| sev_prod_lto != .off) && pos > command_end {
 			command_end = build_command_end(content, pos)
 			command := trim_ascii_spaces(unsafe { content.substr_unsafe(pos, command_end) })
 			if sev_prod_fp != .off && !global_ffp_contract_off && command.len > 0
@@ -674,11 +722,13 @@ pub fn check_build_file(file_path string, content string, pol config.Policy) []c
 						raw_line)
 				}
 			}
-			if sev_fast_math != .off && command.len > 0 && command[0] != `#` {
+			if (sev_fast_math != .off || sev_prod_lto != .off) && command.len > 0 && command[0] != `#` {
 				if raw_line[0] != `\t` && vars.scoped.len > 0 {
 					target = build_recipe_target(command) or { target }
 				}
-				if recipe_enables_fast_math(command, target, vars) {
+				mut local := scoped_build_flags(target, vars)
+				defer { free_build_flag_values(mut local) }
+				if sev_fast_math != .off && recipe_enables_fast_math(command, vars.global, local) {
 					out << config.Finding{
 						file:        file_path
 						line:        line_nr
@@ -687,6 +737,18 @@ pub fn check_build_file(file_path string, content string, pol config.Policy) []c
 						severity:    sev_fast_math
 						message:     'fast-math build flag (-ffast-math / -Ofast / /fp:fast) breaks IEEE-754 NaN/Inf guards (e.g. math.is_nan/is_inf); remove or isolate to a dedicated benchmark recipe'
 						fingerprint: config.make_fingerprint(file_path, 'build-fast-math-fp-conflict',
+							raw_line)
+					}
+				}
+				if sev_prod_lto != .off && recipe_enables_prod_lto(command, vars.global, local) {
+					out << config.Finding{
+						file:        file_path
+						line:        line_nr
+						col:         1
+						rule_id:     'build-prod-lto-perf'
+						severity:    sev_prod_lto
+						message:     'v -prod enables LTO on monolithic C output; pass -cflags -fno-lto unless cross-TU LTO is intentional'
+						fingerprint: config.make_fingerprint(file_path, 'build-prod-lto-perf',
 							raw_line)
 					}
 				}
@@ -869,7 +931,7 @@ fn record_build_flag(a BuildAssignment, mut values map[string]BuildFlagValue) {
 	}
 }
 
-fn build_fast_math_variables(content string) BuildFlagVariables {
+fn build_flag_variables(content string) BuildFlagVariables {
 	mut vars := BuildFlagVariables{}
 	mut pos := 0
 	for pos < content.len {
@@ -970,7 +1032,7 @@ fn next_build_shell_break(command string, start int) int {
 	return command.len
 }
 
-fn is_compiler_command(command string) bool {
+fn build_compiler_args(command string, v_only bool) ?string {
 	mut start := 0
 	for start < command.len {
 		if build_word_break(command[start]) || command[start] in [`@`, `-`, `+`] {
@@ -993,24 +1055,26 @@ fn is_compiler_command(command string) bool {
 				sub_end++
 			}
 			sub := unsafe { command.substr_unsafe(end, sub_end) }
-			return sub != '' && sub !in ['version', 'vet', 'fmt', 'doctor', 'help', 'doc', 'repl',
-				'-version', '--version', '-h', '--help']
+			if sub == '' || sub in ['version', 'vet', 'fmt', 'doctor', 'help', 'doc', 'repl', '-version',
+				'--version', '-h', '--help'] {
+				return none
+			}
+			return unsafe { command.substr_unsafe(end, command.len) }
 		}
-		if name in ['cc', 'gcc', 'clang', 'cl', 'cl.exe', 'c++', 'g++', 'clang++', '$(CC)', '\${CC}',
-			'$(CXX)', '\${CXX}'] {
-			return true
+		if !v_only && name in ['cc', 'gcc', 'clang', 'cl', 'cl.exe', 'c++', 'g++', 'clang++', '$(CC)',
+			'\${CC}', '$(CXX)', '\${CXX}'] {
+			return unsafe { command.substr_unsafe(end, command.len) }
 		}
 		if !word.contains('=') && name !in ['env', 'ccache', 'sccache', 'exec'] {
-			return false
+			return none
 		}
 		start = end
 	}
-	return false
+	return none
 }
 
-fn recipe_enables_fast_math(command string, target string, vars BuildFlagVariables) bool {
+fn scoped_build_flags(target string, vars BuildFlagVariables) map[string]BuildFlagValue {
 	mut local := map[string]BuildFlagValue{}
-	defer { free_build_flag_values(mut local) }
 	for item in vars.scoped {
 		if target == item.target {
 			a := item.assignment
@@ -1020,18 +1084,129 @@ fn recipe_enables_fast_math(command string, target string, vars BuildFlagVariabl
 			record_build_flag(a, mut local)
 		}
 	}
+	return local
+}
+
+fn recipe_enables_fast_math(command string, global map[string]BuildFlagValue, local map[string]BuildFlagValue) bool {
 	mut start := 0
 	for start < command.len {
 		end := next_build_shell_break(command, start)
 		part := unsafe { command.substr_unsafe(start, end) }
-		if is_compiler_command(part) {
+		if _ := build_compiler_args(part, false) {
 			mut fp := FastMathFlags{}
 			for name in ['CFLAGS', 'VFLAGS', 'MODE_FLAGS']! {
-				val := local[name] or { vars.global[name] }
-				fp.scan_flags(val.text, vars.global, local, 0)
+				val := local[name] or { global[name] }
+				fp.scan_flags(val.text, global, local, 0)
 			}
-			fp.scan_flags(part, vars.global, local, 0)
+			fp.scan_flags(part, global, local, 0)
 			if fp.fast || fp.finite || fp.msvc {
+				return true
+			}
+		}
+		if end < command.len && command[end] == `#` {
+			break
+		}
+		start = end + 1
+	}
+	return false
+}
+
+struct ProdLtoFlags {
+mut:
+	prod            bool
+	no_default_lto  bool
+	lto             i8
+	object_input    bool
+	expect_cflags   bool
+	expansions_left int = 512
+}
+
+fn (mut flags ProdLtoFlags) scan_cflags(text string) {
+	mut start := 0
+	for start < text.len {
+		if build_word_break(text[start]) {
+			start++
+			continue
+		}
+		mut end := start
+		for end < text.len && !build_word_break(text[end]) {
+			end++
+		}
+		word := unsafe { text.substr_unsafe(start, end) }
+		if word == '-fno-lto' {
+			flags.lto = -1
+		} else if word == '-flto' || word.starts_with('-flto=') {
+			flags.lto = 1
+		} else if !word.starts_with('-') && (word.ends_with('.o') || word.ends_with('.obj')) {
+			flags.object_input = true
+		}
+		start = end
+	}
+}
+
+fn (mut flags ProdLtoFlags) scan_v_args(text string, global map[string]BuildFlagValue, local map[string]BuildFlagValue, depth int) {
+	if depth > 16 {
+		return
+	}
+	mut start := 0
+	for start < text.len {
+		if text[start] in [` `, `\t`, `\n`, `\r`, `\\`] {
+			start++
+			continue
+		}
+		quote := text[start]
+		quoted := quote in [`'`, `"`]
+		word_start := if quoted { start + 1 } else { start }
+		mut end := word_start
+		for end < text.len && (if quoted {
+			text[end] != quote
+		} else {
+			!build_word_break(text[end])
+		}) {
+			end++
+		}
+		word := unsafe { text.substr_unsafe(word_start, end) }
+		start = if quoted || end == start { end + 1 } else { end }
+		close := build_variable_end(word, 0)
+		if close >= 0 && close == word.len - 1 && flags.expansions_left > 0 {
+			name := unsafe { word.substr_unsafe(2, close) }
+			val := local[name] or { global[name] }
+			if val.text != '' {
+				flags.expansions_left--
+				if quoted && flags.expect_cflags {
+					flags.scan_cflags(val.text)
+					flags.expect_cflags = false
+				} else {
+					flags.scan_v_args(val.text, global, local, depth + 1)
+				}
+			}
+		} else if flags.expect_cflags {
+			flags.scan_cflags(word)
+			flags.expect_cflags = false
+		} else if word == '-cflags' || word == '-ldflags' {
+			flags.expect_cflags = true
+		} else if word == '-prod' {
+			flags.prod = true
+		} else if word in ['-no-prod-options', '-parallel-cc', '-shared'] {
+			flags.no_default_lto = true
+		} else if word in ['run', 'test'] {
+			break
+		}
+	}
+}
+
+fn recipe_enables_prod_lto(command string, global map[string]BuildFlagValue, local map[string]BuildFlagValue) bool {
+	mut start := 0
+	for start < command.len {
+		end := next_build_shell_break(command, start)
+		part := unsafe { command.substr_unsafe(start, end) }
+		if args := build_compiler_args(part, true) {
+			mut flags := ProdLtoFlags{}
+			vflags := local['VFLAGS'] or { global['VFLAGS'] }
+			flags.scan_v_args(vflags.text, global, local, 0)
+			flags.scan_v_args(args, global, local, 0)
+			if flags.prod && !flags.object_input && flags.lto >= 0
+				&& (!flags.no_default_lto || flags.lto > 0) {
 				return true
 			}
 		}

@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "vlint-rules-build"
-intent = "Detect asymmetric $if comptime flag call sites across V files (allowing compiler-elided void @[if ...] calls) and build-file V toolchain hazards (v vet unchecked stdout/stderr, missing -ffp-contract=off in -prod, and -ffast-math / /fp:fast strict-FP conflicts)."
+intent = "Detect asymmetric compile-time feature guards across V files (including _d_ and _notd_ suffixes, but allowing compiler-elided void @[if ...] calls) and build hazards (unchecked v vet diagnostics, missing -ffp-contract=off, fast-math conflicts, and implicit LTO in monolithic V production builds)."
 
 [use]
 profile = "vlint-cli@1"
@@ -91,8 +91,83 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.build-comptime-guard-mismatch-flags-unguarded-notd-call]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "file-guard-notd-unguarded"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["build-comptime-guard-mismatch"] }
+then.diagnostic_count = 1
+
+[cases.build-comptime-guard-mismatch-flags-unguarded-d-call]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "file-guard-d-unguarded"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["build-comptime-guard-mismatch"] }
+then.diagnostic_count = 1
+
+[cases.build-comptime-guard-mismatch-allows-symmetric-inline-guard]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "file-guard-notd-inline"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.build-comptime-guard-mismatch-allows-symmetric-file-guard]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "file-guard-notd-symmetric"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.build-comptime-guard-mismatch-allows-complementary-file-declarations]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "file-guard-complementary"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.build-prod-lto-perf-flags-implicit-lto]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "Makefile.build-prod-lto-perf_bad"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["build-prod-lto-perf"] }
+then.diagnostic_count = 1
+
+[cases.build-prod-lto-perf-allows-separate-cflags]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "Makefile.build-prod-lto-perf_separate"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.build-prod-lto-perf-allows-quoted-cflags]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "Makefile.build-prod-lto-perf_quoted"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.build-prod-lto-perf-allows-non-production-build]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "Makefile.build-prod-lto-perf_dev"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
 [approval]
-behavior_ref = "dr2b:093db7f4c270"
+behavior_ref = "dr2b:173abd3f2b1f"
 assurance_ref = "dr2a:953d6f8a0ca9"
 by = "Lukasz Radkiewicz"
-at = 2026-12-10T15:50:06Z
+at = 2026-12-14T15:05:29Z

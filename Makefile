@@ -39,7 +39,7 @@ $(FLAT_DIR)/ready: scripts/prepare-flat.sh $(wildcard scripts/v053-*) toolchain.
 	bash scripts/prepare-flat.sh '$(V)' '$(FLAT_DIR)'
 	touch '$@'
 
-.build/vlint.prod: MODE_FLAGS := -prod -cflags -ffp-contract=off
+.build/vlint.prod: MODE_FLAGS := -prod -cflags -ffp-contract=off -cflags -fno-lto
 .build/vlint.dev .build/vlint.prod: v.mod toolchain.lock Makefile $(V_SOURCES) $(FLAT_DIR)/ready | $(BUILD_PIN)
 	'$(V)' $(V_PATH) -W $(MODE_FLAGS) -gc none -o '$@.tmp' cmd/vlint
 	mv -f '$@.tmp' '$@'

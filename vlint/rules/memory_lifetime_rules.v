@@ -35,6 +35,12 @@ mut:
 }
 
 fn check_lifetime_rules(tree &MemFlatTree, mut mc MemoryChecker) {
+	alias_sev := mc.severity('mem-unsafe-mut-alias-hazard')
+	if alias_sev != .off && mc.src.contains('unsafe') {
+		mut aliases := UnsafeAliasChecker{ severity: alias_sev }
+		defer { unsafe { aliases.mutable_locals.free() } }
+		aliases.visit(tree.root, false, mut mc)
+	}
 	if !mc.pol.gc_none || !mc.src.contains('free') {
 		return
 	}
@@ -58,6 +64,103 @@ fn check_lifetime_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 		}
 	}
 	c.functions(tree.root.stmts, mut mc)
+}
+
+struct UnsafeAliasChecker {
+	severity config.Severity
+mut:
+	mutable_locals map[uint]bool
+}
+
+fn (mut c UnsafeAliasChecker) visit(n &MemFlatNode, in_unsafe bool, mut mc MemoryChecker) {
+	if isnil(n) || n == mc.tree.empty {
+		return
+	}
+	inside := in_unsafe || n.kind == .unsafe_expr || (n.kind == .block && n.is_unsafe)
+	if n.kind == .assign_stmt && n.op == .decl_assign {
+		for i, lhs in n.lefts {
+			// The parser records leading `mut` on the statement and later ones on the identifiers.
+			if lhs.kind != .ident || lhs.is_blank_ident() || !(lhs.is_mut || (i == 0 && n.is_mut)) {
+				continue
+			}
+			c.mutable_locals[uint(lhs)] = true
+			if inside && n.lefts.len == n.rights.len && c.alias_of_immutable_ref(n.rights[i]) {
+				mc.emit('mem-unsafe-mut-alias-hazard', c.severity, lhs.pos.line_nr, lhs.pos.col,
+					'mutable alias of an immutable reference inside unsafe; keep the alias immutable or copy the value')
+			}
+		}
+	}
+	// Follow only syntax edges: a lowered identifier can also link to its initializer.
+	if n.kind != .ident && !n.is_unsafe {
+		c.visit(n.expr, inside, mut mc)
+	}
+	for child in [n.left, n.right, n.init, n.cond, n.inc, n.extra, n.arg, n.low, n.high, n.cap_expr,
+		n.len_expr, n.init_expr, n.update_expr]! {
+		c.visit(child, inside, mut mc)
+	}
+	if n.indices.len == 0 {
+		c.visit(n.index, inside, mut mc)
+	}
+	body := if n.branches.len > 0 {
+		n.branches
+	} else if n.kind != .or_expr {
+		n.stmts
+	} else {
+		mc.tree.empty.stmts
+	}
+	for children in [body, n.exprs, n.args, n.lefts, n.rights, n.fields, n.init_fields, n.lockeds,
+		n.indices, n.keys, n.vals, n.fwidth_exprs, n.precision_exprs]! {
+		for child in children {
+			c.visit(child, inside, mut mc)
+		}
+	}
+	// On an explicit or-expression the inner operand already owns the fallback.
+	for child in n.or_block.stmts {
+		c.visit(child, inside, mut mc)
+	}
+}
+
+fn (c &UnsafeAliasChecker) alias_of_immutable_ref(raw &MemFlatNode) bool {
+	rhs := unwrap_par_expr(raw)
+	source := if rhs.kind == .cast_expr && rhs.typ.is_any_kind_of_pointer() && !rhs.has_arg
+		&& rhs.or_block.kind == .absent {
+		unwrap_par_expr(rhs.expr)
+	} else {
+		rhs
+	}
+	if source.kind != .ident || source.or_block.kind != .absent {
+		return false
+	}
+	binding := source.bound_var() or { return false }
+	return !binding.is_mut && !c.mutable_locals[uint(binding)]
+		&& lifetime_reference_binding(binding, 32)
+}
+
+fn lifetime_reference_binding(binding &MemFlatNode, fuel int) bool {
+	if fuel == 0 {
+		return false
+	}
+	if string(binding.typ).starts_with('&') {
+		return true
+	}
+	init := unwrap_par_expr(binding.expr)
+	if init.or_block.kind != .absent {
+		return false
+	}
+	match init.kind {
+		.prefix_expr {
+			return init.op == .amp
+		}
+		.cast_expr {
+			return string(init.typ).starts_with('&') && unwrap_par_expr(init.expr).kind != .nil
+		}
+		.ident {
+			source := init.bound_var() or { return false }
+			return lifetime_reference_binding(source, fuel - 1)
+		}
+		else {}
+	}
+	return false
 }
 
 fn (mut c LifetimeChecker) functions(stmts []&MemFlatNode, mut mc MemoryChecker) {

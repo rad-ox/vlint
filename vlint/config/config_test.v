@@ -509,7 +509,7 @@ fn test_rule_catalogue_and_spans() {
 	scratch.push()
 	defer { scratch.pop() }
 	validate_catalogue() or { panic(err) }
-	assert rule_count() == 72
+	assert rule_count() == 74
 	metas := all_rule_meta()
 	ids := known_rule_ids()
 	assert metas.len == rule_count()
@@ -569,12 +569,13 @@ fn test_rule_catalogue_origin_metadata() {
 	issue_33857 := 'https://github.com/vlang/v/issues/33857'
 	issue_33871 := 'https://github.com/vlang/v/issues/33871'
 	issue_33872 := 'https://github.com/vlang/v/issues/33872'
+	issue_34194 := 'https://github.com/vlang/v/issues/34194'
 	for id in ids {
 		meta := rule_meta(id) or { panic(err) }
 		assert meta.origin == if id in ['mem-loop-defer-hazard', 'mem-posix-stat-leak',
 			'mem-generic-fixed-array-leak', 'mem-narrow-result-leak', 'mem-or-discard-codegen-bug',
 			'mem-struct-ptr-eq-hazard', 'mem-interface-box-leak', 'ffi-win-macro-conflict',
-			'ffi-win-proto-conflict']! {
+			'ffi-win-proto-conflict', 'build-prod-lto-perf']! {
 			RuleOrigin.compiler_bug
 		} else if id in ['mem-io-break-hazard', 'mem-vlib-log-leak']! {
 			RuleOrigin.vlib_bug
@@ -601,6 +602,8 @@ fn test_rule_catalogue_origin_metadata() {
 			issue_33871
 		} else if id == 'ffi-win-proto-conflict' {
 			issue_33872
+		} else if id == 'build-prod-lto-perf' {
+			issue_34194
 		} else {
 			''
 		}

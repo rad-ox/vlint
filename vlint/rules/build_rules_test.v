@@ -84,6 +84,14 @@ fn run_build_comptime_case(case_id string, test_name string, check_contains bool
 		level:    'unit'
 	}, fn [case_id, check_contains] (mut ctx drift_v.DriftContext) ! {
 		src_name := ctx.when_str(case_id, 'source')!
+		if src_name.starts_with('file-guard-') {
+			findings := check_comptime_symmetry(file_guard_fixture(src_name)!, build_policy())
+			check_build_observation(mut ctx, case_id, findings)!
+			if check_contains {
+				build_require_nonempty_contains(mut ctx, case_id, 'rule_ids')!
+			}
+			return
+		}
 		enterprise_decl := 'module demo\n@[if enterprise_mode]\nfn enterprise_only() int { return 42 }\n'
 		decl_src, caller_src := match src_name {
 			'build-comptime-guard-mismatch_bad_pair' {
@@ -120,6 +128,43 @@ fn run_build_comptime_case(case_id string, test_name string, check_contains bool
 	assert res == 'passed'
 }
 
+fn build_test_unit(path string, src string) ParsedUnit {
+	return ParsedUnit{path, src, parse_build_fixture(path, src)}
+}
+
+fn file_guard_fixture(name string) ![]ParsedUnit {
+	decl := 'module demo\nfn helper() {}\n'
+	caller := 'module demo\nfn entry() { helper() }\n'
+	return match name {
+		'file-guard-notd-unguarded' {
+			[build_test_unit('b_notd_free_only.v', decl), build_test_unit('a.v', caller)]
+		}
+		'file-guard-d-unguarded' {
+			[build_test_unit('b_d_pro.v', decl), build_test_unit('a.v', caller)]
+		}
+		'file-guard-notd-inline' {
+			[
+				build_test_unit('b_notd_free_only.v', decl),
+				build_test_unit('a.v', 'module demo\nfn entry() {\n\t\$if !free_only ? { helper() }\n}\n'),
+			]
+		}
+		'file-guard-notd-symmetric' {
+			[build_test_unit('b_notd_free_only.v', decl),
+				build_test_unit('c_notd_free_only.v', caller)]
+		}
+		'file-guard-complementary' {
+			[
+				build_test_unit('b_d_free_only.v', decl),
+				build_test_unit('b_notd_free_only.v', decl),
+				build_test_unit('a.v', caller),
+			]
+		}
+		else {
+			return error('unknown file guard fixture: ${name}')
+		}
+	}
+}
+
 fn build_file_fixture(name string) !string {
 	return match name {
 		'Makefile.build-vet-stdout-unchecked_bad' {
@@ -140,8 +185,29 @@ fn build_file_fixture(name string) !string {
 		'Makefile.build-fast-math-fp-conflict_good' {
 			'release:\n\tv -prod -cflags -ffp-contract=off -gc none -o app cmd/app\n'
 		}
+		'Makefile.build-prod-lto-perf_bad' {
+			'release:\n\tv -prod -cflags -ffp-contract=off cmd/app\n'
+		}
+		'Makefile.build-prod-lto-perf_separate' {
+			'release:\n\tv -prod -cflags -ffp-contract=off -cflags -fno-lto cmd/app\n'
+		}
+		'Makefile.build-prod-lto-perf_quoted' {
+			"release:\n\tv -prod -cflags '-O2 -fno-lto -ffp-contract=off' cmd/app\n"
+		}
+		'Makefile.build-prod-lto-perf_dev' {
+			'build:\n\tv -gc none cmd/app\n'
+		}
 		else {
 			return error('unknown build file fixture: ${name}')
+		}
+	}
+}
+
+fn prod_lto_policy() config.Policy {
+	return config.Policy{
+		version: 2
+		rules:   {
+			'build-prod-lto-perf': config.Severity.warn
 		}
 	}
 }
@@ -155,7 +221,12 @@ fn run_build_file_case(case_id string, test_name string, check_contains bool) {
 	}, fn [case_id, check_contains] (mut ctx drift_v.DriftContext) ! {
 		src_name := ctx.when_str(case_id, 'source')!
 		content := build_file_fixture(src_name)!
-		findings := check_build_file('Makefile', content, build_policy())
+		policy := if src_name.starts_with('Makefile.build-prod-lto-perf_') {
+			prod_lto_policy()
+		} else {
+			build_policy()
+		}
+		findings := check_build_file('Makefile', content, policy)
 		check_build_observation(mut ctx, case_id, findings)!
 		if check_contains {
 			build_require_nonempty_contains(mut ctx, case_id, 'rule_ids')!
@@ -179,6 +250,61 @@ fn test_build_comptime_allows_void_at_if_elided_call() {
 		'test_build_comptime_allows_void_at_if_elided_call', false)
 }
 
+fn test_build_comptime_flags_unguarded_notd_call() {
+	run_build_comptime_case('build-comptime-guard-mismatch-flags-unguarded-notd-call',
+		'test_build_comptime_flags_unguarded_notd_call', true)
+}
+
+fn test_build_comptime_flags_unguarded_d_call() {
+	run_build_comptime_case('build-comptime-guard-mismatch-flags-unguarded-d-call',
+		'test_build_comptime_flags_unguarded_d_call', true)
+}
+
+fn test_build_comptime_allows_symmetric_inline_guard() {
+	run_build_comptime_case('build-comptime-guard-mismatch-allows-symmetric-inline-guard',
+		'test_build_comptime_allows_symmetric_inline_guard', false)
+}
+
+fn test_build_comptime_allows_symmetric_file_guard() {
+	run_build_comptime_case('build-comptime-guard-mismatch-allows-symmetric-file-guard',
+		'test_build_comptime_allows_symmetric_file_guard', false)
+}
+
+fn test_build_comptime_allows_complementary_file_declarations() {
+	run_build_comptime_case('build-comptime-guard-mismatch-allows-complementary-file-declarations',
+		'test_build_comptime_allows_complementary_file_declarations', false)
+}
+
+fn test_build_comptime_file_guard_handles_platform_and_directory_names() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	decl := 'module demo\nfn helper() {}\n'
+	caller := 'module demo\nfn entry() { helper() }\n'
+	for path in ['b_linux_d_feature.v', 'b_d_feature.c.v']! {
+		findings := check_comptime_symmetry([
+			build_test_unit(path, decl),
+			build_test_unit('a.v', caller),
+		], build_policy())
+		assert findings.len == 1 && findings[0].file == 'a.v'
+	}
+	for path in ['dir_notd_feature/b_linux.v', 'b_d_9invalid.v', 'b_d_invalid-flag.v']! {
+		findings := check_comptime_symmetry([
+			build_test_unit(path, decl),
+			build_test_unit('a.v', caller),
+		], build_policy())
+		assert findings.len == 0
+	}
+	findings := check_comptime_symmetry([
+		build_test_unit('b_d_feature.v', decl),
+		build_test_unit('b_notd_feature_test.v', decl),
+		build_test_unit('c_d_feature_test.v', caller),
+		build_test_unit('a.v', caller),
+	], build_policy())
+	assert findings.len == 1 && findings[0].file == 'a.v'
+}
+
 fn test_build_vet_flags_relying_on_exit_code() {
 	run_build_file_case('build-vet-stdout-unchecked-flags-v-vet-relying-on-exit-code',
 		'test_build_vet_flags_relying_on_exit_code', true)
@@ -197,6 +323,68 @@ fn test_build_prod_fp_flags_missing_ffp_contract_off() {
 fn test_build_prod_fp_allows_ffp_contract_off() {
 	run_build_file_case('build-prod-fp-contract-hazard-allows-prod-build-with-ffp-contract-off',
 		'test_build_prod_fp_allows_ffp_contract_off', false)
+}
+
+fn test_build_prod_lto_flags_implicit_lto() {
+	run_build_file_case('build-prod-lto-perf-flags-implicit-lto',
+		'test_build_prod_lto_flags_implicit_lto', true)
+}
+
+fn test_build_prod_lto_allows_separate_cflags() {
+	run_build_file_case('build-prod-lto-perf-allows-separate-cflags',
+		'test_build_prod_lto_allows_separate_cflags', false)
+}
+
+fn test_build_prod_lto_allows_quoted_cflags() {
+	run_build_file_case('build-prod-lto-perf-allows-quoted-cflags',
+		'test_build_prod_lto_allows_quoted_cflags', false)
+}
+
+fn test_build_prod_lto_allows_non_production_build() {
+	run_build_file_case('build-prod-lto-perf-allows-non-production-build',
+		'test_build_prod_lto_allows_non_production_build', false)
+}
+
+fn test_build_prod_lto_distinguishes_scoped_flags_and_shell_commands() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	src := 'BASE := -prod
+safe: MODE_FLAGS := \$(BASE) -cflags \\
+	-fno-lto
+safe:
+	"\$(V)" \$(BASE) \$(MODE_FLAGS) app
+bad:
+	"\$(V)" \$(BASE) \$(MODE_FLAGS) app # -cflags -fno-lto
+	@echo v -prod app
+	v -prod app && echo -cflags -fno-lto
+	v -prod -cflags "-fno-lto -flto=auto" app
+	v -prod -cflags "-DFLAG=-fno-lto" app
+	v -prod -no-prod-options app
+	v -prod -parallel-cc app
+	v -prod -shared app
+	v -prod -cflags "-flto helpers.o" app
+	v -prod -cflags "-flto -fno-lto" app
+'
+	findings := check_build_file('Makefile', src, prod_lto_policy())
+	assert findings.map(it.line) == [7, 9, 10, 11]
+	assert findings.all(it.rule_id == 'build-prod-lto-perf' && it.severity == .warn)
+}
+
+fn test_build_prod_lto_checks_multiline_shell_build() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	src := '#!/bin/sh
+./v -prod \\
+	-cflags -ffp-contract=off app
+./v -prod \\
+	-cflags -fno-lto app
+'
+	findings := check_build_file('build.sh', src, prod_lto_policy())
+	assert findings.len == 1 && findings[0].line == 2
 }
 
 fn test_build_fast_math_flags_build_recipe() {
