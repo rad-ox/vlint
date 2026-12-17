@@ -4,6 +4,13 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.3.5 — 2026-12-17
+
+- Extend `build-comptime-guard-mismatch` to check `_d_` / `_notd_` compile-time flag files (`vlint/rules/build_rules.v`).
+- Add `build-prod-lto-perf` (`[rules.build]`) to detect `-prod` monolithic builds missing `-fno-lto` (`vlang/v#34194`).
+- Add `mem-unsafe-mut-alias-hazard` (`[rules.memory]`) to detect `&mut` pointer aliasing hazards across `unsafe` / `spawn` boundaries.
+- Handle quoted environment variable assignments in `build_compiler_args`.
+
 ## 0.3.4 — 2026-12-12
 
 - Add opt-in CLI flag `--fail-on-warn` to exit `1` when residual warnings remain after baseline and inline suppressions, uniformly across `text`, `json`, `github`, and `sarif` outputs without altering reported severities.
