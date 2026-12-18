@@ -28,6 +28,7 @@ const memory_tasks_catalogue = [
 			'Allocate shared worker targets explicitly on the heap (`mut x := &T{...}` with `defer { unsafe { free(x) } }`) or take addresses of heap-backed slice elements (`&arr[i]`).')
 		exact_version_pin: true
 		origin:            .compiler_bug
+		upstream_issue:    'https://github.com/vlang/v/issues/35004'
 	},
 	RuleMeta{
 		...describe_rule('mem-struct-ptr-eq-hazard', memory_tasks_family, 'safety', 'critical', false,

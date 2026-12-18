@@ -4,7 +4,9 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
-- Add `mem-spawn-stack-addr-leak` (`memory_tasks`, V 0.5.3 `-gc none`, `compiler_bug`): detects stack-local addresses (`&local`, `voidptr(&local)`, `mut local`, or local slices/aggregates holding `&local`) flowing into `spawn` / `go` arguments where V 0.5.3 `mark_spawn_argument_address_escapes` silently heap-promotes the local via `memdup` without a matching `free`.
+## 0.3.6
+
+- Add `mem-spawn-stack-addr-leak` (`memory_tasks`, V 0.5.3 `-gc none`, `compiler_bug`): detects stack-local addresses (`&local`, `voidptr(&local)`, `mut local`, or local slices/aggregates holding `&local`) flowing into `spawn` / `go` arguments where V 0.5.3 `mark_spawn_argument_address_escapes` silently heap-promotes the local via `memdup` without a matching `free` ([vlang/v#35004](https://github.com/vlang/v/issues/35004)).
 - Add `mem-uninit-voidptr-hazard` (`memory_tasks`, `code_invariant`, `warn`): detects `[]Struct{len: ...}` allocations without `init:` when `Struct` declares a `voidptr` field with no default value.
 ## 0.3.5 — 2026-12-17
 

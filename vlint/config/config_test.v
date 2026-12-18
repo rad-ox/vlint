@@ -570,6 +570,7 @@ fn test_rule_catalogue_origin_metadata() {
 	issue_33871 := 'https://github.com/vlang/v/issues/33871'
 	issue_33872 := 'https://github.com/vlang/v/issues/33872'
 	issue_34194 := 'https://github.com/vlang/v/issues/34194'
+	issue_35004 := 'https://github.com/vlang/v/issues/35004'
 	for id in ids {
 		meta := rule_meta(id) or { panic(err) }
 		assert meta.origin == if id in ['mem-loop-defer-hazard', 'mem-posix-stat-leak',
@@ -604,6 +605,8 @@ fn test_rule_catalogue_origin_metadata() {
 			issue_33872
 		} else if id == 'build-prod-lto-perf' {
 			issue_34194
+		} else if id == 'mem-spawn-stack-addr-leak' {
+			issue_35004
 		} else {
 			''
 		}
