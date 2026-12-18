@@ -26,9 +26,12 @@ fn check_tasks_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 	iface_box_sev := mc.gc_none_severity('mem-interface-box-leak')
 	io_break_sev := mc.severity('mem-io-break-hazard')
 	result_ierror_sev := mc.severity('mem-result-ierror-hazard')
+	spawn_addr_sev := mc.gc_none_severity('mem-spawn-stack-addr-leak')
+	uninit_voidptr_sev := mc.severity('mem-uninit-voidptr-hazard')
 	vlib_log_sev := mc.gc_none_severity('mem-vlib-log-leak')
 	if ptr_eq_sev == .off && iface_box_sev == .off && io_break_sev == .off
-		&& result_ierror_sev == .off && vlib_log_sev == .off {
+		&& result_ierror_sev == .off && spawn_addr_sev == .off
+		&& uninit_voidptr_sev == .off && vlib_log_sev == .off {
 		return
 	}
 	if vlib_log_sev != .off {
@@ -39,6 +42,26 @@ fn check_tasks_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 			if stmt.kind == .fn_decl && !stmt.no_body
 				&& stmt.return_type == MemFlatType('!IError') {
 				check_result_ierror_fn(stmt, result_ierror_sev, mut mc)
+			}
+		}
+	}
+	if spawn_addr_sev != .off {
+		for stmt in tree.root.stmts {
+			if stmt.kind == .fn_decl && !stmt.no_body && tasks_stmts_have_spawn(stmt.stmts) {
+				check_spawn_stack_addr_fn(stmt.stmts, spawn_addr_sev, mut mc)
+			}
+		}
+	}
+	if uninit_voidptr_sev != .off {
+		mut uninit_structs := []string{}
+		defer { unsafe { uninit_structs.free() } }
+		tasks_collect_uninit_voidptr_structs(tree.ast, mut uninit_structs)
+		if uninit_structs.len > 0 {
+			for stmt in tree.root.stmts {
+				if stmt.kind == .fn_decl && !stmt.no_body {
+					check_uninit_voidptr_array_stmts(stmt.stmts, uninit_structs, uninit_voidptr_sev,
+						mut mc)
+				}
 			}
 		}
 	}
@@ -733,6 +756,626 @@ fn check_io_break_node(raw &MemFlatNode, loop_depth int, io_alias string, sev co
 		}
 		.lambda_expr {
 			check_io_break_node(raw.expr, 0, io_alias, sev, mut mc)
+		}
+		else {}
+	}
+}
+
+fn tasks_stmts_have_spawn(stmts []&MemFlatNode) bool {
+	for s in stmts {
+		if tasks_node_has_spawn(s) {
+			return true
+		}
+	}
+	return false
+}
+
+fn tasks_node_has_spawn(raw &MemFlatNode) bool {
+	if isnil(raw) {
+		return false
+	}
+	match raw.kind {
+		.spawn_expr, .go_expr {
+			return true
+		}
+		.expr_stmt, .return_stmt, .prefix_expr, .cast_expr, .as_cast, .par_expr, .selector_expr,
+		.dump_expr {
+			if tasks_node_has_spawn(raw.expr) || tasks_node_has_spawn(raw.left)
+				|| tasks_node_has_spawn(raw.right) {
+				return true
+			}
+			return tasks_stmts_have_spawn(raw.exprs)
+		}
+		.call_expr {
+			return tasks_node_has_spawn(raw.left) || tasks_stmts_have_spawn(raw.args)
+				|| tasks_stmts_have_spawn(raw.or_block.stmts)
+		}
+		.assign_stmt {
+			return tasks_stmts_have_spawn(raw.lefts) || tasks_stmts_have_spawn(raw.rights)
+		}
+		.infix_expr {
+			return tasks_node_has_spawn(raw.left) || tasks_node_has_spawn(raw.right)
+		}
+		.index_expr {
+			return tasks_node_has_spawn(raw.left) || tasks_node_has_spawn(raw.index)
+				|| tasks_stmts_have_spawn(raw.or_expr.stmts)
+		}
+		.if_expr {
+			for b in raw.branches {
+				if tasks_node_has_spawn(b.cond) || tasks_stmts_have_spawn(b.stmts) {
+					return true
+				}
+			}
+		}
+		.if_guard_expr {
+			return tasks_node_has_spawn(raw.expr) || tasks_stmts_have_spawn(raw.rights)
+		}
+		.match_expr {
+			if tasks_node_has_spawn(raw.cond) {
+				return true
+			}
+			for b in raw.branches {
+				if tasks_stmts_have_spawn(b.exprs) || tasks_stmts_have_spawn(b.stmts) {
+					return true
+				}
+			}
+		}
+		.for_stmt, .for_in_stmt, .for_c_stmt {
+			return tasks_node_has_spawn(raw.init) || tasks_node_has_spawn(raw.cond)
+				|| tasks_node_has_spawn(raw.inc) || tasks_stmts_have_spawn(raw.stmts)
+		}
+		.block, .defer_stmt, .unsafe_expr, .or_expr, .lock_expr, .comptime_for {
+			return tasks_node_has_spawn(raw.expr) || tasks_stmts_have_spawn(raw.stmts)
+		}
+		.array_init {
+			return tasks_stmts_have_spawn(raw.exprs) || tasks_node_has_spawn(raw.init_expr)
+		}
+		.struct_init {
+			if tasks_node_has_spawn(raw.update_expr) {
+				return true
+			}
+			for f in raw.init_fields {
+				if tasks_node_has_spawn(f.expr) {
+					return true
+				}
+			}
+		}
+		.map_init {
+			return tasks_stmts_have_spawn(raw.keys) || tasks_stmts_have_spawn(raw.vals)
+		}
+		else {}
+	}
+	return false
+}
+
+fn tasks_unwrap_init(raw &MemFlatNode) &MemFlatNode {
+	if isnil(raw) {
+		return raw
+	}
+	cur := unwrap_par_expr(raw)
+	if !isnil(cur) && (cur.kind == .unsafe_expr || (cur.kind == .block && cur.is_unsafe)) {
+		if !isnil(cur.expr) && cur.expr.kind != .empty_expr {
+			return tasks_unwrap_init(cur.expr)
+		}
+		if cur.stmts.len == 1 {
+			st0 := cur.stmts[0]
+			if !isnil(st0) && st0.kind == .expr_stmt && !isnil(st0.expr) {
+				return tasks_unwrap_init(st0.expr)
+			}
+			return tasks_unwrap_init(st0)
+		}
+	}
+	return cur
+}
+
+fn tasks_is_stack_local_binding(b &MemFlatNode) bool {
+	if isnil(b) || b.is_arg {
+		return false
+	}
+	tstr := string(b.typ)
+	if tstr.starts_with('&') || tstr.starts_with('[]') || tstr.starts_with('chan ')
+		|| tstr.starts_with('map[') || tstr == 'voidptr' || tstr == 'byteptr'
+		|| tstr == 'charptr' {
+		return false
+	}
+	init := tasks_unwrap_init(b.expr)
+	if isnil(init) || init.kind == .empty_expr {
+		return false
+	}
+	if (init.kind == .array_init && !init.is_fixed) || init.kind in [.chan_init, .map_init] {
+		return false
+	}
+	if init.kind == .prefix_expr && init.op == .amp {
+		return false
+	}
+	if init.kind == .cast_expr {
+		ct := string(init.typ)
+		if ct.starts_with('&') || ct == 'voidptr' {
+			return false
+		}
+	}
+	if init.kind == .call_expr {
+		cname := short_fn_name(init.name)
+		if cname in ['voidptr', 'malloc', 'vcalloc', 'calloc', 'new_waitgroup', 'new_mutex',
+			'new_rwmutex', 'new_cond', 'new_semaphore', 'new_once']! {
+			return false
+		}
+	}
+	return true
+}
+
+// Mirrors V 0.5.3 transform.v `mark_spawn_argument_address_escapes`:
+// tracks stack-local bindings whose address (&x) flows into a local alias or
+// stack-held aggregate/slice, and reports only when that local (or `mut x`)
+// reaches an argument of `spawn` / `go` under -gc none.
+// Explicit heap struct allocations (`mut w := &Arg{ f: &x }`) do NOT propagate
+// `&x` into `amp_sources[w]` in V 0.5.3, so they are intentionally excluded.
+struct SpawnEscapeState {
+mut:
+	// var_key -> stack-local var_keys whose address is held by var_key
+	sources map[uint][]uint
+	// var_key -> display name of stack local
+	names map[uint]string
+}
+
+fn (mut st SpawnEscapeState) add_source(holder uint, src uint) {
+	if holder == 0 || src == 0 {
+		return
+	}
+	mut cur := st.sources[holder]
+	if src !in cur {
+		cur << src
+		st.sources[holder] = cur
+	}
+}
+
+fn (mut st SpawnEscapeState) free() {
+	for _, mut arr in st.sources {
+		unsafe { arr.free() }
+	}
+	unsafe {
+		st.sources.free()
+		st.names.free()
+	}
+}
+
+fn tasks_collect_direct_amp_locals(raw &MemFlatNode, mut st SpawnEscapeState, mut out []uint) {
+	if isnil(raw) {
+		return
+	}
+	match raw.kind {
+		.prefix_expr {
+			if raw.op == .amp {
+				target := unwrap_par_expr(raw.right)
+				if !isnil(target) {
+					// Explicit heap allocation `&Struct{...}` stops aggregate provenance
+					// in V 0.5.3 transform.v (`escape_aggregate_address_sources`).
+					if target.kind == .struct_init {
+						return
+					}
+					if target.kind == .ident {
+						if b := target.bound_var() {
+							if tasks_is_stack_local_binding(b) {
+								key := uint(b)
+								st.names[key] = target.name
+								if key !in out {
+									out << key
+								}
+							}
+						}
+						return
+					}
+					if target.kind == .index_expr {
+						// `&arr[i]`: address of heap-backed slice element is safe itself,
+						// EXCEPT any stack-local address stored INTO `arr` flows through it.
+						base := unwrap_par_expr(target.left)
+						if !isnil(base) && base.kind == .ident {
+							if b := base.bound_var() {
+								for s in st.sources[uint(b)] {
+									if s !in out {
+										out << s
+									}
+								}
+							}
+						}
+						return
+					}
+				}
+			}
+			tasks_collect_direct_amp_locals(raw.right, mut st, mut out)
+		}
+		.ident {
+			if b := raw.bound_var() {
+				for s in st.sources[uint(b)] {
+					if s !in out {
+						out << s
+					}
+				}
+			}
+		}
+		.call_expr {
+			if !raw.is_method && raw.name in ['voidptr', 'byteptr', 'charptr']! {
+				for a in raw.args {
+					aexpr := if !isnil(a) && !isnil(a.expr) { a.expr } else { a }
+					tasks_collect_direct_amp_locals(aexpr, mut st, mut out)
+				}
+			}
+		}
+		.expr_stmt, .block, .cast_expr, .as_cast, .par_expr, .unsafe_expr {
+			tasks_collect_direct_amp_locals(raw.expr, mut st, mut out)
+			for s in raw.stmts {
+				tasks_collect_direct_amp_locals(s, mut st, mut out)
+			}
+		}
+		.struct_init {
+			tasks_collect_direct_amp_locals(raw.update_expr, mut st, mut out)
+			for f in raw.init_fields {
+				tasks_collect_direct_amp_locals(f.expr, mut st, mut out)
+			}
+		}
+		.array_init {
+			tasks_collect_direct_amp_locals(raw.init_expr, mut st, mut out)
+			for e in raw.exprs {
+				tasks_collect_direct_amp_locals(e, mut st, mut out)
+			}
+		}
+		.map_init {
+			for v in raw.vals {
+				tasks_collect_direct_amp_locals(v, mut st, mut out)
+			}
+		}
+		.index_expr {
+			base := unwrap_par_expr(raw.left)
+			if !isnil(base) && base.kind == .ident {
+				if b := base.bound_var() {
+					for s in st.sources[uint(b)] {
+						if s !in out {
+							out << s
+						}
+					}
+				}
+			}
+		}
+		.selector_expr {
+			tasks_collect_direct_amp_locals(raw.left, mut st, mut out)
+		}
+		else {}
+	}
+}
+
+fn tasks_lhs_root_binding(raw &MemFlatNode) uint {
+	if isnil(raw) {
+		return 0
+	}
+	n := unwrap_par_expr(raw)
+	if n.kind == .ident {
+		if b := n.bound_var() {
+			return uint(b)
+		}
+		return uint(n)
+	}
+	if n.kind in [.index_expr, .selector_expr] {
+		return tasks_lhs_root_binding(n.left)
+	}
+	return 0
+}
+
+fn check_spawn_stack_addr_fn(stmts []&MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
+	mut st := SpawnEscapeState{}
+	defer { st.free() }
+	// Pass 1: collect local alias/aggregate address provenance across the function body
+	// (mirrors V's fixed-point scan_escape_pass before evaluating spawn arguments).
+	collect_spawn_escape_stmts(stmts, mut st)
+	// Pass 2: check every spawn/go call argument against collected provenance.
+	emit_spawn_escape_stmts(stmts, mut st, sev, mut mc)
+}
+
+fn collect_spawn_escape_stmts(stmts []&MemFlatNode, mut st SpawnEscapeState) {
+	for s in stmts {
+		collect_spawn_escape_node(s, mut st)
+	}
+}
+
+fn collect_spawn_escape_node(raw &MemFlatNode, mut st SpawnEscapeState) {
+	if isnil(raw) {
+		return
+	}
+	match raw.kind {
+		.assign_stmt {
+			for i := 0; i < raw.lefts.len && i < raw.rights.len; i++ {
+				lhs := raw.lefts[i]
+				rhs := unwrap_par_expr(raw.rights[i])
+				holder := tasks_lhs_root_binding(lhs)
+				if holder != 0 && !isnil(rhs) {
+					mut srcs := []uint{}
+					tasks_collect_direct_amp_locals(rhs, mut st, mut srcs)
+					for s in srcs {
+						st.add_source(holder, s)
+					}
+					unsafe { srcs.free() }
+				}
+			}
+			collect_spawn_escape_stmts(raw.rights, mut st)
+		}
+		.infix_expr {
+			if raw.op == .left_shift {
+				holder := tasks_lhs_root_binding(raw.left)
+				if holder != 0 {
+					mut srcs := []uint{}
+					tasks_collect_direct_amp_locals(raw.right, mut st, mut srcs)
+					for s in srcs {
+						st.add_source(holder, s)
+					}
+					unsafe { srcs.free() }
+				}
+			}
+			collect_spawn_escape_node(raw.left, mut st)
+			collect_spawn_escape_node(raw.right, mut st)
+		}
+		.expr_stmt, .return_stmt, .prefix_expr, .cast_expr, .as_cast, .par_expr, .selector_expr,
+		.dump_expr, .spawn_expr, .go_expr {
+			collect_spawn_escape_node(raw.expr, mut st)
+			collect_spawn_escape_node(raw.call_expr, mut st)
+			collect_spawn_escape_node(raw.left, mut st)
+			collect_spawn_escape_node(raw.right, mut st)
+			collect_spawn_escape_stmts(raw.exprs, mut st)
+		}
+		.call_expr {
+			collect_spawn_escape_node(raw.left, mut st)
+			collect_spawn_escape_stmts(raw.args, mut st)
+			collect_spawn_escape_stmts(raw.or_block.stmts, mut st)
+		}
+		.if_expr {
+			for b in raw.branches {
+				collect_spawn_escape_node(b.cond, mut st)
+				collect_spawn_escape_stmts(b.stmts, mut st)
+			}
+		}
+		.if_guard_expr {
+			collect_spawn_escape_node(raw.expr, mut st)
+			collect_spawn_escape_stmts(raw.rights, mut st)
+		}
+		.match_expr {
+			collect_spawn_escape_node(raw.cond, mut st)
+			for b in raw.branches {
+				collect_spawn_escape_stmts(b.exprs, mut st)
+				collect_spawn_escape_stmts(b.stmts, mut st)
+			}
+		}
+		.for_stmt, .for_in_stmt, .for_c_stmt {
+			collect_spawn_escape_node(raw.init, mut st)
+			collect_spawn_escape_node(raw.cond, mut st)
+			collect_spawn_escape_node(raw.inc, mut st)
+			collect_spawn_escape_stmts(raw.stmts, mut st)
+		}
+		.block, .defer_stmt, .unsafe_expr, .or_expr, .lock_expr, .comptime_for {
+			collect_spawn_escape_node(raw.expr, mut st)
+			collect_spawn_escape_stmts(raw.stmts, mut st)
+		}
+		else {}
+	}
+}
+
+fn emit_spawn_escape_stmts(stmts []&MemFlatNode, mut st SpawnEscapeState, sev config.Severity, mut mc MemoryChecker) {
+	for s in stmts {
+		emit_spawn_escape_node(s, mut st, sev, mut mc)
+	}
+}
+
+fn emit_spawn_escape_node(raw &MemFlatNode, mut st SpawnEscapeState, sev config.Severity, mut mc MemoryChecker) {
+	if isnil(raw) {
+		return
+	}
+	match raw.kind {
+		.spawn_expr, .go_expr {
+			call := if !isnil(raw.call_expr) { raw.call_expr } else { raw.expr }
+			if !isnil(call) && call.kind == .call_expr {
+				for a in call.args {
+					if isnil(a) {
+						continue
+					}
+					aexpr := if !isnil(a.expr) { a.expr } else { a }
+					u := unwrap_par_expr(aexpr)
+					// Case 1: `spawn f(mut local)` passes the address of `local` directly.
+					if a.is_mut && !isnil(u) && u.kind == .ident {
+						if b := u.bound_var() {
+							if tasks_is_stack_local_binding(b) {
+								mc.emit('mem-spawn-stack-addr-leak', sev, u.pos.line_nr, u.pos.col,
+									'passing `mut local` to `spawn` promotes the stack local to heap via memdup without free under V 0.5.3 -gc none; allocate explicitly with `&T{...}` + `free()`')
+								continue
+							}
+						}
+					}
+					// Case 2: `&local`, `voidptr(&local)`, or a local aggregate/slice holding `&local`.
+					mut srcs := []uint{}
+					tasks_collect_direct_amp_locals(aexpr, mut st, mut srcs)
+					for s in srcs {
+						_ = s
+						mc.emit('mem-spawn-stack-addr-leak', sev, aexpr.pos.line_nr,
+							aexpr.pos.col, 'passing address of a stack local into `spawn` promotes it to heap via memdup without free under V 0.5.3 -gc none; allocate explicitly with `&T{...}` + `free()` or heap-allocate the argument struct (`&Arg{...}`)')
+					}
+					unsafe { srcs.free() }
+				}
+			}
+		}
+		.expr_stmt, .return_stmt, .prefix_expr, .cast_expr, .as_cast, .par_expr, .selector_expr,
+		.dump_expr {
+			emit_spawn_escape_node(raw.expr, mut st, sev, mut mc)
+			emit_spawn_escape_node(raw.left, mut st, sev, mut mc)
+			emit_spawn_escape_node(raw.right, mut st, sev, mut mc)
+			emit_spawn_escape_stmts(raw.exprs, mut st, sev, mut mc)
+		}
+		.call_expr {
+			emit_spawn_escape_node(raw.left, mut st, sev, mut mc)
+			emit_spawn_escape_stmts(raw.args, mut st, sev, mut mc)
+			emit_spawn_escape_stmts(raw.or_block.stmts, mut st, sev, mut mc)
+		}
+		.assign_stmt {
+			emit_spawn_escape_stmts(raw.lefts, mut st, sev, mut mc)
+			emit_spawn_escape_stmts(raw.rights, mut st, sev, mut mc)
+		}
+		.infix_expr {
+			emit_spawn_escape_node(raw.left, mut st, sev, mut mc)
+			emit_spawn_escape_node(raw.right, mut st, sev, mut mc)
+		}
+		.index_expr {
+			emit_spawn_escape_node(raw.left, mut st, sev, mut mc)
+			emit_spawn_escape_node(raw.index, mut st, sev, mut mc)
+			emit_spawn_escape_stmts(raw.or_expr.stmts, mut st, sev, mut mc)
+		}
+		.if_expr {
+			for b in raw.branches {
+				emit_spawn_escape_node(b.cond, mut st, sev, mut mc)
+				emit_spawn_escape_stmts(b.stmts, mut st, sev, mut mc)
+			}
+		}
+		.if_guard_expr {
+			emit_spawn_escape_node(raw.expr, mut st, sev, mut mc)
+			emit_spawn_escape_stmts(raw.rights, mut st, sev, mut mc)
+		}
+		.match_expr {
+			emit_spawn_escape_node(raw.cond, mut st, sev, mut mc)
+			for b in raw.branches {
+				emit_spawn_escape_stmts(b.exprs, mut st, sev, mut mc)
+				emit_spawn_escape_stmts(b.stmts, mut st, sev, mut mc)
+			}
+		}
+		.for_stmt, .for_in_stmt, .for_c_stmt {
+			emit_spawn_escape_node(raw.init, mut st, sev, mut mc)
+			emit_spawn_escape_node(raw.cond, mut st, sev, mut mc)
+			emit_spawn_escape_node(raw.inc, mut st, sev, mut mc)
+			emit_spawn_escape_stmts(raw.stmts, mut st, sev, mut mc)
+		}
+		.block, .defer_stmt, .unsafe_expr, .or_expr, .lock_expr, .comptime_for {
+			emit_spawn_escape_node(raw.expr, mut st, sev, mut mc)
+			emit_spawn_escape_stmts(raw.stmts, mut st, sev, mut mc)
+		}
+		else {}
+	}
+}
+
+fn tasks_collect_uninit_voidptr_structs(ast &flat.FlatAst, mut out []string) {
+	if isnil(ast) || ast.file_node_ids.len == 0 {
+		return
+	}
+	for raw_id in ast.file_node_ids {
+		for id in ast.children_of(ast.node(flat.NodeId(raw_id))) {
+			n := ast.node(id)
+			if n.kind != .struct_decl {
+				continue
+			}
+			sname := strip_generic_type_base(short_fn_name(n.value_text()))
+			if sname == '' || sname in out {
+				continue
+			}
+			for cid in ast.children_of(n) {
+				f := ast.node(cid)
+				if f.kind != .field_decl {
+					continue
+				}
+				if struct_field_type_text(f) == 'voidptr' && ast.children_of(f).len == 0 {
+					out << sname
+					break
+				}
+			}
+		}
+	}
+}
+
+fn check_uninit_voidptr_array_stmts(stmts []&MemFlatNode, uninit_structs []string, sev config.Severity, mut mc MemoryChecker) {
+	for s in stmts {
+		check_uninit_voidptr_array_node(s, uninit_structs, sev, mut mc)
+	}
+}
+
+fn check_uninit_voidptr_array_node(raw &MemFlatNode, uninit_structs []string, sev config.Severity, mut mc MemoryChecker) {
+	if isnil(raw) {
+		return
+	}
+	match raw.kind {
+		.array_init {
+			if !raw.is_fixed && raw.has_len && !raw.has_init {
+				ename := short_fn_name(raw.elem_type.idx())
+				if ename != '' && ename in uninit_structs {
+					mc.emit('mem-uninit-voidptr-hazard', sev, raw.pos.line_nr, raw.pos.col,
+						'allocating []Struct{len: ...} without init: when the struct has a voidptr field with no default triggers V uninitialized reference-field notices; add `= unsafe { nil }` or `init:`')
+				}
+			}
+			check_uninit_voidptr_array_node(raw.len_expr, uninit_structs, sev, mut mc)
+			check_uninit_voidptr_array_node(raw.cap_expr, uninit_structs, sev, mut mc)
+			check_uninit_voidptr_array_node(raw.init_expr, uninit_structs, sev, mut mc)
+			check_uninit_voidptr_array_stmts(raw.exprs, uninit_structs, sev, mut mc)
+		}
+		.expr_stmt, .return_stmt, .prefix_expr, .cast_expr, .as_cast, .par_expr, .selector_expr,
+		.dump_expr, .spawn_expr, .go_expr {
+			check_uninit_voidptr_array_node(raw.expr, uninit_structs, sev, mut mc)
+			check_uninit_voidptr_array_node(raw.call_expr, uninit_structs, sev, mut mc)
+			check_uninit_voidptr_array_node(raw.left, uninit_structs, sev, mut mc)
+			check_uninit_voidptr_array_node(raw.right, uninit_structs, sev, mut mc)
+			check_uninit_voidptr_array_stmts(raw.exprs, uninit_structs, sev, mut mc)
+		}
+		.call_expr {
+			check_uninit_voidptr_array_node(raw.left, uninit_structs, sev, mut mc)
+			check_uninit_voidptr_array_stmts(raw.args, uninit_structs, sev, mut mc)
+			check_uninit_voidptr_array_stmts(raw.or_block.stmts, uninit_structs, sev, mut mc)
+		}
+		.assign_stmt {
+			check_uninit_voidptr_array_stmts(raw.lefts, uninit_structs, sev, mut mc)
+			check_uninit_voidptr_array_stmts(raw.rights, uninit_structs, sev, mut mc)
+		}
+		.infix_expr {
+			check_uninit_voidptr_array_node(raw.left, uninit_structs, sev, mut mc)
+			check_uninit_voidptr_array_node(raw.right, uninit_structs, sev, mut mc)
+		}
+		.index_expr {
+			check_uninit_voidptr_array_node(raw.left, uninit_structs, sev, mut mc)
+			check_uninit_voidptr_array_node(raw.index, uninit_structs, sev, mut mc)
+			check_uninit_voidptr_array_stmts(raw.or_expr.stmts, uninit_structs, sev, mut mc)
+		}
+		.if_expr {
+			for b in raw.branches {
+				check_uninit_voidptr_array_node(b.cond, uninit_structs, sev, mut mc)
+				check_uninit_voidptr_array_stmts(b.stmts, uninit_structs, sev, mut mc)
+			}
+		}
+		.if_guard_expr {
+			check_uninit_voidptr_array_node(raw.expr, uninit_structs, sev, mut mc)
+			check_uninit_voidptr_array_stmts(raw.rights, uninit_structs, sev, mut mc)
+		}
+		.match_expr {
+			check_uninit_voidptr_array_node(raw.cond, uninit_structs, sev, mut mc)
+			for b in raw.branches {
+				check_uninit_voidptr_array_stmts(b.exprs, uninit_structs, sev, mut mc)
+				check_uninit_voidptr_array_stmts(b.stmts, uninit_structs, sev, mut mc)
+			}
+		}
+		.for_stmt, .for_in_stmt, .for_c_stmt {
+			check_uninit_voidptr_array_node(raw.init, uninit_structs, sev, mut mc)
+			check_uninit_voidptr_array_node(raw.cond, uninit_structs, sev, mut mc)
+			check_uninit_voidptr_array_node(raw.inc, uninit_structs, sev, mut mc)
+			check_uninit_voidptr_array_stmts(raw.stmts, uninit_structs, sev, mut mc)
+		}
+		.block, .defer_stmt, .unsafe_expr, .or_expr, .lock_expr, .comptime_for {
+			check_uninit_voidptr_array_node(raw.expr, uninit_structs, sev, mut mc)
+			check_uninit_voidptr_array_stmts(raw.stmts, uninit_structs, sev, mut mc)
+		}
+		.struct_init {
+			check_uninit_voidptr_array_node(raw.update_expr, uninit_structs, sev, mut mc)
+			for f in raw.init_fields {
+				check_uninit_voidptr_array_node(f.expr, uninit_structs, sev, mut mc)
+			}
+		}
+		.map_init {
+			check_uninit_voidptr_array_stmts(raw.keys, uninit_structs, sev, mut mc)
+			check_uninit_voidptr_array_stmts(raw.vals, uninit_structs, sev, mut mc)
+		}
+		.anon_fn {
+			if !isnil(raw.decl) {
+				check_uninit_voidptr_array_stmts(raw.decl.stmts, uninit_structs, sev, mut mc)
+			}
+		}
+		.lambda_expr {
+			check_uninit_voidptr_array_node(raw.expr, uninit_structs, sev, mut mc)
 		}
 		else {}
 	}

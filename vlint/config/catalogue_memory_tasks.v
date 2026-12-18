@@ -23,12 +23,25 @@ const memory_tasks_catalogue = [
 		'all', 'A !IError function with conditional or multiple non-error() returns treats IError-typed error guards as Ok(IError) instead of Err, silently bypassing or-blocks and ! propagation.',
 		'Return ! (void Result), ?IError, or a total IError instead of !IError, or fail only via error()/! propagation.'),
 	RuleMeta{
+		...describe_rule('mem-spawn-stack-addr-leak', memory_tasks_family, 'correctness', 'high',
+			true, '0.5.3', 'Taking the address of a stack local (including via voidptr(&x)) inside a function containing spawn and passing it to spawn or storing it in a struct/array/variable promotes x to heap via memdup without free under V 0.5.3 -gc none.',
+			'Allocate shared worker targets explicitly on the heap (`mut x := &T{...}` with `defer { unsafe { free(x) } }`) or take addresses of heap-backed slice elements (`&arr[i]`).')
+		exact_version_pin: true
+		origin:            .compiler_bug
+	},
+	RuleMeta{
 		...describe_rule('mem-struct-ptr-eq-hazard', memory_tasks_family, 'safety', 'critical', false,
 			'0.5.3', 'Comparing &Struct pointers with == or != lowers to a deep by-value struct dereference on V 0.5.3, risking data races and hidden copies.',
 			'Cast both pointer operands with voidptr(...) for pointer identity comparisons.')
 		exact_version_pin: true
 		origin:            .compiler_bug
 		upstream_issue:    'https://github.com/vlang/v/issues/33854'
+	},
+	RuleMeta{
+		...describe_rule('mem-uninit-voidptr-hazard', memory_tasks_family, 'correctness', 'medium',
+			false, 'all', 'Allocating []Struct{len: ...} without init: when Struct declares a voidptr field with no default triggers V uninitialized reference-field notices.',
+			'Initialize voidptr fields with `= unsafe { nil }` in the struct declaration or supply an explicit `init:` expression.')
+		template_severity: .warn
 	},
 	RuleMeta{
 		...describe_rule('mem-vlib-log-leak', memory_tasks_family, 'correctness', 'high', true,
