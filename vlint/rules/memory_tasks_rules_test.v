@@ -197,6 +197,106 @@ fn int_res() !int {
 }
 '
 		}
+		'mem-spawn-stack-addr-leak_bad.v' {
+			'module demo
+struct Box {
+mut:
+	x i64
+}
+struct Arg {
+mut:
+	ptr voidptr = unsafe { nil }
+}
+fn worker_ptr(raw voidptr) bool {
+	return raw != unsafe { nil }
+}
+fn worker_mut(mut b Box) bool {
+	b.x++
+	return true
+}
+fn bad_cases() {
+	mut b := Box{ x: 1 }
+	mut args := []Arg{len: 1, cap: 1}
+	args[0] = Arg{ ptr: voidptr(&b) }
+	t1 := spawn worker_ptr(voidptr(unsafe { &args[0] }))
+	t2 := spawn worker_mut(mut b)
+	_ = t1.wait()
+	_ = t2.wait()
+	unsafe { args.free() }
+}
+'
+		}
+		'mem-spawn-stack-addr-leak_good.v' {
+			'module demo
+struct Box {
+mut:
+	x i64
+}
+struct HeapArg {
+	ptr &Box = unsafe { nil }
+}
+fn worker_ptr(raw voidptr) bool {
+	return raw != unsafe { nil }
+}
+fn worker_slice(mut xs []int) {
+	xs[0] = 1
+}
+fn read_sync(b &Box) i64 {
+	return b.x
+}
+fn good_cases() {
+	mut b := &Box{ x: 7 }
+	defer { unsafe { free(b) } }
+	mut s := Box{ x: 9 }
+	_ = read_sync(&s)
+	mut h := &HeapArg{ ptr: &s }
+	defer { unsafe { free(h) } }
+	mut xs := []int{len: 2, cap: 2}
+	defer { unsafe { xs.free() } }
+	t1 := spawn worker_ptr(voidptr(b))
+	t2 := spawn worker_ptr(voidptr(h))
+	t3 := spawn worker_slice(mut xs)
+	_ = t1.wait()
+	_ = t2.wait()
+	t3.wait()
+}
+'
+		}
+		'mem-uninit-voidptr-hazard_bad.v' {
+			'module demo
+struct WorkerArg {
+mut:
+	ptr voidptr
+	id  int
+}
+fn make_args(n int) {
+	mut args := []WorkerArg{len: n, cap: n}
+	unsafe { args.free() }
+}
+'
+		}
+		'mem-uninit-voidptr-hazard_good.v' {
+			'module demo
+struct WorkerArg {
+mut:
+	ptr voidptr = unsafe { nil }
+	id  int
+}
+struct WorkerArgNoDef {
+mut:
+	ptr voidptr
+	id  int
+}
+fn make_args(n int) {
+	mut a := []WorkerArg{len: n, cap: n}
+	mut b := []WorkerArgNoDef{len: n, cap: n, init: WorkerArgNoDef{ ptr: unsafe { nil }, id: index }}
+	unsafe {
+		a.free()
+		b.free()
+	}
+}
+'
+		}
 		else {
 			error('unknown memory_tasks fixture: ${name}')
 		}
@@ -257,11 +357,13 @@ fn run_memory_tasks_case(case_id string, test_name string, check_contains bool) 
 			version:   2
 			gc_none:   gc_none.bool()
 			rules:     {
-				'mem-struct-ptr-eq-hazard': config.Severity.error
-				'mem-interface-box-leak':   config.Severity.error
-				'mem-io-break-hazard':      config.Severity.warn
-				'mem-result-ierror-hazard': config.Severity.error
-				'mem-vlib-log-leak':        config.Severity.error
+				'mem-struct-ptr-eq-hazard':  config.Severity.error
+				'mem-interface-box-leak':    config.Severity.error
+				'mem-io-break-hazard':       config.Severity.warn
+				'mem-result-ierror-hazard':  config.Severity.error
+				'mem-spawn-stack-addr-leak': config.Severity.error
+				'mem-uninit-voidptr-hazard': config.Severity.warn
+				'mem-vlib-log-leak':         config.Severity.error
 			}
 			v_version: version
 			v_range:   range
@@ -372,4 +474,34 @@ fn test_result_ierror_hazard_flags_result_ierror_return() {
 fn test_result_ierror_hazard_allows_void_optional_and_total_ierror() {
 	run_memory_tasks_case('mem-result-ierror-hazard-allows-void-optional-and-total-ierror',
 		'test_result_ierror_hazard_allows_void_optional_and_total_ierror', false)
+}
+
+fn test_spawn_stack_addr_leak_flags_on_v053_gc_none() {
+	run_memory_tasks_case('mem-spawn-stack-addr-leak-flags-stack-addr-in-spawn-on-v053-gc-none',
+		'test_spawn_stack_addr_leak_flags_on_v053_gc_none', true)
+}
+
+fn test_spawn_stack_addr_leak_allows_heap_and_slice_args() {
+	run_memory_tasks_case('mem-spawn-stack-addr-leak-allows-heap-and-slice-args',
+		'test_spawn_stack_addr_leak_allows_heap_and_slice_args', false)
+}
+
+fn test_spawn_stack_addr_leak_excludes_default_gc() {
+	run_memory_tasks_case('mem-spawn-stack-addr-leak-excludes-default-gc',
+		'test_spawn_stack_addr_leak_excludes_default_gc', false)
+}
+
+fn test_spawn_stack_addr_leak_excludes_v054() {
+	run_memory_tasks_case('mem-spawn-stack-addr-leak-excludes-v054',
+		'test_spawn_stack_addr_leak_excludes_v054', false)
+}
+
+fn test_uninit_voidptr_field_flags_len_array_without_default() {
+	run_memory_tasks_case('mem-uninit-voidptr-hazard-flags-len-array-without-default',
+		'test_uninit_voidptr_field_flags_len_array_without_default', true)
+}
+
+fn test_uninit_voidptr_field_allows_nil_default_and_explicit_init() {
+	run_memory_tasks_case('mem-uninit-voidptr-hazard-allows-nil-default-and-explicit-init',
+		'test_uninit_voidptr_field_allows_nil_default_and_explicit_init', false)
 }

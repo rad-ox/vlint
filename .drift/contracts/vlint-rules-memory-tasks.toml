@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "vlint-rules-memory-tasks"
-intent = "Detect V 0.5.3 deep-copy &Struct pointer comparisons, -gc none concrete-to-interface memdup boxing leaks, vlib log boxed output_stream leaks under -gc none, and silent non-EOF error swallowing in .read() or-blocks or vlib io.cp/io.read_all."
+intent = "Detect V 0.5.3 deep-copy &Struct pointer comparisons, -gc none concrete-to-interface memdup boxing leaks, -gc none spawn stack-address memdup leaks, uninitialized voidptr struct fields in len-allocated arrays, vlib log boxed output_stream leaks under -gc none, and silent non-EOF error swallowing in .read() or-blocks or vlib io.cp/io.read_all."
 
 [use]
 profile = "vlint-cli@1"
@@ -154,6 +154,68 @@ at = ["unit"]
 when.operation = "rule-memory"
 when.source = "mem-result-ierror-hazard_good.v"
 when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-spawn-stack-addr-leak-flags-stack-addr-in-spawn-on-v053-gc-none]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-spawn-stack-addr-leak_bad.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-spawn-stack-addr-leak"] }
+then.diagnostic_count = 2
+
+[cases.mem-spawn-stack-addr-leak-allows-heap-and-slice-args]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-spawn-stack-addr-leak_good.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-spawn-stack-addr-leak-excludes-default-gc]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-spawn-stack-addr-leak_bad.v"
+when.gc_none = false
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-spawn-stack-addr-leak-excludes-v054]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-spawn-stack-addr-leak_bad.v"
+when.gc_none = true
+when.v_version = "0.5.4"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-uninit-voidptr-hazard-flags-len-array-without-default]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-uninit-voidptr-hazard_bad.v"
+when.gc_none = false
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["mem-uninit-voidptr-hazard"] }
+then.diagnostic_count = 1
+
+[cases.mem-uninit-voidptr-hazard-allows-nil-default-and-explicit-init]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-uninit-voidptr-hazard_good.v"
+when.gc_none = false
+when.v_version = "0.5.3"
 then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
