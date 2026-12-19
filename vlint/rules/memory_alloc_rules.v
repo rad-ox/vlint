@@ -119,7 +119,7 @@ struct CapOnlyCopy {
 }
 
 struct HotPathRules {
-	severity [5]config.Severity
+	severity [7]config.Severity
 mut:
 	cold          bool
 	lookup_base   int
@@ -141,8 +141,11 @@ fn check_hot_path_rules(file string, src string, tree &MemFlatTree, pol config.P
 		} else {
 			config.Severity.off
 		},
+		pol.effective_severity('mem-range-clone-leak', file),
+		pol.effective_severity('mem-map-key-clone-leak', file),
 	]!
-	if sev[0] == .off && sev[1] == .off && sev[2] == .off && sev[3] == .off && sev[4] == .off {
+	if sev[0] == .off && sev[1] == .off && sev[2] == .off && sev[3] == .off && sev[4] == .off
+		&& sev[5] == .off && sev[6] == .off {
 		return []config.Finding{}
 	}
 	mut fns := []&MemFlatNode{cap: tree.root.stmts.len}
@@ -324,7 +327,31 @@ fn (mut c ScopedAllocChecker) hot_map_guards(raw &MemFlatNode) {
 	}
 }
 
+fn (mut c ScopedAllocChecker) hot_map_in_key(expr &MemFlatNode) {
+	if c.hot.severity[6] == .off {
+		return
+	}
+	key_expr := unwrap_par_expr(expr.left)
+	if key_expr.kind == .call_expr && key_expr.is_method && key_expr.name == 'clone'
+		&& key_expr.args.len == 0 && c.hot_collection(expr.right, 12) == .map {
+		c.report_finding('mem-map-key-clone-leak', c.hot.severity[6], key_expr.pos,
+			'map membership check key .clone() allocates and leaks a temporary copy; pass the key directly')
+	}
+}
+
 fn (mut c ScopedAllocChecker) hot_map_read(expr &MemFlatNode) {
+	if c.hot.severity[6] != .off && expr.indices.len == 0 {
+		key_expr := unwrap_par_expr(expr.index)
+		if key_expr.kind == .call_expr && key_expr.is_method && key_expr.name == 'clone'
+			&& key_expr.args.len == 0 {
+			coll := c.hot_collection(expr.left, 12)
+			if coll == .map
+				|| (coll == .placeholder && scoped_is_string(c.hot_type(key_expr.left))) {
+				c.report_finding('mem-map-key-clone-leak', c.hot.severity[6], key_expr.pos,
+					'map key .clone() allocates and leaks a temporary copy; map writes clone keys internally and reads never take ownership')
+			}
+		}
+	}
 	// The nearest matching guard owns the finding.
 	for i := c.hot.lookups.len - 1; i >= c.hot.lookup_base; i-- {
 		guard := c.hot.lookups[i]
@@ -472,6 +499,12 @@ fn (mut c ScopedAllocChecker) hot_call(call &MemFlatNode, root int) {
 			&& scoped_is_string(c.hot_type(recv.left)) {
 			c.report_finding('mem-range-affix-alloc', c.hot.severity[3], call.pos,
 				'range slice before .starts_with()/.ends_with() allocates a temporary string; compare bytes at offset directly')
+		}
+		if c.hot.severity[5] != .off && call.name == 'clone' && call.args.len == 0
+			&& recv.kind == .index_expr && recv.index.kind == .range_expr
+			&& scoped_is_string(c.hot_type(recv.left)) {
+			c.report_finding('mem-range-clone-leak', c.hot.severity[5], call.pos,
+				'string range slice already allocates an owned string; remove redundant .clone() to avoid leaking the intermediate slice under -gc none')
 		}
 		if c.hot.severity[4] != .off {
 			if in_loop && hot_rune_call(call) && scoped_is_string(c.hot_type(recv)) {

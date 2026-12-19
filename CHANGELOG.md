@@ -4,6 +4,9 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+- Add `mem-range-clone-leak` (`memory_alloc`, `code_invariant`, `error`): detects `.clone()` chained directly on a string range slice (`s[a..b].clone()`), which allocates a second copy and leaks the intermediate slice under `-gc none` while allowing array range clones (`arr[a..b].clone()`).
+- Add `mem-map-key-clone-leak` (`memory_alloc`, `code_invariant`, `error`): detects `.clone()` passed as a map key (`m[k.clone()] = v`, `m[k.clone()]`, `k.clone() in m`), which leaks the temporary clone because `map_set` clones keys internally and lookups never take ownership.
+
 ## 0.3.6
 
 - Add `mem-spawn-stack-addr-leak` (`memory_tasks`, V 0.5.3 `-gc none`, `compiler_bug`): detects stack-local addresses (`&local`, `voidptr(&local)`, `mut local`, or local slices/aggregates holding `&local`) flowing into `spawn` / `go` arguments where V 0.5.3 `mark_spawn_argument_address_escapes` silently heap-promotes the local via `memdup` without a matching `free` ([vlang/v#35004](https://github.com/vlang/v/issues/35004)).

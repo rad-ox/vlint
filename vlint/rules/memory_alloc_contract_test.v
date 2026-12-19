@@ -149,6 +149,41 @@ fn work(mut a arena.Arena) {
 }
 '
 		}
+		'mem-range-clone-leak_bad.v' {
+			'module demo
+fn work(s string, i int, j int) {
+	_ = s[i..].clone()
+	_ = s[i..j].clone()
+}
+'
+		}
+		'mem-range-clone-leak_good.v' {
+			'module demo
+fn work(s string, a []u8, i int, j int) {
+	_ = a[i..j].clone()
+	_ = s[i..j]
+	_ = s.clone()
+}
+'
+		}
+		'mem-map-key-clone-leak_bad.v' {
+			'module demo
+fn work(mut m map[string]string, k string, v string) {
+	m[k.clone()] = v
+	_ = m[k.clone()]
+	_ = k.clone() in m
+}
+'
+		}
+		'mem-map-key-clone-leak_good.v' {
+			'module demo
+fn work(mut m map[string]string, k string, v string) {
+	m[k] = v.clone()
+	_ = m[k]
+	_ = k in m
+}
+'
+		}
 		else {
 			error('unknown memory allocation fixture: ${name}')
 		}
@@ -214,6 +249,8 @@ fn mem_alloc_drift_run(case_id string, test_name string, check_contains bool) {
 			'mem-slice-delete-zero-perf': config.Severity.error
 			'mem-copy-zero-len-bug':      config.Severity.error
 			'mem-range-affix-alloc':      config.Severity.error
+			'mem-range-clone-leak':       config.Severity.error
+			'mem-map-key-clone-leak':     config.Severity.error
 			'mem-loop-runes-alloc':       config.Severity.error
 		}
 		defer { unsafe { rule_map.free() } }
@@ -344,4 +381,24 @@ fn test_mem_alloc_drift_byte_scan_or_freed_runes() {
 fn test_mem_alloc_drift_arena_suppresses_noop_gc_none_builder_and_bytestr_leaks() {
 	mem_alloc_drift_run('arena-suppresses-noop-gc-none-builder-and-bytestr-leaks',
 		'test_mem_alloc_drift_arena_suppresses_noop_gc_none_builder_and_bytestr_leaks', false)
+}
+
+fn test_mem_alloc_drift_string_range_clone_leak() {
+	mem_alloc_drift_run('mem-range-clone-leak-flags-string-range-clone',
+		'test_mem_alloc_drift_string_range_clone_leak', true)
+}
+
+fn test_mem_alloc_drift_array_range_and_direct_slice() {
+	mem_alloc_drift_run('mem-range-clone-leak-allows-array-range-and-direct-slice',
+		'test_mem_alloc_drift_array_range_and_direct_slice', false)
+}
+
+fn test_mem_alloc_drift_map_key_clone_leak() {
+	mem_alloc_drift_run('mem-map-key-clone-leak-flags-map-key-clone',
+		'test_mem_alloc_drift_map_key_clone_leak', true)
+}
+
+fn test_mem_alloc_drift_direct_key_and_value_clone() {
+	mem_alloc_drift_run('mem-map-key-clone-leak-allows-direct-key-and-value-clone',
+		'test_mem_alloc_drift_direct_key_and_value_clone', false)
 }

@@ -2590,6 +2590,9 @@ fn (mut c ScopedAllocChecker) visit_expr(expr &MemFlatNode, root int, compare bo
 			}
 		}
 		.infix_expr {
+			if c.scan == .hot_path && expr.op in [.key_in, .not_in] {
+				c.hot_map_in_key(expr)
+			}
 			if c.scan == .hot_path && expr.op == .left_shift {
 				c.hot_write(expr.left, true)
 				if unwrap_par_expr(expr.left).kind == .index_expr {

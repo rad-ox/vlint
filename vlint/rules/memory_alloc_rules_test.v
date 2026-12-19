@@ -2010,6 +2010,39 @@ fn work(s string, a []string, i int, j int) {
 	assert_hot_path_findings(src, 'mem-range-affix-alloc', false, [3, 4])
 }
 
+fn test_mem_range_clone_leak_flags_string_ranges_and_allows_array_ranges() {
+	src := 'module demo
+fn work(s string, a []u8, xs []string, i int, j int) {
+	_ = s[i..].clone()
+	_ = s[..j].clone()
+	_ = s[i..j].clone()
+	_ = a[i..j].clone()
+	_ = xs[i..].clone()
+	_ = s[i..j]
+	_ = s.clone()
+}
+'
+	assert_hot_path_findings(src, 'mem-range-clone-leak', false, [3, 4, 5])
+	assert_hot_path_findings(src, 'mem-range-clone-leak', true, [3, 4, 5])
+}
+
+fn test_mem_map_key_clone_leak_flags_map_key_clones_and_allows_values() {
+	src := 'module demo
+fn work(mut m map[string]string, k string, v string, xs []string) {
+	m[k.clone()] = v
+	_ = m[k.clone()]
+	_ = k.clone() in m
+	_ = k.clone() !in m
+	m[k] = v.clone()
+	_ = m[k]
+	_ = k in m
+	_ = xs[0].clone()
+}
+'
+	assert_hot_path_findings(src, 'mem-map-key-clone-leak', false, [3, 4, 5, 6])
+	assert_hot_path_findings(src, 'mem-map-key-clone-leak', true, [3, 4, 5, 6])
+}
+
 fn test_mem_loop_runes_alloc_distinguishes_loop_temporaries_from_managed_runes() {
 	src := 'module demo
 struct Other {}

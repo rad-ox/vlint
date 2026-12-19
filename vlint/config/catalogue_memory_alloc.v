@@ -96,6 +96,12 @@ const memory_alloc_catalogue = [
 		'Set the destination length or append to the reserved slice.'),
 	describe_rule('mem-range-affix-alloc', memory_alloc_family, 'performance', 'high',
 		false, 'all', 'A prefix or suffix test allocates a temporary string range.', 'Test the original string directly or compare at bounded offsets.'),
+	describe_rule('mem-range-clone-leak', memory_alloc_family, 'correctness', 'high',
+		false, 'all', 'Chaining .clone() on a string range slice allocates a second owned copy and leaks the intermediate slice under -gc none.',
+		'Use the owned string range slice directly without .clone().'),
+	describe_rule('mem-map-key-clone-leak', memory_alloc_family, 'correctness', 'high',
+		false, 'all', 'Passing a .clone() call as a map key leaks the temporary clone because map writes clone keys internally and lookups never take ownership.',
+		'Pass the key expression directly without .clone().'),
 	RuleMeta{
 		...describe_rule('mem-loop-runes-alloc', memory_alloc_family, 'performance', 'medium', true, 'all',
 			'A loop allocates rune slices without releasing them.', 'Iterate without materializing runes, or hoist and free the slice.')

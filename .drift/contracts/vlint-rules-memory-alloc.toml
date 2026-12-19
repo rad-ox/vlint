@@ -173,6 +173,44 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.mem-range-clone-leak-flags-string-range-clone]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-range-clone-leak_bad.v"
+when.gc_none = false
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-range-clone-leak"] }
+then.diagnostic_count = 2
+
+[cases.mem-range-clone-leak-allows-array-range-and-direct-slice]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-range-clone-leak_good.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-map-key-clone-leak-flags-map-key-clone]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-map-key-clone-leak_bad.v"
+when.gc_none = false
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-map-key-clone-leak"] }
+then.diagnostic_count = 3
+
+[cases.mem-map-key-clone-leak-allows-direct-key-and-value-clone]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-map-key-clone-leak_good.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
 [approval]
 behavior_ref = "dr2b:7ede4b31e998"
 assurance_ref = "dr2a:5a894b56bf18"
