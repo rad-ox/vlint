@@ -4,6 +4,8 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.3.7 — 2026-12-19
+
 - Add `mem-range-clone-leak` (`memory_alloc`, `code_invariant`, `error`): detects `.clone()` chained directly on a string range slice (`s[a..b].clone()`), which allocates a second copy and leaks the intermediate slice under `-gc none` while allowing array range clones (`arr[a..b].clone()`).
 - Add `mem-map-key-clone-leak` (`memory_alloc`, `code_invariant`, `error`): detects `.clone()` passed as a map key (`m[k.clone()] = v`, `m[k.clone()]`, `k.clone() in m`), which leaks the temporary clone because `map_set` clones keys internally and lookups never take ownership.
 
