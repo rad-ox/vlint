@@ -250,6 +250,179 @@ fn fits_mul(w u64, n u64, max u64) bool {
 }
 '
 		}
+		'mem-struct-reset-map-leak_bad.v' {
+			'module demo
+struct Inner {
+mut:
+	items map[string]int
+}
+fn (mut inner Inner) destroy() {
+	unsafe { inner.items.free() }
+	inner = Inner{}
+}
+struct Outer {
+mut:
+	sub Inner
+}
+fn (mut o Outer) close() {
+	o.sub.destroy()
+	o = Outer{}
+}
+struct PtrReset {
+mut:
+	entries map[u64]int
+}
+fn (mut p &PtrReset) free() {
+	unsafe { p.entries.free() }
+	*p = PtrReset{}
+}
+'
+		}
+		'mem-struct-reset-map-leak_good.v' {
+			'module demo
+struct Plain {
+mut:
+	xs []int
+}
+fn (mut p Plain) destroy() {
+	unsafe { p.xs.free() }
+	p = Plain{}
+}
+struct OptHolder {
+mut:
+	m   ?map[string]int
+	ptr &Plain = unsafe { nil }
+	xs  []Plain
+}
+fn (mut h OptHolder) destroy() {
+	h = OptHolder{}
+}
+struct Resettable {
+mut:
+	entries map[string]int
+	count   int
+}
+fn (mut r Resettable) reset() {
+	unsafe { r.entries.free() }
+	r = Resettable{}
+}
+fn (mut r Resettable) destroy() {
+	unsafe { r.entries.free() }
+	r.count = 0
+}
+'
+		}
+		'mem-conditional-map-destroy-leak_bad.v' {
+			'module demo
+struct Packer {
+mut:
+	entries map[u64]int
+}
+fn (mut p Packer) destroy() {
+	unsafe { p.entries.free() }
+}
+struct Engine {
+mut:
+	has_font bool
+	packer   Packer
+	metrics  map[u64]int
+}
+fn (mut e Engine) destroy() {
+	if e.has_font {
+		e.packer.destroy()
+		unsafe { e.metrics.free() }
+	}
+}
+struct Doc {
+mut:
+	configured bool
+	values     map[string]int
+}
+fn (mut d Doc) destroy() {
+	if !d.configured {
+		return
+	}
+	unsafe { d.values.free() }
+	d.configured = false
+}
+struct LenGuarded {
+mut:
+	items map[string]int
+}
+fn (mut l LenGuarded) close() {
+	if l.items.len > 0 {
+		unsafe { l.items.free() }
+	}
+}
+'
+		}
+		'mem-conditional-map-destroy-leak_good.v' {
+			'module demo
+struct InnerBox {
+mut:
+	metrics map[u64]int
+}
+struct BoxedEngine {
+mut:
+	inner &InnerBox = unsafe { nil }
+}
+fn (mut e BoxedEngine) destroy() {
+	if e.inner != unsafe { nil } {
+		unsafe {
+			e.inner.metrics.free()
+			free(e.inner)
+		}
+		e.inner = unsafe { nil }
+	}
+}
+struct IdempotentPipe {
+mut:
+	destroyed bool
+	cache     map[string]int
+}
+fn (mut p IdempotentPipe) destroy() {
+	if p.destroyed {
+		return
+	}
+	p.destroyed = true
+	unsafe { p.cache.free() }
+}
+struct NegIdempotent {
+mut:
+	freed bool
+	cache map[string]int
+}
+fn (mut n NegIdempotent) free() {
+	if !n.freed {
+		unsafe { n.cache.free() }
+		n.freed = true
+	}
+}
+struct AlwaysActive {
+mut:
+	active bool = true
+	cache  map[string]int
+}
+fn (mut a AlwaysActive) destroy() {
+	if a.active {
+		unsafe { a.cache.free() }
+		a.active = false
+	}
+}
+struct BranchBoth {
+mut:
+	has_data bool
+	cache    map[string]int
+}
+fn (mut b BranchBoth) destroy() {
+	if b.has_data {
+		unsafe { b.cache.free() }
+	} else {
+		unsafe { b.cache.free() }
+	}
+}
+'
+		}
 		else {
 			error('unknown memory collections fixture: ${name}')
 		}
@@ -285,13 +458,15 @@ fn run_memory_collections_case(case_id string, test_name string, check_contains 
 			version:   2
 			gc_none:   gc_none.bool()
 			rules:     {
-				'mem-generic-fixed-array-leak': config.Severity.error
-				'mem-iterator-receiver-leak':   config.Severity.error
-				'mem-narrow-result-leak':       config.Severity.warn
-				'mem-or-discard-codegen-bug':   config.Severity.error
-				'mem-vcalloc-unchecked':        config.Severity.error
-				'mem-unsigned-add-overflow':    config.Severity.error
-				'mem-unsigned-mul-overflow':    config.Severity.error
+				'mem-generic-fixed-array-leak':     config.Severity.error
+				'mem-iterator-receiver-leak':       config.Severity.error
+				'mem-narrow-result-leak':           config.Severity.warn
+				'mem-or-discard-codegen-bug':       config.Severity.error
+				'mem-vcalloc-unchecked':            config.Severity.error
+				'mem-unsigned-add-overflow':        config.Severity.error
+				'mem-unsigned-mul-overflow':        config.Severity.error
+				'mem-struct-reset-map-leak':        config.Severity.error
+				'mem-conditional-map-destroy-leak': config.Severity.error
 			}
 			v_version: version
 			v_range:   range
@@ -766,4 +941,176 @@ pub fn (mut t IsolatedTensor[T]) touch(v T) { t.val = v }
 		parsed[1], policy, &layouts)
 	defer { unsafe { b_findings.free() } }
 	assert b_findings.len == 0
+}
+
+fn test_struct_reset_map_leak_flags_reset_with_direct_and_transitive_map() {
+	run_memory_collections_case('mem-struct-reset-map-leak-flags-reset-with-direct-and-transitive-map',
+		'test_struct_reset_map_leak_flags_reset_with_direct_and_transitive_map', true)
+}
+
+fn test_struct_reset_map_leak_allows_non_map_optional_and_pointer_structs() {
+	run_memory_collections_case('mem-struct-reset-map-leak-allows-non-map-optional-and-pointer-structs',
+		'test_struct_reset_map_leak_allows_non_map_optional_and_pointer_structs', false)
+}
+
+fn test_struct_reset_map_leak_respects_gc_default() {
+	run_memory_collections_case('mem-struct-reset-map-leak-respects-gc-default',
+		'test_struct_reset_map_leak_respects_gc_default', false)
+}
+
+fn test_conditional_map_destroy_leak_flags_default_skipped_map_teardown() {
+	run_memory_collections_case('mem-conditional-map-destroy-leak-flags-default-skipped-map-teardown',
+		'test_conditional_map_destroy_leak_flags_default_skipped_map_teardown', true)
+}
+
+fn test_conditional_map_destroy_leak_allows_idempotent_pointer_and_unconditional_teardown() {
+	run_memory_collections_case('mem-conditional-map-destroy-leak-allows-idempotent-pointer-and-unconditional-teardown',
+		'test_conditional_map_destroy_leak_allows_idempotent_pointer_and_unconditional_teardown',
+		false)
+}
+
+fn test_conditional_map_destroy_leak_respects_gc_default() {
+	run_memory_collections_case('mem-conditional-map-destroy-leak-respects-gc-default',
+		'test_conditional_map_destroy_leak_respects_gc_default', false)
+}
+
+fn test_map_default_init_rules_cross_module_and_edge_cases() {
+	mut scratch := arena.new(chunk_size: 4 * 1024 * 1024)
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	payload := flat.begin_payload_scope()
+	defer { flat.end_payload_scope(payload) }
+	policy := config.Policy{
+		version:   2
+		gc_none:   true
+		v_version: '0.5.3'
+		v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
+		rules:     {
+			'mem-struct-reset-map-leak':        config.Severity.error
+			'mem-conditional-map-destroy-leak': config.Severity.error
+		}
+	}
+	defer { unsafe { policy.rules.free() } }
+	files := {
+		'core/text/atlas.v':                'module text
+pub struct GlyphAtlasPacker {
+mut:
+	entries map[u64]int
+}
+pub fn (mut p GlyphAtlasPacker) destroy() {
+	unsafe { p.entries.free() }
+}
+'
+		'runtime/compositor/text_engine.v': 'module compositor
+import core.text
+pub struct TextEngine {
+pub mut:
+	has_font bool
+mut:
+	packer  text.GlyphAtlasPacker
+	metrics map[u64]int
+}
+pub fn (mut te TextEngine) destroy() {
+	if te.has_font {
+		te.packer.destroy()
+		unsafe { te.metrics.free() }
+	}
+	te = TextEngine{}
+}
+pub struct SafeFixedArray {
+mut:
+	buckets [2]map[string]int
+}
+pub fn (mut sf SafeFixedArray) destroy() {
+	for i in 0 .. 2 {
+		unsafe { sf.buckets[i].free() }
+	}
+}
+pub struct BadFixedArray {
+mut:
+	ready   bool
+	buckets [2]map[string]int
+}
+pub fn (mut bf BadFixedArray) destroy() {
+	if bf.ready {
+		for i in 0 .. 2 {
+			unsafe { bf.buckets[i].free() }
+		}
+	}
+	bf = BadFixedArray{}
+}
+pub struct EarlyCleanupOk {
+mut:
+	ready bool
+	items map[string]int
+}
+pub fn (mut ec EarlyCleanupOk) destroy() {
+	if !ec.ready {
+		unsafe { ec.items.free() }
+		return
+	}
+	unsafe { ec.items.free() }
+}
+pub struct PointerNilGuardBad {
+mut:
+	handle  voidptr = unsafe { nil }
+	entries map[string]int
+}
+pub fn (mut pg PointerNilGuardBad) destroy() {
+	if pg.handle != unsafe { nil } {
+		unsafe { pg.entries.free() }
+	}
+}
+'
+	}
+	defer { unsafe { files.free() } }
+	mut layouts := StructLayouts{}
+	defer { layouts.free() }
+	mut parsed := []&flat.FlatAst{cap: 2}
+	defer { unsafe { (&array(&parsed)).free() } }
+	prefs := &pref.Preferences{
+		is_fmt:                         true
+		preserve_comptime_conditionals: true
+	}
+	pair := ['core/text/atlas.v', 'runtime/compositor/text_engine.v']!
+	for path in pair {
+		mut p := parser.Parser.new(prefs)
+		ast := p.parse_text(path, files[path])
+		assert p.diagnostics.len == 0
+		parsed << ast
+		layouts.collect(path, ast)
+	}
+	atlas_findings := check_memory_rules_with_layouts('core/text/atlas.v', files['core/text/atlas.v'],
+		parsed[0], policy, &layouts)
+	defer { unsafe { atlas_findings.free() } }
+	assert atlas_findings.len == 0
+
+	te_findings := check_memory_rules_with_layouts('runtime/compositor/text_engine.v',
+		files['runtime/compositor/text_engine.v'], parsed[1], policy, &layouts)
+	defer {
+		unsafe {
+			for f in te_findings {
+				f.fingerprint.free()
+			}
+			te_findings.free()
+		}
+	}
+	// TextEngine: 2 conditional (packer, metrics) + 1 reset
+	// SafeFixedArray: 0
+	// BadFixedArray: 1 conditional (buckets) + 1 reset
+	// EarlyCleanupOk: 0
+	// PointerNilGuardBad: 1 conditional (entries)
+	assert te_findings.len == 6
+	mut reset_count := 0
+	mut cond_count := 0
+	for f in te_findings {
+		if f.rule_id == 'mem-struct-reset-map-leak' {
+			reset_count++
+		} else if f.rule_id == 'mem-conditional-map-destroy-leak' {
+			cond_count++
+		}
+	}
+	assert reset_count == 2
+	assert cond_count == 4
 }

@@ -476,6 +476,10 @@ fn (t &MemFlatTree) is_addressable_string_place(raw &MemFlatNode) bool {
 	}
 }
 
+// mem-or-err-leak intentionally requires `err` to be referenced inside the or-block.
+// In parser-only `v.flat` ASTs, `call() or { return }` / `or { continue }` / `or { break }`
+// is syntactically identical for Option (`?T`, zero-alloc `none`) and Result (`!T`, `IError`),
+// and Result functions may also return non-owned static/sentinel `IError` values.
 fn (mut mc MemoryChecker) check_or_block(ob MemFlatOr) {
 	sev := mc.gc_none_severity('mem-or-err-leak')
 	if sev == .off {

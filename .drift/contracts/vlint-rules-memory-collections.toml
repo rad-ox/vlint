@@ -228,6 +228,62 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.mem-struct-reset-map-leak-flags-reset-with-direct-and-transitive-map]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-struct-reset-map-leak_bad.v"
+when.gc_none = true
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-struct-reset-map-leak"] }
+then.diagnostic_count = 3
+
+[cases.mem-struct-reset-map-leak-allows-non-map-optional-and-pointer-structs]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-struct-reset-map-leak_good.v"
+when.gc_none = true
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-struct-reset-map-leak-respects-gc-default]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-struct-reset-map-leak_bad.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-conditional-map-destroy-leak-flags-default-skipped-map-teardown]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-conditional-map-destroy-leak_bad.v"
+when.gc_none = true
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-conditional-map-destroy-leak"] }
+then.diagnostic_count = 4
+
+[cases.mem-conditional-map-destroy-leak-allows-idempotent-pointer-and-unconditional-teardown]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-conditional-map-destroy-leak_good.v"
+when.gc_none = true
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-conditional-map-destroy-leak-respects-gc-default]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-conditional-map-destroy-leak_bad.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
 [approval]
 behavior_ref = "dr2b:6cc206213c3b"
 assurance_ref = "dr2a:a63a68346a33"

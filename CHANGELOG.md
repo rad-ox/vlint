@@ -4,6 +4,10 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+- Add `mem-struct-reset-map-leak` (`memory_collections`, `-gc none`, `code_invariant`, `error`): detects `receiver = StructType{}` / `*receiver = StructType{}` resets inside `destroy`/`free`/`close` methods when `StructType` directly or transitively embeds a by-value `map[K]V` field (intra-module or cross-module), which re-allocates 160 B per map via `new_map()` under `-gc none`.
+- Add `mem-conditional-map-destroy-leak` (`memory_collections`, `-gc none`, `code_invariant`, `error`): detects `destroy`/`free`/`close` methods that guard `.free()`/`.destroy()`/`.close()` of a direct by-value `map[K]V` or map-bearing struct field behind a condition skipped on default-initialized instances (e.g., `if s.has_font`, `if !s.configured { return }`, `if s.m.len > 0`), while allowing idempotent guards (`if s.destroyed { return }`, `if !s.destroyed`), nullable-pointer indirections (`if s.inner != unsafe { nil }`), and explicit `= true` defaults.
+- Document `mem-or-err-leak` boundary: unnamed-`err` `or { continue }` / `or { return }` / `or { break }` blocks remain intentionally excluded because parser-only `v.flat` ASTs cannot disambiguate Option (`?T`) from Result (`!T`) on external calls or distinguish static/sentinel `IError` returns without false positives.
+
 ## 0.3.7 — 2026-12-19
 
 - Add `mem-range-clone-leak` (`memory_alloc`, `code_invariant`, `error`): detects `.clone()` chained directly on a string range slice (`s[a..b].clone()`), which allocates a second copy and leaks the intermediate slice under `-gc none` while allowing array range clones (`arr[a..b].clone()`).

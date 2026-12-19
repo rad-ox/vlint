@@ -4,18 +4,40 @@ import strings
 import v.flat
 import vlint.config
 
+enum StructFieldDefault {
+	zero
+	always_true
+	unknown
+}
+
+struct StructMapField {
+	name        string
+	direct_map  bool
+	target_mod  string
+	target_type string
+}
+
+struct StructFieldDefaultEntry {
+	name string
+	val  StructFieldDefault
+}
+
 struct StructLayoutEntry {
 mut:
 	has_direct_fixed_array bool
 	value_deps             []string
+	has_direct_map         bool
+	map_fields             []StructMapField
+	field_defaults         []StructFieldDefaultEntry
 }
 
-// StructLayouts indexes intra-module struct value-field edges and mut-receiver types across files.
+// StructLayouts indexes struct value-field edges and mut-receiver types across files.
 // Keys and dependency names are owned strings so the index never borrows parser storage.
 pub struct StructLayouts {
 mut:
 	structs     map[string]StructLayoutEntry
 	mut_methods map[string]bool
+	by_mod_name map[string][]string
 }
 
 // free releases owned dependency slices and index maps.
@@ -26,9 +48,26 @@ pub fn (mut sl StructLayouts) free() {
 				dep.free()
 			}
 			entry.value_deps.free()
+			for mf in entry.map_fields {
+				mf.name.free()
+				mf.target_mod.free()
+				mf.target_type.free()
+			}
+			entry.map_fields.free()
+			for fd in entry.field_defaults {
+				fd.name.free()
+			}
+			entry.field_defaults.free()
 		}
 		sl.structs.free()
 		sl.mut_methods.free()
+		for _, keys in sl.by_mod_name {
+			for k in keys {
+				k.free()
+			}
+			keys.free()
+		}
+		sl.by_mod_name.free()
 	}
 }
 
@@ -77,6 +116,51 @@ fn struct_layout_key(dir string, mod string, name string) string {
 	return copy_collections_builder(mut sb)
 }
 
+fn clone_nonempty_str(s string) string {
+	if s == '' {
+		return ''
+	}
+	return s.clone()
+}
+
+fn struct_mod_name_key(mod string, name string) string {
+	mut sb := strings.new_builder(mod.len + name.len + 1)
+	defer { unsafe { sb.free() } }
+	sb.write_string(mod)
+	sb.write_u8(0)
+	sb.write_string(name)
+	return copy_collections_builder(mut sb)
+}
+
+fn import_path_to_slashes(path string) string {
+	mut sb := strings.new_builder(path.len)
+	defer { unsafe { sb.free() } }
+	for b in path {
+		sb.write_u8(if b == `.` || b == `\\` { `/` } else { b })
+	}
+	return copy_collections_builder(mut sb)
+}
+
+fn (mut sl StructLayouts) register_mod_name(mod string, struct_name string, full_key string) {
+	mk := struct_mod_name_key(mod, struct_name)
+	defer { unsafe { mk.free() } }
+	if mk in sl.by_mod_name {
+		mut list := sl.by_mod_name[mk]
+		for existing in list {
+			if existing == full_key {
+				return
+			}
+		}
+		list << clone_nonempty_str(full_key)
+		sl.by_mod_name[mk] = list
+		return
+	}
+	mut list := []string{cap: 2}
+	unsafe { list.flags.set(.noslices) }
+	list << clone_nonempty_str(full_key)
+	sl.by_mod_name[mk] = list
+}
+
 fn (mut sl StructLayouts) ensure_struct_entry(key string, has_fixed bool) {
 	if key in sl.structs {
 		if has_fixed {
@@ -87,10 +171,18 @@ fn (mut sl StructLayouts) ensure_struct_entry(key string, has_fixed bool) {
 		return
 	}
 	mut deps := []string{cap: 4}
-	unsafe { deps.flags.set(.noslices) }
+	mut mfs := []StructMapField{cap: 4}
+	mut fds := []StructFieldDefaultEntry{cap: 2}
+	unsafe {
+		deps.flags.set(.noslices)
+		mfs.flags.set(.noslices)
+		fds.flags.set(.noslices)
+	}
 	sl.structs[key] = StructLayoutEntry{
 		has_direct_fixed_array: has_fixed
 		value_deps:             deps
+		map_fields:             mfs
+		field_defaults:         fds
 	}
 }
 
@@ -108,19 +200,227 @@ fn (mut sl StructLayouts) add_struct_dep(key string, dep string) {
 	sl.structs[key] = entry
 }
 
-// collect indexes intra-module struct definitions and mut receiver methods from one parsed AST.
+fn (mut sl StructLayouts) add_struct_map_field(key string, mf StructMapField) {
+	if key !in sl.structs {
+		sl.ensure_struct_entry(key, false)
+	}
+	mut entry := sl.structs[key]
+	if mf.direct_map {
+		entry.has_direct_map = true
+	}
+	for existing in entry.map_fields {
+		if existing.name == mf.name && existing.direct_map == mf.direct_map
+			&& existing.target_mod == mf.target_mod && existing.target_type == mf.target_type {
+			sl.structs[key] = entry
+			return
+		}
+	}
+	entry.map_fields << StructMapField{
+		name:        clone_nonempty_str(mf.name)
+		direct_map:  mf.direct_map
+		target_mod:  clone_nonempty_str(mf.target_mod)
+		target_type: clone_nonempty_str(mf.target_type)
+	}
+	sl.structs[key] = entry
+}
+
+fn (mut sl StructLayouts) add_field_default(key string, name string, val StructFieldDefault) {
+	if name == '' || val == .zero {
+		return
+	}
+	if key !in sl.structs {
+		sl.ensure_struct_entry(key, false)
+	}
+	mut entry := sl.structs[key]
+	for i, existing in entry.field_defaults {
+		if existing.name == name {
+			entry.field_defaults[i] = StructFieldDefaultEntry{
+				name: existing.name
+				val:  val
+			}
+			sl.structs[key] = entry
+			return
+		}
+	}
+	entry.field_defaults << StructFieldDefaultEntry{
+		name: clone_nonempty_str(name)
+		val:  val
+	}
+	sl.structs[key] = entry
+}
+
+fn classify_flat_field_default(a &flat.FlatAst, f &flat.Node) StructFieldDefault {
+	if f.children_count == 0 {
+		return .zero
+	}
+	def := a.child_node(f, 0)
+	match def.kind {
+		.empty, .nil_literal, .none_expr {
+			return .zero
+		}
+		.bool_literal {
+			return if def.value_text() == 'true' { StructFieldDefault.always_true } else { .zero }
+		}
+		.int_literal {
+			return if def.value_text() == '0' { StructFieldDefault.zero } else { .unknown }
+		}
+		.block {
+			if def.value_text() == 'unsafe' && def.children_count == 1 {
+				inner := a.child_node(def, 0)
+				if inner.kind == .nil_literal {
+					return .zero
+				}
+				if inner.kind == .expr_stmt && inner.children_count == 1
+					&& a.child_node(inner, 0).kind == .nil_literal {
+					return .zero
+				}
+			}
+			return .unknown
+		}
+		else {
+			return .unknown
+		}
+	}
+}
+
+fn strip_fixed_array_prefixes(raw string) string {
+	mut s := trim_ascii_spaces(raw)
+	for s.len >= 3 && s[0] == `[` && s[1] != `]` {
+		mut close := -1
+		for i := 1; i < s.len; i++ {
+			if s[i] == `]` {
+				close = i
+				break
+			}
+		}
+		if close <= 1 || close + 1 >= s.len {
+			break
+		}
+		s = trim_ascii_spaces(unsafe { s.substr_unsafe(close + 1, s.len) })
+	}
+	return s
+}
+
+fn is_primitive_value_type_name(name string) bool {
+	return name in ['bool', 'u8', 'u16', 'u32', 'u64', 'usize', 'i8', 'i16', 'i32', 'i64', 'isize',
+		'int', 'f32', 'f64', 'rune', 'string', 'voidptr', 'byteptr', 'charptr', 'any', 'IError',
+		'char', 'byte']!
+}
+
+fn parse_by_value_map_field(raw_type string, field_name string, imports map[string]string) ?StructMapField {
+	mut s := trim_ascii_spaces(raw_type)
+	if s == '' {
+		return none
+	}
+	// Optionals (?T), pointers (&T, *T), results (!T), slices ([]T), channels, shared, fn types
+	// do not call new_map() on struct default-initialization.
+	if s[0] in [`?`, `&`, `!`, `*`] {
+		return none
+	}
+	if s.starts_with('[]') || s.starts_with('chan ') || s.starts_with('shared ')
+		|| s.starts_with('fn ') || s.starts_with('fn(') {
+		return none
+	}
+	s = strip_fixed_array_prefixes(s)
+	if s == '' || s[0] in [`?`, `&`, `!`, `*`, `[`] {
+		return none
+	}
+	if s.starts_with('map[') {
+		return StructMapField{
+			name:       field_name
+			direct_map: true
+		}
+	}
+	if s.starts_with('chan ') || s.starts_with('shared ') || s.starts_with('fn ')
+		|| s.starts_with('fn(') {
+		return none
+	}
+	// Strip generic arguments `[...]`.
+	mut end := 0
+	for end < s.len && s[end] != `[` {
+		if s[end] == ` ` || s[end] == `\t` {
+			return none
+		}
+		end++
+	}
+	if end == 0 {
+		return none
+	}
+	base := unsafe { s.substr_unsafe(0, end) }
+	dot := base.last_index_u8(`.`)
+	if dot > 0 && dot + 1 < base.len {
+		alias := unsafe { base.substr_unsafe(0, dot) }
+		tname := unsafe { base.substr_unsafe(dot + 1, base.len) }
+		if alias == 'C' || alias == 'JS' || tname == '' {
+			return none
+		}
+		imp_path := imports[alias] or { alias }
+		return StructMapField{
+			name:        field_name
+			direct_map:  false
+			target_mod:  imp_path
+			target_type: tname
+		}
+	}
+	if dot >= 0 || is_primitive_value_type_name(base) {
+		return none
+	}
+	return StructMapField{
+		name:        field_name
+		direct_map:  false
+		target_mod:  ''
+		target_type: base
+	}
+}
+
+fn collect_file_imports(a &flat.FlatAst, mut imports map[string]string) {
+	for raw_id in a.file_node_ids {
+		for cid in a.children_of(a.node(flat.NodeId(raw_id))) {
+			n := a.node(cid)
+			if n.kind != .import_decl {
+				continue
+			}
+			raw_name := n.value_text()
+			if raw_name == '' {
+				continue
+			}
+			alias_raw := n.typ_text()
+			alias := if alias_raw == '' { scoped_short_name(raw_name) } else { alias_raw }
+			if alias == '' {
+				continue
+			}
+			slashed := import_path_to_slashes(raw_name)
+			if old := imports[alias] {
+				unsafe { old.free() }
+			}
+			imports[alias] = slashed
+		}
+	}
+}
+
+// collect indexes intra-module and imported struct definitions and mut receiver methods from one parsed AST.
 pub fn (mut sl StructLayouts) collect(path string, a &flat.FlatAst) {
 	if isnil(a) || a.file_node_ids.len == 0 {
 		return
 	}
 	dir := struct_layout_dir(path)
 	mod := struct_layout_module(a)
+	mut imports := map[string]string{}
+	defer {
+		unsafe {
+			for _, v in imports {
+				v.free()
+			}
+			imports.free()
+		}
+	}
+	collect_file_imports(a, mut imports)
 	for raw_id in a.file_node_ids {
-		sl.collect_node(a, flat.NodeId(raw_id), dir, mod)
+		sl.collect_node(a, flat.NodeId(raw_id), dir, mod, imports)
 	}
 }
 
-fn (mut sl StructLayouts) collect_node(a &flat.FlatAst, id flat.NodeId, dir string, mod string) {
+fn (mut sl StructLayouts) collect_node(a &flat.FlatAst, id flat.NodeId, dir string, mod string, imports map[string]string) {
 	if id < 0 {
 		return
 	}
@@ -128,12 +428,12 @@ fn (mut sl StructLayouts) collect_node(a &flat.FlatAst, id flat.NodeId, dir stri
 	match n.kind {
 		.file, .block {
 			for child in a.children_of(n) {
-				sl.collect_node(a, child, dir, mod)
+				sl.collect_node(a, child, dir, mod, imports)
 			}
 		}
 		.comptime_if {
 			for branch := 0; branch < n.children_count && branch < 2; branch++ {
-				sl.collect_node(a, a.child(n, branch), dir, mod)
+				sl.collect_node(a, a.child(n, branch), dir, mod, imports)
 			}
 		}
 		.fn_decl {
@@ -161,6 +461,7 @@ fn (mut sl StructLayouts) collect_node(a &flat.FlatAst, id flat.NodeId, dir stri
 			key := struct_layout_key(dir, mod, struct_name)
 			defer { unsafe { key.free() } }
 			sl.ensure_struct_entry(key, false)
+			sl.register_mod_name(mod, struct_name, key)
 			for cid in a.children_of(n) {
 				f := a.node(cid)
 				if f.kind != .field_decl {
@@ -173,6 +474,17 @@ fn (mut sl StructLayouts) collect_node(a &flat.FlatAst, id flat.NodeId, dir stri
 					dep := value_struct_field_target(ftyp)
 					if dep != '' {
 						sl.add_struct_dep(key, dep)
+					}
+				}
+				is_emb := mem_flat_embedded(f)
+				fname := if is_emb { '' } else { f.value_text() }
+				if mf := parse_by_value_map_field(ftyp, fname, imports) {
+					sl.add_struct_map_field(key, mf)
+				}
+				if fname != '' {
+					def := classify_flat_field_default(a, f)
+					if def != .zero {
+						sl.add_field_default(key, fname, def)
 					}
 				}
 			}
@@ -190,6 +502,35 @@ pub fn (mut sl StructLayouts) merge(other StructLayouts) {
 		sl.ensure_struct_entry(key, entry.has_direct_fixed_array)
 		for dep in entry.value_deps {
 			sl.add_struct_dep(key, dep)
+		}
+		for mf in entry.map_fields {
+			sl.add_struct_map_field(key, mf)
+		}
+		for fd in entry.field_defaults {
+			sl.add_field_default(key, fd.name, fd.val)
+		}
+	}
+	for mk, keys in other.by_mod_name {
+		for k in keys {
+			if mk in sl.by_mod_name {
+				mut list := sl.by_mod_name[mk]
+				mut found := false
+				for existing in list {
+					if existing == k {
+						found = true
+						break
+					}
+				}
+				if !found {
+					list << clone_nonempty_str(k)
+					sl.by_mod_name[mk] = list
+				}
+			} else {
+				mut list := []string{cap: 2}
+				unsafe { list.flags.set(.noslices) }
+				list << clone_nonempty_str(k)
+				sl.by_mod_name[mk] = list
+			}
 		}
 	}
 }
@@ -260,18 +601,46 @@ fn check_collections_memory_rules(tree &MemFlatTree, mut mc MemoryChecker, layou
 	vcalloc_sev := mc.gc_none_severity('mem-vcalloc-unchecked')
 	unsigned_add_sev := mc.severity('mem-unsigned-add-overflow')
 	unsigned_mul_sev := mc.severity('mem-unsigned-mul-overflow')
+	struct_reset_map_sev := mc.gc_none_severity('mem-struct-reset-map-leak')
+	conditional_map_destroy_sev := mc.gc_none_severity('mem-conditional-map-destroy-leak')
 	if generic_fixed_array_sev == .off && iterator_receiver_sev == .off && narrow_result_sev == .off
 		&& or_discard_sev == .off && vcalloc_sev == .off && unsigned_add_sev == .off
-		&& unsigned_mul_sev == .off {
+		&& unsigned_mul_sev == .off && struct_reset_map_sev == .off
+		&& conditional_map_destroy_sev == .off {
 		return
 	}
+	mut local_layouts := StructLayouts{}
+	defer { local_layouts.free() }
+	need_layouts := generic_fixed_array_sev != .off || struct_reset_map_sev != .off
+		|| conditional_map_destroy_sev != .off
+	effective_layouts := if !need_layouts {
+		layouts
+	} else if isnil(layouts) {
+		if !isnil(tree.ast) && tree.ast.file_node_ids.len > 0 {
+			local_layouts.collect(mc.file_path, tree.ast)
+		}
+		&local_layouts
+	} else {
+		layouts
+	}
 	if generic_fixed_array_sev != .off {
-		check_vl057_generic_fixed_arrays(tree, generic_fixed_array_sev, mut mc, layouts)
+		check_vl057_generic_fixed_arrays(tree, generic_fixed_array_sev, mut mc, effective_layouts)
 	}
 	mut narrow_fns := map[string]bool{}
 	defer { unsafe { narrow_fns.free() } }
 	if narrow_result_sev != .off {
 		collect_narrow_result_fns(tree.root.stmts, mut narrow_fns)
+	}
+	dir := if struct_reset_map_sev != .off || conditional_map_destroy_sev != .off {
+		struct_layout_dir(mc.file_path)
+	} else {
+		''
+	}
+	mod := if (struct_reset_map_sev != .off || conditional_map_destroy_sev != .off)
+		&& !isnil(tree.ast) {
+		struct_layout_module(tree.ast)
+	} else {
+		''
 	}
 	for stmt in tree.root.stmts {
 		if stmt.kind == .fn_decl && !stmt.no_body {
@@ -292,6 +661,14 @@ fn check_collections_memory_rules(tree &MemFlatTree, mut mc MemoryChecker, layou
 			}
 			if unsigned_mul_sev != .off {
 				check_unsigned_mul_stmts(stmt.stmts, unsigned_mul_sev, mut mc)
+			}
+			if struct_reset_map_sev != .off {
+				check_struct_reset_map_leak_fn(stmt, dir, mod, effective_layouts,
+					struct_reset_map_sev, mut mc)
+			}
+			if conditional_map_destroy_sev != .off {
+				check_conditional_map_destroy_leak_fn(stmt, dir, mod, effective_layouts,
+					conditional_map_destroy_sev, mut mc)
 			}
 		}
 	}
@@ -1256,4 +1633,752 @@ fn check_unsigned_mul_node(raw &MemFlatNode, sev config.Severity, mut mc MemoryC
 		}
 		else {}
 	}
+}
+
+fn key_split_dir_mod(key string) (string, string) {
+	first := key.index_u8(0)
+	if first < 0 {
+		return '', ''
+	}
+	rest := unsafe { key.substr_unsafe(first + 1, key.len) }
+	second := rest.index_u8(0)
+	if second < 0 {
+		return unsafe { key.substr_unsafe(0, first) }, ''
+	}
+	return unsafe { key.substr_unsafe(0, first) }, unsafe { rest.substr_unsafe(0, second) }
+}
+
+fn import_last_segment(target_mod string) string {
+	slash := target_mod.last_index_u8(`/`)
+	if slash >= 0 && slash + 1 < target_mod.len {
+		return unsafe { target_mod.substr_unsafe(slash + 1, target_mod.len) }
+	}
+	return target_mod
+}
+
+fn dir_matches_import_suffix(cand_dir string, target_mod string) bool {
+	if cand_dir == target_mod {
+		return true
+	}
+	if cand_dir.len > target_mod.len && cand_dir.ends_with(target_mod)
+		&& cand_dir[cand_dir.len - target_mod.len - 1] == `/` {
+		return true
+	}
+	return false
+}
+
+fn (sl &StructLayouts) resolve_target_struct_key(cur_dir string, cur_mod string, target_mod string, target_type string) string {
+	if target_type == '' {
+		return ''
+	}
+	if target_mod == '' {
+		key := struct_layout_key(cur_dir, cur_mod, target_type)
+		if key in sl.structs {
+			return key
+		}
+		unsafe { key.free() }
+		return ''
+	}
+	last_seg := import_last_segment(target_mod)
+	mk := struct_mod_name_key(last_seg, target_type)
+	defer { unsafe { mk.free() } }
+	if mk !in sl.by_mod_name {
+		return ''
+	}
+	candidates := sl.by_mod_name[mk]
+	if target_mod.contains('/') {
+		mut matched := ''
+		mut count := 0
+		for cand in candidates {
+			cand_dir, _ := key_split_dir_mod(cand)
+			if dir_matches_import_suffix(cand_dir, target_mod) {
+				matched = cand
+				count++
+			}
+		}
+		if count == 1 {
+			return clone_nonempty_str(matched)
+		}
+		return ''
+	}
+	if candidates.len == 1 {
+		return clone_nonempty_str(candidates[0])
+	}
+	return ''
+}
+
+fn (sl &StructLayouts) dfs_map_by_value(key string, mut visited map[string]bool) bool {
+	if key == '' || key in visited {
+		return false
+	}
+	visited[key] = true
+	if key !in sl.structs {
+		return false
+	}
+	entry := sl.structs[key]
+	if entry.has_direct_map {
+		return true
+	}
+	cur_dir, cur_mod := key_split_dir_mod(key)
+	for mf in entry.map_fields {
+		if mf.direct_map {
+			return true
+		}
+		next_key := sl.resolve_target_struct_key(cur_dir, cur_mod, mf.target_mod, mf.target_type)
+		if next_key != '' {
+			hit := sl.dfs_map_by_value(next_key, mut visited)
+			unsafe { next_key.free() }
+			if hit {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn (sl &StructLayouts) struct_has_map_by_value(dir string, mod string, struct_name string) bool {
+	key := struct_layout_key(dir, mod, struct_name)
+	defer { unsafe { key.free() } }
+	if key !in sl.structs {
+		return false
+	}
+	mut visited := map[string]bool{}
+	defer { unsafe { visited.free() } }
+	return sl.dfs_map_by_value(key, mut visited)
+}
+
+fn (sl &StructLayouts) field_has_map_by_value(dir string, mod string, owner_key string, mf StructMapField) bool {
+	if mf.direct_map {
+		return true
+	}
+	next_key := sl.resolve_target_struct_key(dir, mod, mf.target_mod, mf.target_type)
+	if next_key == '' {
+		return false
+	}
+	defer { unsafe { next_key.free() } }
+	mut visited := map[string]bool{}
+	defer { unsafe { visited.free() } }
+	visited[owner_key] = true
+	return sl.dfs_map_by_value(next_key, mut visited)
+}
+
+fn is_teardown_method_name(name string) bool {
+	return name in ['destroy', 'free', 'close']!
+}
+
+fn struct_init_base_name(raw string) string {
+	s := strip_generic_type_base(trim_ascii_spaces(raw))
+	dot := s.last_index_u8(`.`)
+	if dot >= 0 && dot + 1 < s.len {
+		return unsafe { s.substr_unsafe(dot + 1, s.len) }
+	}
+	return s
+}
+
+fn is_receiver_reset_lhs(raw &MemFlatNode, recv_name string) bool {
+	if isnil(raw) {
+		return false
+	}
+	n := unwrap_par_expr(raw)
+	if n.kind == .ident && n.name == recv_name {
+		return true
+	}
+	if n.kind == .prefix_expr && n.op == .mul {
+		inner := unwrap_par_expr(n.right)
+		return !isnil(inner) && inner.kind == .ident && inner.name == recv_name
+	}
+	return false
+}
+
+fn struct_init_allocates_map(rhs &MemFlatNode, map_fields map[string]bool, has_embedded_map bool) bool {
+	if rhs.has_update_expr {
+		return false
+	}
+	if rhs.init_fields.len == 0 || has_embedded_map {
+		return true
+	}
+	for fname, _ in map_fields {
+		mut found := false
+		for f in rhs.init_fields {
+			if f.name != fname {
+				continue
+			}
+			found = true
+			val := unwrap_par_expr(f.expr)
+			if !isnil(val) && val.kind in [.map_init, .struct_init] {
+				return true
+			}
+		}
+		if !found {
+			return true
+		}
+	}
+	return false
+}
+
+// mem-struct-reset-map-leak: resetting receiver via `recv = StructType{}` or `*recv = StructType{}`
+// inside destroy/free/close re-allocates default-initialized map fields via new_map() under -gc none.
+fn check_struct_reset_map_leak_fn(fn_node &MemFlatNode, dir string, mod string, layouts &StructLayouts, sev config.Severity, mut mc MemoryChecker) {
+	if isnil(layouts) || !fn_node.is_method || isnil(fn_node.receiver)
+		|| fn_node.receiver.name == '' || fn_node.receiver.name == '_' {
+		return
+	}
+	if !is_teardown_method_name(fn_node.short_name) {
+		return
+	}
+	recv_type := strip_generic_type_base(string(fn_node.receiver.typ))
+	if recv_type == '' {
+		return
+	}
+	owner_key := struct_layout_key(dir, mod, recv_type)
+	defer { unsafe { owner_key.free() } }
+	if owner_key !in layouts.structs {
+		return
+	}
+	entry := layouts.structs[owner_key]
+	mut map_fields := map[string]bool{}
+	defer { unsafe { map_fields.free() } }
+	mut has_embedded_map := false
+	for mf in entry.map_fields {
+		if layouts.field_has_map_by_value(dir, mod, owner_key, mf) {
+			if mf.name == '' {
+				has_embedded_map = true
+			} else {
+				map_fields[mf.name] = true
+			}
+		}
+	}
+	if map_fields.len == 0 && !has_embedded_map {
+		return
+	}
+	check_struct_reset_stmts(fn_node.stmts, fn_node.receiver.name, recv_type, map_fields,
+		has_embedded_map, sev, mut mc)
+}
+
+fn check_struct_reset_stmts(stmts []&MemFlatNode, recv_name string, recv_type string, map_fields map[string]bool, has_embedded_map bool, sev config.Severity, mut mc MemoryChecker) {
+	for stmt in stmts {
+		check_struct_reset_node(stmt, recv_name, recv_type, map_fields, has_embedded_map, sev,
+			mut mc)
+	}
+}
+
+fn check_struct_reset_node(raw &MemFlatNode, recv_name string, recv_type string, map_fields map[string]bool, has_embedded_map bool, sev config.Severity, mut mc MemoryChecker) {
+	if isnil(raw) {
+		return
+	}
+	match raw.kind {
+		.expr_stmt {
+			check_struct_reset_node(raw.expr, recv_name, recv_type, map_fields, has_embedded_map,
+				sev, mut mc)
+		}
+		.assign_stmt {
+			if raw.op == .assign && raw.lefts.len == raw.rights.len {
+				for i, lhs in raw.lefts {
+					if !is_receiver_reset_lhs(lhs, recv_name) {
+						continue
+					}
+					rhs := unwrap_par_expr(raw.rights[i])
+					if isnil(rhs) || rhs.kind != .struct_init {
+						continue
+					}
+					rhs_type := struct_init_base_name(string(rhs.typ))
+					if rhs_type != '' && rhs_type != recv_type {
+						continue
+					}
+					if struct_init_allocates_map(rhs, map_fields, has_embedded_map) {
+						mc.emit('mem-struct-reset-map-leak', sev, raw.pos.line_nr, raw.pos.col,
+							'resetting receiver with a default-initialized struct literal inside destroy/free/close re-allocates map field(s) via new_map() under -gc none; reset scalar/pointer fields individually instead')
+					}
+				}
+			}
+		}
+		.if_expr {
+			for b in raw.branches {
+				check_struct_reset_stmts(b.stmts, recv_name, recv_type, map_fields,
+					has_embedded_map, sev, mut mc)
+			}
+		}
+		.match_expr {
+			for b in raw.branches {
+				check_struct_reset_stmts(b.stmts, recv_name, recv_type, map_fields,
+					has_embedded_map, sev, mut mc)
+			}
+		}
+		.block, .unsafe_expr, .for_stmt, .for_c_stmt, .for_in_stmt, .defer_stmt, .lock_expr {
+			check_struct_reset_stmts(raw.stmts, recv_name, recv_type, map_fields,
+				has_embedded_map, sev, mut mc)
+		}
+		else {}
+	}
+}
+
+enum DefaultTruth {
+	unknown
+	always_false
+	always_true
+}
+
+fn negate_default_truth(v DefaultTruth) DefaultTruth {
+	return match v {
+		.always_true { DefaultTruth.always_false }
+		.always_false { DefaultTruth.always_true }
+		.unknown { DefaultTruth.unknown }
+	}
+}
+
+fn entry_field_default(entry StructLayoutEntry, name string) StructFieldDefault {
+	for fd in entry.field_defaults {
+		if fd.name == name {
+			return fd.val
+		}
+	}
+	return .zero
+}
+
+fn entry_is_map_field(entry StructLayoutEntry, name string) bool {
+	for mf in entry.map_fields {
+		if mf.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+fn eval_default_int(raw &MemFlatNode, recv_name string, entry StructLayoutEntry) ?i64 {
+	if isnil(raw) {
+		return none
+	}
+	n := unwrap_par_expr(raw)
+	if n.kind == .integer_literal {
+		return n.val.i64()
+	}
+	if n.kind == .selector_expr {
+		owner := unwrap_par_expr(n.expr)
+		if !isnil(owner) && owner.kind == .ident && owner.name == recv_name {
+			if entry_field_default(entry, n.field_name) == .zero {
+				return i64(0)
+			}
+			return none
+		}
+		if n.field_name in ['len', 'cap']! && !isnil(owner) && owner.kind == .selector_expr {
+			root := unwrap_par_expr(owner.expr)
+			if !isnil(root) && root.kind == .ident && root.name == recv_name
+				&& entry_field_default(entry, owner.field_name) == .zero {
+				return i64(0)
+			}
+		}
+	}
+	return none
+}
+
+fn is_default_nil_field(raw &MemFlatNode, recv_name string, entry StructLayoutEntry) bool {
+	if isnil(raw) {
+		return false
+	}
+	n := unwrap_par_expr(raw)
+	if n.kind != .selector_expr {
+		return false
+	}
+	owner := unwrap_par_expr(n.expr)
+	if isnil(owner) || owner.kind != .ident || owner.name != recv_name {
+		return false
+	}
+	if entry_is_map_field(entry, n.field_name) {
+		return false
+	}
+	return entry_field_default(entry, n.field_name) == .zero
+}
+
+fn eval_default_cond(raw &MemFlatNode, recv_name string, entry StructLayoutEntry) DefaultTruth {
+	if isnil(raw) {
+		return .unknown
+	}
+	n := unwrap_par_expr(raw)
+	match n.kind {
+		.bool_literal {
+			return if n.val == 'true' { DefaultTruth.always_true } else { .always_false }
+		}
+		.selector_expr {
+			owner := unwrap_par_expr(n.expr)
+			if !isnil(owner) && owner.kind == .ident && owner.name == recv_name {
+				return match entry_field_default(entry, n.field_name) {
+					.zero { DefaultTruth.always_false }
+					.always_true { DefaultTruth.always_true }
+					.unknown { DefaultTruth.unknown }
+				}
+			}
+			return .unknown
+		}
+		.prefix_expr {
+			if n.op == .not {
+				return negate_default_truth(eval_default_cond(n.right, recv_name, entry))
+			}
+			return .unknown
+		}
+		.call_expr {
+			if !n.is_method && n.name == 'isnil' && n.args.len == 1 {
+				a0 := if !isnil(n.args[0].expr) { n.args[0].expr } else { n.args[0] }
+				if is_default_nil_field(a0, recv_name, entry) {
+					return .always_true
+				}
+			}
+			return .unknown
+		}
+		.infix_expr {
+			match n.op {
+				.and {
+					l := eval_default_cond(n.left, recv_name, entry)
+					r := eval_default_cond(n.right, recv_name, entry)
+					if l == .always_false || r == .always_false {
+						return .always_false
+					}
+					if l == .always_true && r == .always_true {
+						return .always_true
+					}
+					return .unknown
+				}
+				.logical_or {
+					l := eval_default_cond(n.left, recv_name, entry)
+					r := eval_default_cond(n.right, recv_name, entry)
+					if l == .always_true || r == .always_true {
+						return .always_true
+					}
+					if l == .always_false && r == .always_false {
+						return .always_false
+					}
+					return .unknown
+				}
+				.eq, .ne {
+					if (expr_is_nil_literal(n.left) && is_default_nil_field(n.right, recv_name, entry))
+						|| (expr_is_nil_literal(n.right)
+							&& is_default_nil_field(n.left, recv_name, entry)) {
+						return if n.op == .eq { DefaultTruth.always_true } else { .always_false }
+					}
+					if lv := eval_default_int(n.left, recv_name, entry) {
+						if rv := eval_default_int(n.right, recv_name, entry) {
+							eq := lv == rv
+							return if (n.op == .eq && eq) || (n.op == .ne && !eq) {
+								DefaultTruth.always_true
+							} else {
+								.always_false
+							}
+						}
+					}
+					lb := eval_default_cond(n.left, recv_name, entry)
+					rb := eval_default_cond(n.right, recv_name, entry)
+					if lb != .unknown && rb != .unknown {
+						eq := lb == rb
+						return if (n.op == .eq && eq) || (n.op == .ne && !eq) {
+							DefaultTruth.always_true
+						} else {
+							.always_false
+						}
+					}
+					return .unknown
+				}
+				.gt, .ge, .lt, .le {
+					if lv := eval_default_int(n.left, recv_name, entry) {
+						if rv := eval_default_int(n.right, recv_name, entry) {
+							res := match n.op {
+								.gt { lv > rv }
+								.ge { lv >= rv }
+								.lt { lv < rv }
+								else { lv <= rv }
+							}
+							return if res { DefaultTruth.always_true } else { .always_false }
+						}
+					}
+					return .unknown
+				}
+				else {
+					return .unknown
+				}
+			}
+		}
+		else {
+			return .unknown
+		}
+	}
+}
+
+fn direct_recv_field_teardown_name(raw &MemFlatNode, recv_name string) string {
+	if isnil(raw) {
+		return ''
+	}
+	n := unwrap_par_expr(raw)
+	if n.kind != .call_expr || !n.is_method || n.args.len != 0
+		|| !is_teardown_method_name(n.name) {
+		return ''
+	}
+	mut target := unwrap_par_expr(n.left)
+	for !isnil(target) && target.kind == .index_expr {
+		target = unwrap_par_expr(target.left)
+	}
+	if isnil(target) || target.kind != .selector_expr {
+		return ''
+	}
+	owner := unwrap_par_expr(target.expr)
+	if isnil(owner) || owner.kind != .ident || owner.name != recv_name {
+		return ''
+	}
+	return target.field_name
+}
+
+fn stmts_always_exit(stmts []&MemFlatNode) bool {
+	for stmt in stmts {
+		if isnil(stmt) {
+			continue
+		}
+		node := if stmt.kind == .expr_stmt { stmt.expr } else { stmt }
+		if isnil(node) {
+			continue
+		}
+		match node.kind {
+			.return_stmt {
+				return true
+			}
+			.call_expr {
+				if !node.is_method && node.name in ['panic', 'exit']! {
+					return true
+				}
+			}
+			.block, .unsafe_expr, .lock_expr {
+				if stmts_always_exit(node.stmts) {
+					return true
+				}
+			}
+			.if_expr {
+				if node.has_else && node.branches.len > 0 {
+					mut all_exit := true
+					for b in node.branches {
+						if !stmts_always_exit(b.stmts) {
+							all_exit = false
+							break
+						}
+					}
+					if all_exit {
+						return true
+					}
+				}
+			}
+			else {}
+		}
+	}
+	return false
+}
+
+fn collect_default_path_freed(stmts []&MemFlatNode, recv_name string, entry StructLayoutEntry, map_fields map[string]bool, mut freed map[string]bool) bool {
+	for stmt in stmts {
+		if isnil(stmt) {
+			continue
+		}
+		node := if stmt.kind == .expr_stmt { stmt.expr } else { stmt }
+		if isnil(node) {
+			continue
+		}
+		match node.kind {
+			.return_stmt {
+				return true
+			}
+			.call_expr {
+				fname := direct_recv_field_teardown_name(node, recv_name)
+				if fname != '' && map_fields[fname] {
+					freed[fname] = true
+				}
+				if !node.is_method && node.name in ['panic', 'exit']! {
+					return true
+				}
+			}
+			.defer_stmt, .for_stmt, .for_c_stmt, .for_in_stmt {
+				collect_default_path_freed(node.stmts, recv_name, entry, map_fields, mut freed)
+			}
+			.block, .unsafe_expr, .lock_expr {
+				if collect_default_path_freed(node.stmts, recv_name, entry, map_fields, mut freed) {
+					return true
+				}
+			}
+			.if_expr {
+				mut resolved := false
+				for i, b in node.branches {
+					is_else := i == node.branches.len - 1 && node.has_else
+					if is_else {
+						resolved = true
+						if collect_default_path_freed(b.stmts, recv_name, entry, map_fields,
+							mut freed) {
+							return true
+						}
+						break
+					}
+					ev := eval_default_cond(b.cond, recv_name, entry)
+					if ev == .always_true {
+						resolved = true
+						if collect_default_path_freed(b.stmts, recv_name, entry, map_fields,
+							mut freed) {
+							return true
+						}
+						break
+					}
+					if ev == .always_false {
+						continue
+					}
+					// Unknown condition: only fields freed in ALL remaining branches (with else)
+					// are guaranteed freed on the default-init path.
+					resolved = true
+					if node.has_else {
+						mut all_exit := true
+						mut common := map[string]bool{}
+						defer { unsafe { common.free() } }
+						for k, _ in map_fields {
+							common[k] = true
+						}
+						for j := i; j < node.branches.len; j++ {
+							mut bfreed := map[string]bool{}
+							bexits := collect_default_path_freed(node.branches[j].stmts, recv_name,
+								entry, map_fields, mut bfreed)
+							if !bexits {
+								all_exit = false
+							}
+							for k, _ in map_fields {
+								if !bfreed[k] {
+									common.delete(k)
+								}
+							}
+							unsafe { bfreed.free() }
+						}
+						for k, _ in common {
+							freed[k] = true
+						}
+						if all_exit {
+							return true
+						}
+					}
+					break
+				}
+				if !resolved {
+					continue
+				}
+			}
+			else {}
+		}
+	}
+	return false
+}
+
+fn check_conditional_map_destroy_stmts(stmts []&MemFlatNode, recv_name string, entry StructLayoutEntry, map_fields map[string]bool, freed_on_default map[string]bool, mut emitted map[string]bool, skipped bool, init_exited bool, sev config.Severity, mut mc MemoryChecker) bool {
+	mut exited := init_exited
+	for stmt in stmts {
+		if isnil(stmt) {
+			continue
+		}
+		node := if stmt.kind == .expr_stmt { stmt.expr } else { stmt }
+		if isnil(node) {
+			continue
+		}
+		match node.kind {
+			.call_expr {
+				if skipped || exited {
+					fname := direct_recv_field_teardown_name(node, recv_name)
+					if fname != '' && map_fields[fname] && !freed_on_default[fname]
+						&& !emitted[fname] {
+						emitted[fname] = true
+						mc.emit('mem-conditional-map-destroy-leak', sev, node.pos.line_nr,
+							node.pos.col,
+							'by-value map or map-bearing struct field teardown is skipped on default-initialized struct instances under -gc none; free/destroy it unconditionally or heap-box optional state behind a pointer')
+					}
+				}
+			}
+			.block, .unsafe_expr, .lock_expr {
+				exited = check_conditional_map_destroy_stmts(node.stmts, recv_name, entry,
+					map_fields, freed_on_default, mut emitted, skipped, exited, sev, mut mc)
+			}
+			.for_stmt, .for_c_stmt, .for_in_stmt, .defer_stmt {
+				check_conditional_map_destroy_stmts(node.stmts, recv_name, entry, map_fields,
+					freed_on_default, mut emitted, skipped, exited, sev, mut mc)
+			}
+			.if_expr {
+				mut prior_taken := false
+				mut all_prior_false := true
+				base_exited := exited
+				for i, b in node.branches {
+					is_else := i == node.branches.len - 1 && node.has_else
+					mut branch_skipped := skipped
+					if is_else {
+						if prior_taken {
+							branch_skipped = true
+						} else if all_prior_false && stmts_always_exit(b.stmts) {
+							exited = true
+						}
+					} else {
+						ev := eval_default_cond(b.cond, recv_name, entry)
+						if prior_taken || ev == .always_false {
+							branch_skipped = true
+						}
+						if !prior_taken && all_prior_false && ev == .always_true {
+							prior_taken = true
+							if stmts_always_exit(b.stmts) {
+								exited = true
+							}
+						}
+						if ev != .always_false {
+							all_prior_false = false
+						}
+					}
+					check_conditional_map_destroy_stmts(b.stmts, recv_name, entry, map_fields,
+						freed_on_default, mut emitted, branch_skipped, base_exited, sev, mut mc)
+				}
+			}
+			.match_expr {
+				for b in node.branches {
+					check_conditional_map_destroy_stmts(b.stmts, recv_name, entry, map_fields,
+						freed_on_default, mut emitted, skipped, exited, sev, mut mc)
+				}
+			}
+			else {}
+		}
+	}
+	return exited
+}
+
+// mem-conditional-map-destroy-leak: guarding .free()/.destroy()/.close() of a by-value map
+// or map-bearing struct field behind a condition that skips default-initialized instances leaks new_map() storage.
+fn check_conditional_map_destroy_leak_fn(fn_node &MemFlatNode, dir string, mod string, layouts &StructLayouts, sev config.Severity, mut mc MemoryChecker) {
+	if isnil(layouts) || !fn_node.is_method || isnil(fn_node.receiver)
+		|| fn_node.receiver.name == '' || fn_node.receiver.name == '_' {
+		return
+	}
+	if !is_teardown_method_name(fn_node.short_name) {
+		return
+	}
+	recv_type := strip_generic_type_base(string(fn_node.receiver.typ))
+	if recv_type == '' {
+		return
+	}
+	owner_key := struct_layout_key(dir, mod, recv_type)
+	defer { unsafe { owner_key.free() } }
+	if owner_key !in layouts.structs {
+		return
+	}
+	entry := layouts.structs[owner_key]
+	mut map_fields := map[string]bool{}
+	defer { unsafe { map_fields.free() } }
+	for mf in entry.map_fields {
+		if mf.name != '' && layouts.field_has_map_by_value(dir, mod, owner_key, mf) {
+			map_fields[mf.name] = true
+		}
+	}
+	if map_fields.len == 0 {
+		return
+	}
+	mut freed_on_default := map[string]bool{}
+	mut emitted := map[string]bool{}
+	defer {
+		unsafe {
+			freed_on_default.free()
+			emitted.free()
+		}
+	}
+	collect_default_path_freed(fn_node.stmts, fn_node.receiver.name, entry, map_fields,
+		mut freed_on_default)
+	check_conditional_map_destroy_stmts(fn_node.stmts, fn_node.receiver.name, entry, map_fields,
+		freed_on_default, mut emitted, false, false, sev, mut mc)
 }
