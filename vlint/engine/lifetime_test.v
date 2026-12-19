@@ -394,6 +394,60 @@ fn work(entries []string) {
 	assert second.findings.len == 0
 }
 
+fn test_map_default_init_rules_state_is_reclaimed_between_runs() {
+	policy := config.Policy{
+		version:   2
+		gc_none:   true
+		v_version: '0.5.3'
+		v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
+		rules:     {
+			'mem-struct-reset-map-leak':        config.Severity.error
+			'mem-conditional-map-destroy-leak': config.Severity.error
+		}
+	}
+	sources := {
+		'core/text/atlas.v':                'module text
+pub struct GlyphAtlasPacker {
+mut:
+	entries map[u64]int
+}
+pub fn (mut p GlyphAtlasPacker) destroy() {
+	unsafe { p.entries.free() }
+}
+'
+		'runtime/compositor/text_engine.v': 'module compositor
+import core.text
+pub struct TextEngine {
+pub mut:
+	has_font bool
+mut:
+	packer  text.GlyphAtlasPacker
+	metrics map[u64]int
+}
+pub fn (mut te TextEngine) destroy() {
+	if te.has_font {
+		te.packer.destroy()
+		unsafe { te.metrics.free() }
+	}
+	te = TextEngine{}
+}
+'
+	}
+	build := map[string]string{}
+	defer {
+		unsafe {
+			policy.rules.free()
+			sources.free()
+			build.free()
+		}
+	}
+	for _ in 0 .. 6 {
+		report := run_on_memory(policy, sources, build, '')
+		defer { release_lifetime_findings(report.findings) }
+		assert report.findings.len == 3
+	}
+}
+
 fn release_lifetime_findings(findings []config.Finding) {
 	unsafe {
 		for f in findings {

@@ -44,4 +44,16 @@ const memory_collections_catalogue = [
 	describe_rule('mem-unsigned-mul-overflow', memory_collections_family, 'safety', 'high', false,
 		'all', 'Multiplying two non-constant unsigned integers inside a ceiling comparison (a * b > max) can wrap around before comparison.',
 		'Validate b != 0 and compare against ceiling division (a > max / b) or use checked_mul_u64.'),
+	RuleMeta{
+		...describe_rule('mem-struct-reset-map-leak', memory_collections_family, 'correctness',
+			'high', true, 'all', 'Resetting a receiver via StructType{} inside destroy/free/close re-allocates default-initialized map fields via new_map() under -gc none.',
+			'Reset scalar and pointer fields individually instead of assigning a default-initialized struct literal.')
+		prepare: PrepareDeps{ struct_layouts: true }
+	},
+	RuleMeta{
+		...describe_rule('mem-conditional-map-destroy-leak', memory_collections_family, 'correctness',
+			'high', true, 'all', 'Guarding .free()/.destroy() of a by-value map or map-bearing struct field behind a condition false on default init leaks new_map() storage under -gc none.',
+			'Unconditionally free/destroy by-value map fields or heap-box optional state behind a nullable pointer so default-initialized instances do not leak.')
+		prepare: PrepareDeps{ struct_layouts: true }
+	},
 ]!
