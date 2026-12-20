@@ -4,6 +4,8 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.3.8 — 2026-12-21
+
 - Add `ffi-libc-v-free-mismatch` (`ffi`, `code_invariant`, `error`): detects libc-allocated pointers (`C.malloc`, `C.calloc`, `C.realloc`, `C.aligned_alloc`, `C.strdup`, `C.strndup`, `C.realpath(..., nil)`) released via V's `free()`/`builtin.free()` or returned directly as owned V strings via `tos()` instead of `C.free()` + `tos_clone()`.
 - Add `mem-struct-reset-map-leak` (`memory_collections`, `-gc none`, `code_invariant`, `error`): detects `receiver = StructType{}` / `*receiver = StructType{}` resets inside `destroy`/`free`/`close` methods when `StructType` directly or transitively embeds a by-value `map[K]V` field (intra-module or cross-module), which re-allocates 160 B per map via `new_map()` under `-gc none`.
 - Add `mem-conditional-map-destroy-leak` (`memory_collections`, `-gc none`, `code_invariant`, `error`): detects `destroy`/`free`/`close` methods that guard `.free()`/`.destroy()`/`.close()` of a direct by-value `map[K]V` or map-bearing struct field behind a condition skipped on default-initialized instances (e.g., `if s.has_font`, `if !s.configured { return }`, `if s.m.len > 0`), while allowing idempotent guards (`if s.destroyed { return }`, `if !s.destroyed`), nullable-pointer indirections (`if s.inner != unsafe { nil }`), and explicit `= true` defaults.
