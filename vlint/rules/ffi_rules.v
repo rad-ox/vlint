@@ -175,7 +175,8 @@ pub fn check_ffi_rules_with_guards(file_path string, src string, ast &flat.FlatA
 		fc.walk(flat.NodeId(raw_id), scope, mut vars)
 	}
 	append_ffi_portability_rules(file_path, src, ast, pol, mut fc.findings)
-	return check_pointer_pairs(file_path, src, ast, fc.severity('ffi-aligned-alloc-hazard'), fc.findings)
+	return check_pointer_pairs(file_path, src, ast, fc.severity('ffi-aligned-alloc-hazard'),
+		fc.severity('ffi-libc-v-free-mismatch'), fc.findings)
 }
 
 fn (fc &FfiChecker) severity(rule_id string) config.Severity {

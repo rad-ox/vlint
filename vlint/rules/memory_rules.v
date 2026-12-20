@@ -11,6 +11,7 @@ struct MemoryChecker {
 	src               string
 	pol               config.Policy
 	aligned_alloc_sev config.Severity // Set only by the FFI pass.
+	libc_v_free_sev   config.Severity // Set only by the FFI pass.
 	local_free        bool
 	local_vcalloc     bool
 mut:
@@ -20,6 +21,10 @@ mut:
 	stat_excluded     bool
 	no_cap_decl_depth map[string]int
 	findings          []config.Finding
+}
+
+fn (mc &MemoryChecker) has_pointer_pair_checks() bool {
+	return mc.aligned_alloc_sev != .off || mc.libc_v_free_sev != .off
 }
 
 fn (mc &MemoryChecker) severity(rule_id string) config.Severity {
@@ -115,7 +120,7 @@ fn (mut mc MemoryChecker) walk_stmts_value(stmts []&MemFlatNode, value_tail bool
 		mc.in_cold_exit = true
 	}
 	for i, stmt in stmts {
-		if stmt.kind == .assign_stmt && (mc.aligned_alloc_sev != .off
+		if stmt.kind == .assign_stmt && (mc.has_pointer_pair_checks()
 			|| mc.gc_none_severity('mem-to-wide-buf-leak') != .off) {
 			mc.check_pointer_assignment(stmt, stmts[i + 1..])
 		}
@@ -366,7 +371,7 @@ fn (mut mc MemoryChecker) walk_expr_with_trim_exemption(expr &MemFlatNode, trim_
 		}
 		.select_expr {
 			track_wide := mc.gc_none_severity('mem-to-wide-buf-leak') != .off
-			if track_wide || mc.aligned_alloc_sev != .off
+			if track_wide || mc.has_pointer_pair_checks()
 				|| mc.gc_none_severity('mem-posix-stat-leak') != .off {
 				mc.walk_control_expr(expr, track_wide)
 			}
@@ -388,7 +393,7 @@ fn (mut mc MemoryChecker) walk_expr_with_trim_exemption(expr &MemFlatNode, trim_
 			mc.walk_expr(expr.expr)
 		}
 		.unsafe_expr {
-			if mc.aligned_alloc_sev != .off || mc.gc_none_severity('mem-to-wide-buf-leak') != .off
+			if mc.has_pointer_pair_checks() || mc.gc_none_severity('mem-to-wide-buf-leak') != .off
 				|| mc.gc_none_severity('mem-posix-stat-leak') != .off {
 				mc.walk_stmts_value(expr.stmts, true)
 			} else {
@@ -396,7 +401,7 @@ fn (mut mc MemoryChecker) walk_expr_with_trim_exemption(expr &MemFlatNode, trim_
 			}
 		}
 		.block {
-			if expr.is_unsafe && (mc.aligned_alloc_sev != .off
+			if expr.is_unsafe && (mc.has_pointer_pair_checks()
 				|| mc.gc_none_severity('mem-to-wide-buf-leak') != .off
 				|| mc.gc_none_severity('mem-posix-stat-leak') != .off) {
 				mc.walk_stmts_value(expr.stmts, true)

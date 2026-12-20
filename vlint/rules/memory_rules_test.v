@@ -478,7 +478,7 @@ fn probe() {
 	file := parse_mem_fixture(path, src)
 	assert check_memory_rules(path, src, file, policy).len == 0
 	severity := policy.effective_severity('ffi-aligned-alloc-hazard', path)
-	findings := check_pointer_pairs(path, src, file, severity, [])
+	findings := check_pointer_pairs(path, src, file, severity, .off, [])
 	assert findings.len == 1
 	assert findings[0].rule_id == 'ffi-aligned-alloc-hazard'
 	assert findings[0].severity == .error

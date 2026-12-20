@@ -170,8 +170,25 @@ then.ok = false
 then.rule_ids = { contains = ["ffi-const-align-abi", "ffi-aligned-alloc-hazard"] }
 then.diagnostic_count = 6
 
+[cases.ffi-libc-v-free-mismatch-flags-v-free-and-tos-return-on-libc-buffers]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "ffi-libc-v-free-mismatch_bad.v"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["ffi-libc-v-free-mismatch"] }
+then.diagnostic_count = 3
+
+[cases.ffi-libc-v-free-mismatch-allows-c-free-and-tos-clone]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "ffi-libc-v-free-mismatch_good.v"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
 [approval]
-behavior_ref = "dr2b:9431e9dbf020"
+behavior_ref = "dr2b:319816a48b0d"
 assurance_ref = "dr2a:758cfd707d32"
 by = "Lukasz Radkiewicz"
-at = 2026-12-10T15:50:06Z
+at = 2026-12-20T22:11:18Z

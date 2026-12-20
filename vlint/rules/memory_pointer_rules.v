@@ -8,11 +8,14 @@ enum PointerAllocator {
 	wide
 	aligned_win
 	standard
+	libc
+	libc_cast
 }
 
 enum PointerRelease {
 	unknown
-	standard
+	v_free
+	libc_free
 	aligned_win
 }
 
@@ -61,7 +64,7 @@ fn pointer_value(raw &MemFlatNode) &MemFlatNode {
 	expr := unwrap_par_expr(raw)
 	if (expr.kind == .unsafe_expr || (expr.kind == .block && expr.is_unsafe))
 		&& expr.stmts.len == 1 && expr.stmts[0].kind == .expr_stmt {
-		return unwrap_par_expr(expr.expr)
+		return unwrap_par_expr(expr.stmts[0].expr)
 	}
 	return expr
 }
@@ -101,22 +104,54 @@ fn (mut mc MemoryChecker) check_discarded_wide(raw &MemFlatNode) {
 	}
 }
 
-fn (mc &MemoryChecker) pointer_allocator(expr &MemFlatNode) PointerAllocator {
-	if expr.kind != .call_expr || expr.is_method || expr.has_local_callee || expr.is_static_method
-		|| expr.or_block.kind != .absent {
-		return .unknown
+fn (mc &MemoryChecker) unwrap_pointer_cast(raw &MemFlatNode) &MemFlatNode {
+	mut expr := pointer_value(raw)
+	for expr.kind == .cast_expr {
+		expr = pointer_value(expr.expr)
 	}
-	if expr.language == .foreign {
-		if expr.name == 'C._aligned_malloc' && expr.args.len == 2 {
-			return .aligned_win
-		}
-		if (expr.name == 'C.aligned_alloc' && expr.args.len == 2)
-			|| (expr.name == 'C.malloc' && expr.args.len == 1) {
+	return expr
+}
+
+fn (mc &MemoryChecker) is_libc_allocator_call(expr &MemFlatNode) bool {
+	if expr.kind != .call_expr || expr.is_method || expr.has_local_callee || expr.is_static_method
+		|| expr.or_block.kind != .absent || expr.language != .foreign {
+		return false
+	}
+	if (expr.name == 'C.malloc' && expr.args.len == 1)
+		|| (expr.name == 'C.calloc' && expr.args.len == 2)
+		|| (expr.name == 'C.realloc' && expr.args.len == 2)
+		|| (expr.name == 'C.aligned_alloc' && expr.args.len == 2)
+		|| (expr.name == 'C.strdup' && expr.args.len == 1)
+		|| (expr.name == 'C.strndup' && expr.args.len == 2) {
+		return true
+	}
+	if expr.name == 'C.realpath' && expr.args.len == 2 {
+		resolved := pointer_value(expr.args[1].expr)
+		return resolved.kind == .nil
+	}
+	return false
+}
+
+fn (mc &MemoryChecker) pointer_allocator(expr &MemFlatNode) PointerAllocator {
+	if expr.kind == .call_expr && !expr.is_method && !expr.has_local_callee
+		&& !expr.is_static_method && expr.or_block.kind == .absent {
+		if expr.language == .foreign {
+			if expr.name == 'C._aligned_malloc' && expr.args.len == 2 {
+				return .aligned_win
+			}
+			if mc.is_libc_allocator_call(expr) {
+				return .libc
+			}
+		} else if expr.args.len == 1 && (expr.name == 'builtin.vcalloc'
+			|| (expr.name == 'vcalloc' && !mc.local_vcalloc)) {
 			return .standard
 		}
-	} else if expr.args.len == 1 && (expr.name == 'builtin.vcalloc'
-		|| (expr.name == 'vcalloc' && !mc.local_vcalloc)) {
-		return .standard
+	}
+	if mc.libc_v_free_sev != .off && expr.kind == .cast_expr {
+		inner := mc.unwrap_pointer_cast(expr)
+		if mc.is_libc_allocator_call(inner) {
+			return .libc_cast
+		}
 	}
 	return .unknown
 }
@@ -129,17 +164,25 @@ fn (mc &MemoryChecker) pointer_release(call &MemFlatNode) PointerRelease {
 	if call.language == .foreign && call.name == 'C._aligned_free' {
 		return .aligned_win
 	}
-	if call.name in ['C.free', 'builtin.free'] || (call.name == 'free' && !mc.local_free) {
-		return .standard
+	if call.name == 'C.free' {
+		return .libc_free
+	}
+	if call.name == 'builtin.free' || (call.name == 'free' && !mc.local_free) {
+		return .v_free
 	}
 	return .unknown
 }
 
 fn (mut mc MemoryChecker) check_pointer_mismatch(call &MemFlatNode, allocator PointerAllocator, release PointerRelease) {
-	if (allocator == .standard && release == .aligned_win)
-		|| (allocator == .aligned_win && release == .standard) {
+	if mc.aligned_alloc_sev != .off
+		&& ((allocator in [.standard, .libc] && release == .aligned_win)
+			|| (allocator == .aligned_win && release in [.v_free, .libc_free])) {
 		mc.emit('ffi-aligned-alloc-hazard', mc.aligned_alloc_sev, call.pos.line_nr, call.pos.col,
 			'allocator and deallocator are incompatible; use _aligned_free only for _aligned_malloc')
+	}
+	if mc.libc_v_free_sev != .off && allocator in [.libc, .libc_cast] && release == .v_free {
+		mc.emit('ffi-libc-v-free-mismatch', mc.libc_v_free_sev, call.pos.line_nr, call.pos.col,
+			'libc allocation is released with V free(); use C.free() instead')
 	}
 }
 
@@ -186,7 +229,7 @@ fn (mut mc MemoryChecker) check_pointer_call(call &MemFlatNode) {
 			}
 		}
 	}
-	if mc.aligned_alloc_sev != .off {
+	if mc.has_pointer_pair_checks() {
 		release := mc.pointer_release(call)
 		if release != .unknown {
 			mc.check_pointer_mismatch(call, mc.pointer_allocator(pointer_value(call.args[0].expr)),
@@ -217,7 +260,7 @@ fn (mut mc MemoryChecker) check_pointer_assignment(stmt &MemFlatNode, rest []&Me
 			if flow.live || flow.leaked {
 				mc.wide_leak(rhs, wide_sev)
 			}
-		} else if mc.aligned_alloc_sev != .off {
+		} else if mc.has_pointer_pair_checks() {
 			allocator := mc.pointer_allocator(rhs)
 			if allocator != .unknown {
 				mc.pointer_scope(rest, PointerOwner{lhs, allocator})
@@ -247,8 +290,8 @@ fn (mc &MemoryChecker) pointer_reference(node &MemFlatNode, binding &MemFlatNode
 		return true
 	}
 	if node.kind == .infix_expr && node.op in [.eq, .ne]
-		&& ((node.left.kind == .nil && pointer_is_binding(node.right, binding))
-			|| (node.right.kind == .nil && pointer_is_binding(node.left, binding))) {
+		&& ((pointer_value(node.left).kind == .nil && pointer_is_binding(node.right, binding))
+			|| (pointer_value(node.right).kind == .nil && pointer_is_binding(node.left, binding))) {
 		return false
 	}
 	if allow_wide_borrows && node.kind == .call_expr && node.language == .foreign {
@@ -292,6 +335,50 @@ fn (mc &MemoryChecker) pointer_reference(node &MemFlatNode, binding &MemFlatNode
 	return false
 }
 
+fn (mc &MemoryChecker) pointer_reassigned(node &MemFlatNode, binding &MemFlatNode) bool {
+	if isnil(node) || node.pos.pos < binding.pos.pos || binding.references == 0 {
+		return false
+	}
+	if node.kind == .assign_stmt && node.op != .decl_assign {
+		for lhs in node.lefts {
+			if pointer_is_binding(lhs, binding) {
+				return true
+			}
+		}
+	}
+	for child in [node.expr, node.left, node.right, node.arg, node.cond, node.index, node.low,
+		node.high, node.extra, node.init, node.inc, node.cap_expr, node.len_expr, node.init_expr,
+		node.update_expr]! {
+		if child != node && child.kind != .empty_stmt && mc.pointer_reassigned(child, binding) {
+			return true
+		}
+	}
+	for children in [node.stmts, node.exprs, node.args, node.rights, node.branches, node.init_fields,
+		node.inherited_vars, node.lockeds, node.indices, node.keys, node.vals, node.or_block.stmts]! {
+		for child in children {
+			if mc.pointer_reassigned(child, binding) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn (mc &MemoryChecker) returns_libc_tos(stmt &MemFlatNode, binding &MemFlatNode) &MemFlatNode {
+	for raw in stmt.exprs {
+		expr := pointer_value(raw)
+		if expr.kind == .call_expr && !expr.is_method && !expr.has_local_callee
+			&& expr.language == .v && expr.name in ['tos', 'tos2', 'tos3', 'builtin.tos', 'builtin.tos2',
+			'builtin.tos3'] && expr.args.len >= 1 {
+			first := mc.unwrap_pointer_cast(expr.args[0].expr)
+			if pointer_is_binding(first, binding) {
+				return expr
+			}
+		}
+	}
+	return unsafe { nil }
+}
+
 fn (mut mc MemoryChecker) pointer_scope(stmts []&MemFlatNode, owner PointerOwner) PointerFlow {
 	mut leaked := false
 	for i, stmt in stmts {
@@ -302,7 +389,12 @@ fn (mut mc MemoryChecker) pointer_scope(stmts []&MemFlatNode, owner PointerOwner
 			if owner.allocator != .wide && mc.pointer_mentions(stmt, owner.binding) {
 				mut changed := false
 				for later in stmts[i + 1..] {
-					if mc.pointer_mentions(later, owner.binding) {
+					if owner.allocator in [.libc, .libc_cast] {
+						if mc.pointer_reassigned(later, owner.binding) {
+							changed = true
+							break
+						}
+					} else if mc.pointer_mentions(later, owner.binding) {
 						changed = true
 						break
 					}
@@ -329,7 +421,8 @@ fn (mc &MemoryChecker) pointer_defer_frees(stmts []&MemFlatNode, binding &MemFla
 		}
 		if stmt.kind == .expr_stmt {
 			call := pointer_value(stmt.expr)
-			if mc.pointer_release(call) == .standard && pointer_is_binding(call.args[0].expr, binding) {
+			if mc.pointer_release(call) in [.v_free, .libc_free]
+				&& pointer_is_binding(call.args[0].expr, binding) {
 				return true
 			}
 		}
@@ -366,7 +459,7 @@ fn (mut mc MemoryChecker) pointer_branches(branches []&MemFlatNode, exhaustive b
 			return PointerFlow{ live: if owner.allocator == .wide { any_live } else { all_live }, leaked: leaked }
 		}
 	}
-	live := if owner.allocator == .wide {
+	live := if owner.allocator in [.wide, .libc, .libc_cast] {
 		any_live || (!exhaustive && fallthrough_live)
 	} else {
 		all_live
@@ -376,7 +469,22 @@ fn (mut mc MemoryChecker) pointer_branches(branches []&MemFlatNode, exhaustive b
 
 fn (mut mc MemoryChecker) pointer_step(stmt &MemFlatNode, owner PointerOwner) PointerFlow {
 	match stmt.kind {
-		.return_stmt, .branch_stmt {
+		.return_stmt {
+			if mc.libc_v_free_sev != .off && owner.allocator in [.libc, .libc_cast] {
+				tos_call := mc.returns_libc_tos(stmt, owner.binding)
+				if !isnil(tos_call) {
+					mc.emit('ffi-libc-v-free-mismatch', mc.libc_v_free_sev, tos_call.pos.line_nr,
+						tos_call.pos.col,
+						'libc allocation is returned as an owned V string via tos(); clone with tos_clone() and release with C.free()')
+				}
+			}
+			return PointerFlow{
+				live:   false
+				leaked: owner.allocator == .wide
+					&& !mc.pointer_changes(stmt, owner)
+			}
+		}
+		.branch_stmt {
 			return PointerFlow{
 				live:   false
 				leaked: owner.allocator == .wide
@@ -408,7 +516,8 @@ fn (mut mc MemoryChecker) pointer_step(stmt &MemFlatNode, owner PointerOwner) Po
 				}
 				.call_expr {
 					release := mc.pointer_release(expr)
-					if release != .unknown && (owner.allocator != .wide || release == .standard)
+					if release != .unknown
+						&& (owner.allocator != .wide || release in [.v_free, .libc_free])
 						&& pointer_is_binding(expr.args[0].expr, owner.binding) {
 						mc.check_pointer_mismatch(expr, owner.allocator, release)
 						return PointerFlow{ live: false }
@@ -428,8 +537,13 @@ fn (mut mc MemoryChecker) pointer_step(stmt &MemFlatNode, owner PointerOwner) Po
 	return PointerFlow{ live: !mc.pointer_changes(stmt, owner) }
 }
 
-fn check_pointer_pairs(file_path string, src string, ast &flat.FlatAst, sev config.Severity, findings []config.Finding) []config.Finding {
-	if sev == .off || (!src.contains('_aligned_free') && !src.contains('_aligned_malloc')) {
+fn check_pointer_pairs(file_path string, src string, ast &flat.FlatAst, aligned_sev config.Severity, libc_v_free_sev config.Severity, findings []config.Finding) []config.Finding {
+	has_aligned := aligned_sev != .off && (src.contains('_aligned_free') || src.contains('_aligned_malloc'))
+	has_libc := libc_v_free_sev != .off
+		&& (src.contains('C.malloc') || src.contains('C.calloc') || src.contains('C.realloc')
+			|| src.contains('C.aligned_alloc') || src.contains('C.strdup')
+			|| src.contains('C.strndup') || src.contains('C.realpath'))
+	if !has_aligned && !has_libc {
 		return findings
 	}
 	mut tree := mem_flat_tree(ast)
@@ -438,7 +552,8 @@ fn check_pointer_pairs(file_path string, src string, ast &flat.FlatAst, sev conf
 		tree:              tree
 		file_path:         file_path
 		src:               src
-		aligned_alloc_sev: sev
+		aligned_alloc_sev: aligned_sev
+		libc_v_free_sev:   libc_v_free_sev
 		local_free:        pointer_builtin_shadowed(tree.root.stmts, 'free')
 		local_vcalloc:     pointer_builtin_shadowed(tree.root.stmts, 'vcalloc')
 		findings:          findings

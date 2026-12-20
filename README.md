@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5d87bf.svg)
-[![80 rules](https://img.shields.io/badge/rules-80-2ea44f.svg)](#rule-catalogue)
+[![81 rules](https://img.shields.io/badge/rules-81-2ea44f.svg)](#rule-catalogue)
 [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-rad--ox-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/rad-ox)
 
 Incremental AST and policy linter for V repositories, written in zero-dependency
@@ -387,6 +387,7 @@ rule's category or applicability.
 | `ffi-float-product-sign-bug` | `ffi` | `ffi_numeric` | `correctness` | `medium` | `vlint-rules-ffi-numeric` | `code_invariant` | - |
 | `ffi-int-ptr-abi` | `ffi` | `ffi` | `safety` | `critical` | `vlint-rules-ffi` | `code_invariant` | - |
 | `ffi-isa-header-hazard` | `ffi` | `ffi` | `portability` | `critical` | `vlint-rules-ffi` | `code_invariant` | - |
+| `ffi-libc-v-free-mismatch` | `ffi` | `ffi` | `safety` | `high` | `vlint-rules-ffi` | `code_invariant` | - |
 | `ffi-local-header-hazard` | `ffi` | `ffi_numeric` | `portability` | `high` | `vlint-rules-ffi-numeric` | `code_invariant` | - |
 | `ffi-tos-c-call-hazard` | `ffi` | `ffi` | `safety` | `critical` | `vlint-rules-ffi` | `code_invariant` | - |
 | `ffi-win-macro-conflict` | `ffi` | `ffi_portability` | `portability` | `high` | `vlint-rules-ffi-portability` | `compiler_bug` | https://github.com/vlang/v/issues/33856 |

@@ -37,4 +37,7 @@ const ffi_catalogue = [
 	describe_rule('ffi-aligned-alloc-hazard', ffi_family, 'portability', 'high', false, 'all',
 		'A C11 aligned allocation has a non-multiple size or uses the wrong deallocator.',
 		'Round the C11 size up with overflow checking and pair each allocator with its matching free.'),
+	describe_rule('ffi-libc-v-free-mismatch', ffi_family, 'safety', 'high', false, 'all',
+		'A libc-allocated pointer is released with V free() or returned as an owned V string via tos().',
+		'Release libc allocations with C.free() and clone into a V string via tos_clone() before freeing the C buffer.'),
 ]!

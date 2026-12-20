@@ -34,6 +34,7 @@ fn ffi_policy() config.Policy {
 			'ffi-int-ptr-abi':          config.Severity.error
 			'ffi-const-align-abi':      config.Severity.error
 			'ffi-isa-header-hazard':    config.Severity.error
+			'ffi-libc-v-free-mismatch': config.Severity.error
 		}
 	}
 }
@@ -144,6 +145,51 @@ fn probe(size usize, other voidptr) {
 		}
 		'ffi-c-flag-hazard_bad.v' {
 			'module demo\n#flag -ldl\nfn ok() {}\n'
+		}
+		'ffi-libc-v-free-mismatch_bad.v' {
+			'module demo
+struct C.RenameInfo {
+mut:
+	flag bool
+}
+fn bad_alloc(size usize, buf &char) string {
+	info := unsafe { &C.RenameInfo(C.calloc(1, size)) }
+	if info == unsafe { nil } {
+		return ""
+	}
+	defer { unsafe { free(info) } }
+	info.flag = true
+	raw := C.malloc(64)
+	unsafe { free(raw) }
+	p := C.realpath(buf, unsafe { nil })
+	if p != unsafe { nil } {
+		return unsafe { tos(&u8(p), int(C.strlen(p))) }
+	}
+	return ""
+}
+'
+		}
+		'ffi-libc-v-free-mismatch_good.v' {
+			'module demo
+struct C.RenameInfo {
+mut:
+	flag bool
+}
+fn good_alloc(size usize, buf &char) string {
+	info := unsafe { &C.RenameInfo(C.calloc(1, size)) }
+	defer { unsafe { C.free(info) } }
+	info.flag = true
+	raw := C.malloc(64)
+	unsafe { C.free(raw) }
+	p := C.realpath(buf, unsafe { nil })
+	if p != unsafe { nil } {
+		out := unsafe { tos_clone(&u8(p)) }
+		unsafe { C.free(p) }
+		return out
+	}
+	return ""
+}
+'
 		}
 		'ffi-c-flag-hazard_good.v' {
 			'module demo\n#flag linux -ldl\nfn ok() {}\n'
@@ -697,4 +743,31 @@ fn test_ffi_isa_header_hazard_off_preserves_c_flag_hazard() {
 	findings := check_ffi_rules(path, src, parse_ffi_fixture(path, src), policy)
 	assert findings.len == 1
 	assert findings[0].rule_id == 'ffi-c-flag-hazard'
+}
+
+fn test_ffi_libc_v_free_mismatch_flags_v_free_and_tos_return_on_libc_buffers() {
+	run_ffi_case('ffi-libc-v-free-mismatch-flags-v-free-and-tos-return-on-libc-buffers',
+		'test_ffi_libc_v_free_mismatch_flags_v_free_and_tos_return_on_libc_buffers', true)
+}
+
+fn test_ffi_libc_v_free_mismatch_allows_c_free_and_tos_clone() {
+	run_ffi_case('ffi-libc-v-free-mismatch-allows-c-free-and-tos-clone',
+		'test_ffi_libc_v_free_mismatch_allows_c_free_and_tos_clone', false)
+}
+
+fn test_ffi_libc_v_free_mismatch_line_positions_and_borrowed_tos_view() {
+	src := 'module demo
+fn probe(buf &char, dst &char) string {
+	p := C.realpath(buf, unsafe { nil })
+	view := unsafe { tos(&u8(p), int(C.strlen(p))) }
+	_ = view.len
+	unsafe { C.free(p) }
+	fixed := C.realpath(buf, dst)
+	_ = fixed
+	bad := C.strdup(buf)
+	unsafe { free(bad) }
+	return ""
+}
+'
+	assert_ffi_lines('fixture.v', src, 'ffi-libc-v-free-mismatch', [10])
 }
