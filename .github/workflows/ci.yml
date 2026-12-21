@@ -37,6 +37,24 @@ jobs:
         if: steps.cache-v.outputs.cache-hit != 'true'
         run: make toolchain
 
+      - name: Cache pinned DRIFT Free CLI
+        id: cache-drift
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .toolchain/drift
+          key: drift-free-0.17.0-${{ runner.os }}-x64
+
+      - name: Install pinned DRIFT Free CLI
+        if: steps.cache-drift.outputs.cache-hit != 'true'
+        run: |
+          rm -rf .toolchain/drift && mkdir -p .toolchain/drift
+          curl -fsSL -o .toolchain/drift.tar.gz \
+            'https://github.com/rad-ox/drift/releases/download/v0.17.0/drift-0.17.0-linux-x64.tar.gz'
+          echo '2f3522a3b1eee85fa9bd36aadb12f9676d4fc8cc88f3773a2c3551d8153e991c  .toolchain/drift.tar.gz' | sha256sum -c --quiet
+          tar -xzf .toolchain/drift.tar.gz -C .toolchain/drift --strip-components=2 drift-0.17.0-linux-x64/bin/drift
+          rm -f .toolchain/drift.tar.gz
+          chmod 755 .toolchain/drift/drift
+
       - name: Verify formatting and vet
         run: make fmt && make vet
 
@@ -58,8 +76,8 @@ jobs:
           .build/vlint --config vlint.toml --format sarif . | python3 -c 'import json, sys; ver=sys.argv[1]; d=json.load(sys.stdin); assert d["version"]=="2.1.0" and d["runs"][0]["tool"]["driver"]["version"]==ver' "$ver"
           .build/vlint --list-rules --markdown | cmp - <(sed -n '/^## Rule Catalogue$/,/^## /{ /^|/p; }' README.md)
 
-      - name: Run standalone unit tests
-        run: make test-unit
+      - name: Run full V test suite (all 22 test files + contract checks)
+        run: make test-ci DRIFT="$(pwd)/.toolchain/drift/drift"
 
       - name: Run leak, address and undefined-behaviour sanitizer lifetime test
         run: make lsan

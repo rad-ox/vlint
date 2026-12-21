@@ -28,6 +28,7 @@ pub:
 	vlib_shadowing  bool
 	struct_layouts  bool
 	type_aliases    bool
+	main_modules    bool
 }
 
 pub struct RuleMeta {

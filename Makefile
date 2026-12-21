@@ -18,7 +18,7 @@ V_PATH := -path '$(FLAT_DIR)|@vlib|@vmodules' -cflags '-I$(CURDIR)/scripts'
 V_SOURCES := $(shell find $(DIRS) \( -type d -o -name '*.v' \))
 BUILD_PIN := $(if $(and $(V),$(filter file,$(origin V))),,pin)
 
-.PHONY: toolchain pin build install test test-unit fmt vet sanitize lsan drift-check drift-gate \
+.PHONY: toolchain pin build install test test-unit test-ci fmt vet sanitize lsan drift-check drift-gate \
 	self-lint bridge-provenance check package clean
 
 toolchain:
@@ -73,7 +73,25 @@ vet: pin
 	if [ -n "$$out" ]; then echo "$$out" >&2; exit 1; fi
 
 test-unit: pin $(FLAT_DIR)/ready
-	VJOBS=1 '$(V)' $(V_PATH) -W -gc none test vlint/config/anticollision_invariants_test.v vlint/engine/lifetime_test.v vlint/rules/memory_alloc_rules_test.v
+	VJOBS=1 '$(V)' $(V_PATH) -W -gc none test \
+		cmd/vlint/main_test.v \
+		vlint/config/anticollision_invariants_test.v \
+		vlint/engine/lifetime_test.v \
+		vlint/rules/build_source_rules_test.v \
+		vlint/rules/ffi_io_rules_test.v \
+		vlint/rules/memory_alloc_rules_test.v
+	VJOBS=1 VMODULES="$(CURDIR)/bridges" '$(V)' -W -gc none test bridges/drift_v/drift_checks_test.v
+
+# Full V test suite using DRIFT Free/Core (`drift show` + `drift check`, no Enterprise mutants).
+test-ci: pin $(FLAT_DIR)/ready
+	@test -n '$(DRIFT)' || { echo 'no drift: install DRIFT or pass DRIFT=/path/to/drift' >&2; exit 2; }
+	@'$(DRIFT)' version --json | python3 -c 'import json, sys; d = json.load(sys.stdin); assert "core_free" in d.get("capabilities", []), f"missing core_free capability: {d}"'
+	'$(DRIFT)' check .drift/contracts
+	@rm -rf .build/ci-resolved .build/ci-events
+	@mkdir -p .build/ci-resolved .build/ci-events
+	'$(DRIFT)' show .drift/contracts --as json --out .build/ci-resolved >/dev/null
+	VJOBS=1 VMODULES="$(CURDIR)/bridges" DRIFT_CLI='$(DRIFT)' DRIFT_RESOLVED=.build/ci-resolved DRIFT_EVENTS=.build/ci-events \
+		'$(V)' $(V_PATH) -W -gc none test vlint cmd
 	VJOBS=1 VMODULES="$(CURDIR)/bridges" '$(V)' -W -gc none test bridges/drift_v/drift_checks_test.v
 
 test: pin $(FLAT_DIR)/ready

@@ -33,7 +33,7 @@ pub fn format_github(rep RunReport) string {
 		write_github_escaped(mut out, f.message, false)
 		out.write_u8(`\n`)
 	}
-	return out.str()
+	return copy_builder(mut out)
 }
 
 fn write_github_escaped(mut out strings.Builder, value string, property bool) {
@@ -76,11 +76,11 @@ pub fn format_sarif(rep RunReport) string {
 		out.write_string('}}]}]')
 	}
 	out.write_string('}]}')
-	return copy_sarif(mut out)
+	return copy_builder(mut out)
 }
 
 // Copy through a borrow so V 0.5.3 keeps the caller's builder header on the stack.
-fn copy_sarif(mut out strings.Builder) string {
+fn copy_builder(mut out strings.Builder) string {
 	return out.str()
 }
 
@@ -179,4 +179,311 @@ fn write_sarif_uri(mut out strings.Builder, file string) {
 		}
 	}
 	out.write_u8(`"`)
+}
+
+struct RuleSummaryRow {
+	rule_id  string
+	severity config.Severity
+	count    int
+}
+
+// format_text renders a RunReport in compact compiler-style file:line:col lines.
+pub fn format_text(rep RunReport) string {
+	if rep.error_code.len > 0 {
+		mut sb := strings.new_builder(rep.error_message.len + 1)
+		defer { unsafe { sb.free() } }
+		sb.write_string(rep.error_message)
+		sb.write_u8(`\n`)
+		return copy_builder(mut sb)
+	}
+	mut out := strings.new_builder(rep.findings.len * 80 + 64)
+	defer { unsafe { out.free() } }
+	for f in rep.findings {
+		out.write_string(f.file)
+		out.write_u8(`:`)
+		out.write_decimal(i64(f.line))
+		out.write_u8(`:`)
+		out.write_decimal(i64(f.col))
+		out.write_string(': ')
+		out.write_string(f.severity.str())
+		out.write_string(' [')
+		out.write_string(f.rule_id)
+		out.write_string('] ')
+		out.write_string(f.message)
+		out.write_u8(`\n`)
+	}
+	return copy_builder(mut out)
+}
+
+// format_json renders a deterministic JSON report matching the vlint-cli@1 observation schema.
+pub fn format_json(rep RunReport) string {
+	mut buf := strings.new_builder(rep.findings.len * 128 + 256)
+	defer { unsafe { buf.free() } }
+	buf.write_string('{"exit_code":')
+	buf.write_decimal(i64(rep.exit_code))
+	buf.write_string(',"ok":')
+	buf.write_string(if rep.ok { 'true' } else { 'false' })
+	buf.write_string(',"error_code":')
+	write_json_str(mut buf, rep.error_code)
+	buf.write_string(',"diagnostic_count":')
+	buf.write_decimal(i64(rep.findings.len))
+	buf.write_string(',"suppressed_count":')
+	buf.write_decimal(i64(rep.suppressed_count))
+	buf.write_string(',"baseline_suppressed_count":')
+	buf.write_decimal(i64(rep.baseline_suppressed_count))
+	buf.write_string(',"rule_ids":[')
+	for i, f in rep.findings {
+		if i > 0 {
+			buf.write_u8(`,`)
+		}
+		write_json_str(mut buf, f.rule_id)
+	}
+	buf.write_string('],"severities":[')
+	for i, f in rep.findings {
+		if i > 0 {
+			buf.write_u8(`,`)
+		}
+		write_json_str(mut buf, f.severity.str())
+	}
+	buf.write_string('],"diagnostics":[')
+	for i, f in rep.findings {
+		if i > 0 {
+			buf.write_u8(`,`)
+		}
+		buf.write_string('{"file":')
+		write_json_str(mut buf, f.file)
+		buf.write_string(',"line":')
+		buf.write_decimal(i64(f.line))
+		buf.write_string(',"col":')
+		buf.write_decimal(i64(f.col))
+		buf.write_string(',"rule_id":')
+		write_json_str(mut buf, f.rule_id)
+		buf.write_string(',"severity":')
+		write_json_str(mut buf, f.severity.str())
+		buf.write_string(',"message":')
+		write_json_str(mut buf, f.message)
+		buf.write_string(',"fingerprint":')
+		write_json_str(mut buf, f.fingerprint)
+		buf.write_string(',"end_line":')
+		buf.write_decimal(i64(f.effective_end_line()))
+		buf.write_string(',"end_col":')
+		buf.write_decimal(i64(f.effective_end_col()))
+		buf.write_u8(`}`)
+	}
+	buf.write_string('],"schema_version":1}')
+	return copy_builder(mut buf)
+}
+
+fn severity_rank(s config.Severity) int {
+	return match s {
+		.error { 0 }
+		.warn { 1 }
+		.off { 2 }
+	}
+}
+
+fn compare_summary_rows(a &RuleSummaryRow, b &RuleSummaryRow) int {
+	if a.count != b.count {
+		return if a.count > b.count { -1 } else { 1 }
+	}
+	if a.rule_id != b.rule_id {
+		return if a.rule_id < b.rule_id { -1 } else { 1 }
+	}
+	ra := severity_rank(a.severity)
+	rb := severity_rank(b.severity)
+	if ra != rb {
+		return if ra < rb { -1 } else { 1 }
+	}
+	return 0
+}
+
+fn free_summary_rows(mut rows []RuleSummaryRow) {
+	unsafe {
+		for row in rows {
+			row.rule_id.free()
+		}
+		rows.free()
+	}
+}
+
+fn build_summary_rows(findings []config.Finding) ([]RuleSummaryRow, int, int) {
+	mut error_counts := map[string]int{}
+	mut warn_counts := map[string]int{}
+	mut off_counts := map[string]int{}
+	defer {
+		unsafe {
+			error_counts.free()
+			warn_counts.free()
+			off_counts.free()
+		}
+	}
+	mut error_total := 0
+	mut warn_total := 0
+	for f in findings {
+		match f.severity {
+			.error {
+				error_counts[f.rule_id] = (error_counts[f.rule_id] or { 0 }) + 1
+				error_total++
+			}
+			.warn {
+				warn_counts[f.rule_id] = (warn_counts[f.rule_id] or { 0 }) + 1
+				warn_total++
+			}
+			.off {
+				off_counts[f.rule_id] = (off_counts[f.rule_id] or { 0 }) + 1
+			}
+		}
+	}
+	mut rows := []RuleSummaryRow{cap: error_counts.len + warn_counts.len + off_counts.len}
+	for rule_id, count in error_counts {
+		rows << RuleSummaryRow{
+			rule_id:  rule_id
+			severity: .error
+			count:    count
+		}
+	}
+	for rule_id, count in warn_counts {
+		rows << RuleSummaryRow{
+			rule_id:  rule_id
+			severity: .warn
+			count:    count
+		}
+	}
+	for rule_id, count in off_counts {
+		rows << RuleSummaryRow{
+			rule_id:  rule_id
+			severity: .off
+			count:    count
+		}
+	}
+	rows.sort_with_compare(compare_summary_rows)
+	return rows, error_total, warn_total
+}
+
+fn write_json_str(mut sb strings.Builder, s string) {
+	sb.write_u8(`"`)
+	for b in s {
+		match b {
+			`"` {
+				sb.write_u8(`\\`)
+				sb.write_u8(`"`)
+			}
+			`\\` {
+				sb.write_u8(`\\`)
+				sb.write_u8(`\\`)
+			}
+			`\n` {
+				sb.write_u8(`\\`)
+				sb.write_u8(`n`)
+			}
+			`\r` {
+				sb.write_u8(`\\`)
+				sb.write_u8(`r`)
+			}
+			`\t` {
+				sb.write_u8(`\\`)
+				sb.write_u8(`t`)
+			}
+			else {
+				if b < 32 {
+					sb.write_string(r'\u00')
+					sb.write_u8(hex_digits[b >> 4])
+					sb.write_u8(hex_digits[b & 15])
+				} else {
+					sb.write_u8(b)
+				}
+			}
+		}
+	}
+	sb.write_u8(`"`)
+}
+
+// format_summary_text renders per-(rule_id, severity) counts sorted by count desc, rule_id asc, severity_rank asc.
+pub fn format_summary_text(rep RunReport) string {
+	if rep.error_code.len > 0 {
+		mut sb := strings.new_builder(rep.error_message.len + 1)
+		defer {
+			unsafe { sb.free() }
+		}
+		sb.write_string(rep.error_message)
+		sb.write_u8(`\n`)
+		return copy_builder(mut sb)
+	}
+	mut rows, error_total, warn_total := build_summary_rows(rep.findings)
+	defer { free_summary_rows(mut rows) }
+	mut sb := strings.new_builder(rows.len * 32 + 96)
+	defer {
+		unsafe { sb.free() }
+	}
+	sb.write_decimal(i64(rep.findings.len))
+	sb.write_string(' diagnostics (')
+	sb.write_decimal(i64(error_total))
+	sb.write_string(' errors, ')
+	sb.write_decimal(i64(warn_total))
+	sb.write_string(' warnings)')
+	if rep.suppressed_count > 0 || rep.baseline_suppressed_count > 0 {
+		sb.write_string(' [suppressed: ')
+		sb.write_decimal(i64(rep.suppressed_count))
+		sb.write_string(', baseline: ')
+		sb.write_decimal(i64(rep.baseline_suppressed_count))
+		sb.write_u8(`]`)
+	}
+	sb.write_u8(`\n`)
+	for row in rows {
+		sb.write_string(row.rule_id)
+		sb.write_string('  ')
+		sev_str := row.severity.str()
+		sb.write_string(sev_str)
+		if sev_str.len == 4 {
+			sb.write_string('   ')
+		} else if sev_str.len == 3 {
+			sb.write_string('    ')
+		} else {
+			sb.write_string('  ')
+		}
+		sb.write_decimal(i64(row.count))
+		sb.write_u8(`\n`)
+	}
+	return copy_builder(mut sb)
+}
+
+// format_summary_json renders deterministic JSON summary counts keyed by (rule_id, severity).
+pub fn format_summary_json(rep RunReport) string {
+	mut rows, error_total, warn_total := build_summary_rows(rep.findings)
+	defer { free_summary_rows(mut rows) }
+	mut sb := strings.new_builder(rows.len * 64 + 224)
+	defer {
+		unsafe { sb.free() }
+	}
+	sb.write_string('{"exit_code":')
+	sb.write_decimal(i64(rep.exit_code))
+	sb.write_string(',"ok":')
+	sb.write_string(if rep.ok { 'true' } else { 'false' })
+	sb.write_string(',"error_code":')
+	write_json_str(mut sb, rep.error_code)
+	sb.write_string(',"diagnostic_count":')
+	sb.write_decimal(i64(rep.findings.len))
+	sb.write_string(',"error_count":')
+	sb.write_decimal(i64(error_total))
+	sb.write_string(',"warn_count":')
+	sb.write_decimal(i64(warn_total))
+	sb.write_string(',"suppressed_count":')
+	sb.write_decimal(i64(rep.suppressed_count))
+	sb.write_string(',"baseline_suppressed_count":')
+	sb.write_decimal(i64(rep.baseline_suppressed_count))
+	sb.write_string(',"rules":[')
+	for i, row in rows {
+		if i > 0 {
+			sb.write_u8(`,`)
+		}
+		sb.write_string('{"rule_id":')
+		write_json_str(mut sb, row.rule_id)
+		sb.write_string(',"severity":')
+		write_json_str(mut sb, row.severity.str())
+		sb.write_string(',"count":')
+		sb.write_decimal(i64(row.count))
+		sb.write_u8(`}`)
+	}
+	sb.write_string(']}')
+	return copy_builder(mut sb)
 }

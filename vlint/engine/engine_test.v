@@ -1472,3 +1472,61 @@ fn test_transitive_generic_fixed_array_leak_via_engine_and_files() {
 	assert file_rep.findings[0].file == 'tensor/tensor.v'
 	assert file_rep.findings[0].rule_id == 'mem-generic-fixed-array-leak'
 }
+
+fn test_build_test_global_and_monolith_main_end_to_end() {
+	pol := config.Policy{
+		version:                   2
+		monolith_main_max_files:   1
+		monolith_main_max_imports: 1
+		rules:                     {
+			'build-test-global-hazard': config.Severity.warn
+			'build-monolith-main-perf': config.Severity.warn
+		}
+	}
+	v_sources := {
+		'cmd/app/main.v':   'module main\nimport pkg.one\nfn main() {}\n'
+		'cmd/app/extra.v':  'module main\nimport pkg.two\nfn extra() {}\n'
+		'cmd/app/a_test.v': 'module main\nimport os\nfn test_env() {\n\tos.setenv("X", "1", true)\n}\n'
+		'pkg/one/one.v':    'module one\n'
+		'pkg/two/two.v':    'module two\n'
+	}
+	rep := run_on_memory(pol, v_sources, map[string]string{}, '')
+	assert rep.exit_code == 0
+	assert rep.ok
+	assert rep.findings.len == 2
+	assert rep.findings[0].rule_id == 'build-test-global-hazard'
+	assert rep.findings[0].file == 'cmd/app/a_test.v'
+	assert rep.findings[1].rule_id == 'build-monolith-main-perf'
+	assert rep.findings[1].file == 'cmd/app/main.v'
+	assert rep.findings[1].message.contains('2 non-test .v files (threshold 1)')
+	assert rep.findings[1].message.contains('2 internal imports (threshold 1)')
+}
+
+fn test_baseline_parser_malformed_inputs_fail_closed() {
+	clean := RunReport{
+		ok:        true
+		exit_code: 0
+	}
+	malformed := [
+		'{not json}\n',
+		'{"file":"a.v","rule_id":"mem-loop-alloc","fingerprint":"abcd\n',
+		'{"file":"a.v","rule_id":"mem-loop-alloc","fingerprint":"\\q"}\n',
+		'{"file":"a.v","rule_id":"VL000","fingerprint":"0000000000000001"}\n',
+		'["not","an","object"]\n',
+		'{"file":"a.v","rule_id":"mem-loop-alloc","fingerprint":"01","extra":1e+}\n',
+		'{"file":"a\x00.v","rule_id":"mem-loop-alloc","fingerprint":"01"}\n',
+		'{"file":"a.v","rule_id":"","fingerprint":"01"}\n',
+	]
+	for raw in malformed {
+		rep := check_baseline_report(clean, raw)
+		assert rep.exit_code == 2, 'check_baseline_report accepted malformed baseline: ${raw}'
+		assert rep.error_code == 'VL-E005'
+		if _, _, _ := prune_baseline_jsonl(clean, raw) {
+			assert false, 'prune_baseline_jsonl accepted malformed baseline: ${raw}'
+		} else {
+			msg := err.msg()
+			unsafe { err.free() }
+			assert msg.starts_with('VL-E005:')
+		}
+	}
+}

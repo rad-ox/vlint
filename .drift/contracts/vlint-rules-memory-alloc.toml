@@ -13,7 +13,10 @@ indirect = "none"
 out = ["RULE_FINDINGS#memory-alloc"]
 
 [bind]
-code = ["vlint/rules/memory_alloc_rules.v"]
+code = [
+  "vlint/rules/memory_alloc_hot_path.v", "vlint/rules/memory_alloc_into.v",
+  "vlint/rules/memory_alloc_rules.v",
+]
 
 [cases.mem-loop-defer-hazard-flags-defer-fn-in-loop-on-legacy-v]
 at = ["unit"]

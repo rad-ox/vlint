@@ -38,4 +38,17 @@ const build_catalogue = [
 		prepare:           PrepareDeps{ type_aliases: true }
 		origin:            .compiler_bug
 	},
+	RuleMeta{
+		...describe_rule('build-test-global-hazard', build_family, 'correctness', 'medium', false,
+			'all', 'A *_test.v file mutates process-global state via os.chdir, os.setenv, or os.unsetenv.',
+			'Prefer child-scoped p.set_work_folder(...) and p.set_environment(...) so tests stay safe for parallel execution and test bundling.')
+		template_severity: .off
+	},
+	RuleMeta{
+		...describe_rule('build-monolith-main-perf', build_family, 'performance', 'medium', false,
+			'all', 'A module main directory exceeds [profile].monolith_main_max_files or [profile].monolith_main_max_imports, causing every white-box *_test.v in module main to recompile the full closure.',
+			'Extract cohesive sub-packages out of module main so tests compile against narrower module closures, or raise the threshold in vlint.toml.')
+		prepare:           PrepareDeps{ main_modules: true }
+		template_severity: .off
+	},
 ]!

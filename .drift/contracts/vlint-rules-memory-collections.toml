@@ -13,7 +13,10 @@ indirect = "none"
 out = ["RULE_FINDINGS#memory-collections"]
 
 [bind]
-code = ["vlint/rules/memory_collections_rules.v"]
+code = [
+  "vlint/rules/memory_collections_maps.v", "vlint/rules/memory_collections_rules.v",
+  "vlint/rules/memory_struct_layouts.v",
+]
 
 [cases.mem-generic-fixed-array-leak-flags-generic-fixed-array-memdup-on-v053]
 at = ["unit"]

@@ -17,6 +17,10 @@ fn test_globstar_only_spans_whole_segments() {
 	assert match_glob('src/**', 'src')
 	assert !match_glob('src/**', 'src2/a.v')
 	assert !match_glob('src**.v', 'src/a.v')
+	// Pathological multi-wildcard patterns must terminate in polynomial time.
+	assert !match_glob('*a*a*a*a*a*a*a*a*a*a*a*a*b', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+	assert !match_glob('**/a/**/a/**/a/**/a/**/a/**/b.v', 'a/a/a/a/a/a/a/a/a/a/a/a/c.v')
+	assert match_glob('**/a/**/b/**/c.v', 'x/a/y/b/z/c.v')
 }
 
 fn test_string_slice_ownership_policy() {
@@ -560,7 +564,7 @@ fn test_rule_catalogue_and_spans() {
 	scratch.push()
 	defer { scratch.pop() }
 	validate_catalogue() or { panic(err) }
-	assert rule_count() == 89
+	assert rule_count() == 91
 	metas := all_rule_meta()
 	ids := known_rule_ids()
 	assert metas.len == rule_count()
@@ -908,6 +912,40 @@ fn test_invalid_rule_id_grammar() {
 	assert false, 'accepted invalid category'
 }
 
+fn test_monolith_main_profile_thresholds_validation() {
+	base := 'version = 2\n[profile]\ngc_none = false\nmonolith_main_max_files = 12\nmonolith_main_max_imports = 8\n[paths]\ninclude = ["**/*.v"]\n[rules.build]\nbuild-monolith-main-perf = "warn"\nbuild-test-global-hazard = "warn"\n'
+	res := parse_policy_strict(base) or { panic(err) }
+	assert res.policy.monolith_main_max_files == 12
+	assert res.policy.monolith_main_max_imports == 8
+	assert res.policy.any_rule_needs_main_modules()
+
+	zero_text := base.replace('monolith_main_max_files = 12', 'monolith_main_max_files = 0').replace('monolith_main_max_imports = 8',
+		'monolith_main_max_imports = 0')
+	zero_res := parse_policy_strict(zero_text) or { panic(err) }
+	assert zero_res.policy.monolith_main_max_files == 0
+	assert zero_res.policy.monolith_main_max_imports == 0
+	assert !zero_res.policy.any_rule_needs_main_modules()
+
+	for bad in [
+		base.replace('monolith_main_max_files = 12', 'monolith_main_max_files = -1'),
+		base.replace('monolith_main_max_files = 12', 'monolith_main_max_files = "12"'),
+		base.replace('monolith_main_max_files = 12',
+			'monolith_main_max_files = 99999999999999999999999'),
+		base.replace('monolith_main_max_imports = 8', 'monolith_main_max_imports = -2'),
+		base.replace('monolith_main_max_imports = 8', 'monolith_main_max_imports = true'),
+		base.replace('monolith_main_max_imports = 8',
+			'monolith_main_max_imports = 99999999999999999999999'),
+	] {
+		parse_policy_strict(bad) or {
+			msg := err.msg()
+			unsafe { err.free() }
+			assert msg.starts_with('VL-E003: [profile].monolith_main_max_'), msg
+			continue
+		}
+		assert false, 'accepted invalid monolith_main threshold: ${bad}'
+	}
+}
+
 fn test_unknown_rule_lookup() {
 	assert !is_known_rule('VL001')
 	assert rule_category('VL001') == ''
@@ -1224,6 +1262,35 @@ fn test_every_rule_loads_and_respects_profile_metadata() {
 				assert position > previous
 				previous = position
 			}
+		}
+	}
+}
+
+fn test_toml_parser_malformed_inputs_fail_closed() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	malformed := [
+		'',
+		'[profile\ngc_none = true\n',
+		'[[override]\nglob = "*.v"\n',
+		'version = 999999999999999999999999999999\n',
+		'version = 2\n[profile]\ngc_none = "unterminated\n',
+		'version = 2\n[profile]\ngc_none = true\nv_version = "\\u000"\n',
+		'version = 2\n[profile]\ngc_none = true\n[paths]\ninclude = ["a.v", \n',
+		'version = 2\n[profile]\ngc_none = true\n[paths]\ninclude = ["a.v"]\n[[override]]\nglob = "*.v"\nrules = { ffi-c-flag-hazard = "error"\n',
+		'version = 2\x00\n[profile]\ngc_none = true\n',
+		'\xff\xfe[profile]\ngc_none = true\n',
+		'version = 2\n[profile]\ngc_none = true\n[paths]\ninclude = ["**/*.v"]\n[rules.memory]\nmem-loop-alloc = { bad = "table" }\n',
+	]
+	for raw in malformed {
+		if _ := parse_policy_strict(raw) {
+			assert false, 'parse_policy_strict accepted malformed input: ${raw}'
+		} else {
+			msg := err.msg()
+			unsafe { err.free() }
+			assert msg.starts_with('VL-E002:') || msg.starts_with('VL-E003:'), 'unexpected error code: ${msg}'
 		}
 	}
 }

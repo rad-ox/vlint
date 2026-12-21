@@ -88,7 +88,8 @@ The catalogue enforces these rules:
 - The prefix maps exactly to the metadata category: `build` ↔ `build`,
   `ffi` ↔ `ffi`, `mem` ↔ `memory`. The subject must not repeat the prefix.
 - The defect suffix must be one of `leak`, `alloc`, `uaf`, `oob`, `overflow`,
-  `perf`, `bug`, `hazard`, `unchecked`, `abi`, `conflict`, or `mismatch`.
+  `perf`, `bug`, `hazard`, `unchecked`, `abi`, `conflict`, `mismatch`,
+  `cloexec`, or `nofollow`.
 - Numbered IDs (`^vl[0-9]+$`, regardless of case) are forbidden: independent
   branches must not compete for the next number. Keep existing IDs stable and
   do not reuse retired IDs.

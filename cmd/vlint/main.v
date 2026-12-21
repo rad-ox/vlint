@@ -455,6 +455,10 @@ fn check_config(root string, cfg string) int {
 	if 'ffi-banned-io-hazard' in res.enabled_rules && res.policy.banned_io_globs.len == 0 {
 		eprintln('warning: ffi-banned-io-hazard is enabled with empty [profile].banned_io_globs')
 	}
+	if 'build-monolith-main-perf' in res.enabled_rules
+		&& res.policy.monolith_main_max_files == 0 && res.policy.monolith_main_max_imports == 0 {
+		eprintln('warning: build-monolith-main-perf is enabled with no [profile].monolith_main_max_files or [profile].monolith_main_max_imports threshold')
+	}
 	if matched == 0 {
 		eprintln('warning: [paths].include matched 0 files under ${root}')
 		return 1

@@ -28,13 +28,13 @@ fn check_kernels_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 	for stmt in tree.root.stmts {
 		if stmt.kind == .fn_decl && !stmt.no_body {
 			if anon_slice_arg_sev != .off || fixed_array_slice_sev != .off {
-				check_vl050_stmts(stmt.stmts, anon_slice_arg_sev, fixed_array_slice_sev, mut mc)
+				check_anon_slice_stmts(stmt.stmts, anon_slice_arg_sev, fixed_array_slice_sev, mut mc)
 			}
 			if error_return_sev != .off && stmt.return_type.has_option_or_result() {
-				check_vl051_block(stmt.stmts, error_return_sev, mut mc)
+				check_error_return_leak_block(stmt.stmts, error_return_sev, mut mc)
 			}
 			if signed_add_sev != .off {
-				check_vl052_stmts(stmt.stmts, signed_add_sev, mut mc)
+				check_signed_add_overflow_stmts(stmt.stmts, signed_add_sev, mut mc)
 			}
 		}
 	}
@@ -89,26 +89,26 @@ fn is_anon_heap_slice_arg(tree &MemFlatTree, raw &MemFlatNode) bool {
 	return false
 }
 
-fn is_vl050_exempt_callee(call &MemFlatNode) bool {
+fn is_anon_slice_exempt_callee(call &MemFlatNode) bool {
 	if !call.is_method {
 		return call.name in ['sizeof', 'typeof', 'isreftype', 'dump']!
 	}
 	return false
 }
 
-fn check_vl050_stmts(stmts []&MemFlatNode, anon_sev config.Severity, fixed_sev config.Severity, mut mc MemoryChecker) {
+fn check_anon_slice_stmts(stmts []&MemFlatNode, anon_sev config.Severity, fixed_sev config.Severity, mut mc MemoryChecker) {
 	for stmt in stmts {
-		check_vl050_node(stmt, anon_sev, fixed_sev, mut mc)
+		check_anon_slice_node(stmt, anon_sev, fixed_sev, mut mc)
 	}
 }
 
-fn check_vl050_node(raw &MemFlatNode, anon_sev config.Severity, fixed_sev config.Severity, mut mc MemoryChecker) {
+fn check_anon_slice_node(raw &MemFlatNode, anon_sev config.Severity, fixed_sev config.Severity, mut mc MemoryChecker) {
 	if isnil(raw) {
 		return
 	}
 	match raw.kind {
 		.call_expr {
-			if !is_vl050_exempt_callee(raw) {
+			if !is_anon_slice_exempt_callee(raw) {
 				for arg in raw.args {
 					aexpr := if !isnil(arg.expr) { arg.expr } else { arg }
 					if anon_sev != .off && is_anon_heap_slice_arg(mc.tree, aexpr) {
@@ -116,100 +116,100 @@ fn check_vl050_node(raw &MemFlatNode, anon_sev config.Severity, fixed_sev config
 							aexpr.pos.col,
 							'anonymous slice literal or .bytes() argument allocates on the heap and leaks under -gc none; bind to a variable and free it')
 					} else {
-						check_vl050_node(aexpr, anon_sev, fixed_sev, mut mc)
+						check_anon_slice_node(aexpr, anon_sev, fixed_sev, mut mc)
 					}
 				}
 			}
-			check_vl050_node(raw.left, anon_sev, fixed_sev, mut mc)
-			check_vl050_stmts(raw.or_block.stmts, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.left, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_stmts(raw.or_block.stmts, anon_sev, fixed_sev, mut mc)
 		}
 		.expr_stmt, .return_stmt, .assert_stmt, .par_expr, .postfix_expr,
 		.cast_expr, .as_cast, .dump_expr, .likely, .selector_expr {
-			check_vl050_node(raw.expr, anon_sev, fixed_sev, mut mc)
-			check_vl050_stmts(raw.exprs, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.expr, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_stmts(raw.exprs, anon_sev, fixed_sev, mut mc)
 		}
 		.prefix_expr {
-			check_vl050_node(raw.right, anon_sev, fixed_sev, mut mc)
-			check_vl050_stmts(raw.or_block.stmts, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.right, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_stmts(raw.or_block.stmts, anon_sev, fixed_sev, mut mc)
 		}
 		.assign_stmt {
-			check_vl050_stmts(raw.lefts, anon_sev, fixed_sev, mut mc)
-			check_vl050_stmts(raw.rights, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_stmts(raw.lefts, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_stmts(raw.rights, anon_sev, fixed_sev, mut mc)
 		}
 		.infix_expr {
-			check_vl050_node(raw.left, anon_sev, fixed_sev, mut mc)
-			check_vl050_node(raw.right, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.left, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.right, anon_sev, fixed_sev, mut mc)
 		}
 		.index_expr {
 			if fixed_sev != .off && is_fixed_array_slice_arg(mc.tree, raw) {
 				mc.emit('mem-fixed-array-slice-leak', fixed_sev, raw.pos.line_nr, raw.pos.col,
 					'slicing a fixed-size array heap-copies via new_array_from_c_array and leaks under -gc none (even if bound and freed, because .is_slice makes .free() a no-op); use a borrowed view with .nofree | .nogrow, copy explicitly into []T{len: n}, or pass by value')
 			}
-			check_vl050_node(raw.left, anon_sev, fixed_sev, mut mc)
-			check_vl050_node(raw.index, anon_sev, fixed_sev, mut mc)
-			check_vl050_stmts(raw.or_expr.stmts, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.left, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.index, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_stmts(raw.or_expr.stmts, anon_sev, fixed_sev, mut mc)
 		}
 		.range_expr {
-			check_vl050_node(raw.low, anon_sev, fixed_sev, mut mc)
-			check_vl050_node(raw.high, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.low, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.high, anon_sev, fixed_sev, mut mc)
 		}
 		.array_init {
-			check_vl050_stmts(raw.exprs, anon_sev, fixed_sev, mut mc)
-			check_vl050_node(raw.len_expr, anon_sev, fixed_sev, mut mc)
-			check_vl050_node(raw.cap_expr, anon_sev, fixed_sev, mut mc)
-			check_vl050_node(raw.init_expr, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_stmts(raw.exprs, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.len_expr, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.cap_expr, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.init_expr, anon_sev, fixed_sev, mut mc)
 		}
 		.struct_init {
-			check_vl050_node(raw.update_expr, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.update_expr, anon_sev, fixed_sev, mut mc)
 			for f in raw.init_fields {
-				check_vl050_node(f.expr, anon_sev, fixed_sev, mut mc)
+				check_anon_slice_node(f.expr, anon_sev, fixed_sev, mut mc)
 			}
 		}
 		.map_init {
-			check_vl050_stmts(raw.keys, anon_sev, fixed_sev, mut mc)
-			check_vl050_stmts(raw.vals, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_stmts(raw.keys, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_stmts(raw.vals, anon_sev, fixed_sev, mut mc)
 		}
 		.if_expr {
 			for b in raw.branches {
-				check_vl050_node(b.cond, anon_sev, fixed_sev, mut mc)
-				check_vl050_stmts(b.stmts, anon_sev, fixed_sev, mut mc)
+				check_anon_slice_node(b.cond, anon_sev, fixed_sev, mut mc)
+				check_anon_slice_stmts(b.stmts, anon_sev, fixed_sev, mut mc)
 			}
 		}
 		.if_guard_expr {
-			check_vl050_node(raw.expr, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.expr, anon_sev, fixed_sev, mut mc)
 		}
 		.match_expr {
-			check_vl050_node(raw.cond, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.cond, anon_sev, fixed_sev, mut mc)
 			for b in raw.branches {
-				check_vl050_stmts(b.exprs, anon_sev, fixed_sev, mut mc)
-				check_vl050_stmts(b.stmts, anon_sev, fixed_sev, mut mc)
+				check_anon_slice_stmts(b.exprs, anon_sev, fixed_sev, mut mc)
+				check_anon_slice_stmts(b.stmts, anon_sev, fixed_sev, mut mc)
 			}
 		}
 		.for_in_stmt {
-			check_vl050_node(raw.cond, anon_sev, fixed_sev, mut mc)
-			check_vl050_node(raw.high, anon_sev, fixed_sev, mut mc)
-			check_vl050_stmts(raw.stmts, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.cond, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.high, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_stmts(raw.stmts, anon_sev, fixed_sev, mut mc)
 		}
 		.for_c_stmt {
-			check_vl050_node(raw.init, anon_sev, fixed_sev, mut mc)
-			check_vl050_node(raw.cond, anon_sev, fixed_sev, mut mc)
-			check_vl050_node(raw.inc, anon_sev, fixed_sev, mut mc)
-			check_vl050_stmts(raw.stmts, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.init, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.cond, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.inc, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_stmts(raw.stmts, anon_sev, fixed_sev, mut mc)
 		}
 		.for_stmt {
-			check_vl050_node(raw.cond, anon_sev, fixed_sev, mut mc)
-			check_vl050_stmts(raw.stmts, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.cond, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_stmts(raw.stmts, anon_sev, fixed_sev, mut mc)
 		}
 		.block, .unsafe_expr, .defer_stmt, .lock_expr, .lambda_expr {
-			check_vl050_node(raw.expr, anon_sev, fixed_sev, mut mc)
-			check_vl050_stmts(raw.stmts, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.expr, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_stmts(raw.stmts, anon_sev, fixed_sev, mut mc)
 		}
 		.or_expr {
-			check_vl050_node(raw.expr, anon_sev, fixed_sev, mut mc)
-			check_vl050_stmts(raw.stmts, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_node(raw.expr, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_stmts(raw.stmts, anon_sev, fixed_sev, mut mc)
 		}
 		.string_inter_literal {
-			check_vl050_stmts(raw.exprs, anon_sev, fixed_sev, mut mc)
+			check_anon_slice_stmts(raw.exprs, anon_sev, fixed_sev, mut mc)
 		}
 		else {}
 	}
@@ -363,7 +363,7 @@ fn node_propagates_early_exit(raw &MemFlatNode) bool {
 	return false
 }
 
-fn check_vl051_block(stmts []&MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
+fn check_error_return_leak_block(stmts []&MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
 	mut deferred := map[string]bool{}
 	defer { unsafe { deferred.free() } }
 	for stmt in stmts {
@@ -415,14 +415,14 @@ fn check_vl051_block(stmts []&MemFlatNode, sev config.Severity, mut mc MemoryChe
 		unwrapped := if stmt.kind == .expr_stmt && !isnil(stmt.expr) { stmt.expr } else { stmt }
 		if unwrapped.kind == .if_expr {
 			for b in unwrapped.branches {
-				check_vl051_block(b.stmts, sev, mut mc)
+				check_error_return_leak_block(b.stmts, sev, mut mc)
 			}
 		} else if unwrapped.kind == .match_expr {
 			for b in unwrapped.branches {
-				check_vl051_block(b.stmts, sev, mut mc)
+				check_error_return_leak_block(b.stmts, sev, mut mc)
 			}
 		} else if unwrapped.kind in [.for_stmt, .for_c_stmt, .for_in_stmt, .block] {
-			check_vl051_block(unwrapped.stmts, sev, mut mc)
+			check_error_return_leak_block(unwrapped.stmts, sev, mut mc)
 		}
 	}
 }
@@ -471,15 +471,15 @@ fn is_len_bound_expr(raw &MemFlatNode, in_for_cond bool) bool {
 	return false
 }
 
-fn check_vl052_cond(raw &MemFlatNode, in_for_cond bool, sev config.Severity, mut mc MemoryChecker) {
+fn check_signed_add_overflow_cond(raw &MemFlatNode, in_for_cond bool, sev config.Severity, mut mc MemoryChecker) {
 	if isnil(raw) {
 		return
 	}
 	n := unwrap_par_expr(raw)
 	if n.kind == .infix_expr {
 		if n.op in [.and, .logical_or] {
-			check_vl052_cond(n.left, in_for_cond, sev, mut mc)
-			check_vl052_cond(n.right, in_for_cond, sev, mut mc)
+			check_signed_add_overflow_cond(n.left, in_for_cond, sev, mut mc)
+			check_signed_add_overflow_cond(n.right, in_for_cond, sev, mut mc)
 			return
 		}
 		if n.op in [.le, .lt, .ge, .gt] {
@@ -492,45 +492,45 @@ fn check_vl052_cond(raw &MemFlatNode, in_for_cond bool, sev config.Severity, mut
 	}
 }
 
-fn check_vl052_stmts(stmts []&MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
+fn check_signed_add_overflow_stmts(stmts []&MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
 	for stmt in stmts {
-		check_vl052_node(stmt, sev, mut mc)
+		check_signed_add_overflow_node(stmt, sev, mut mc)
 	}
 }
 
-fn check_vl052_node(raw &MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
+fn check_signed_add_overflow_node(raw &MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
 	if isnil(raw) {
 		return
 	}
 	match raw.kind {
 		.expr_stmt, .return_stmt, .par_expr, .assert_stmt {
-			check_vl052_node(raw.expr, sev, mut mc)
-			check_vl052_stmts(raw.exprs, sev, mut mc)
+			check_signed_add_overflow_node(raw.expr, sev, mut mc)
+			check_signed_add_overflow_stmts(raw.exprs, sev, mut mc)
 		}
 		.assign_stmt {
-			check_vl052_stmts(raw.rights, sev, mut mc)
+			check_signed_add_overflow_stmts(raw.rights, sev, mut mc)
 		}
 		.for_stmt, .for_c_stmt {
-			check_vl052_cond(raw.cond, true, sev, mut mc)
-			check_vl052_stmts(raw.stmts, sev, mut mc)
+			check_signed_add_overflow_cond(raw.cond, true, sev, mut mc)
+			check_signed_add_overflow_stmts(raw.stmts, sev, mut mc)
 		}
 		.for_in_stmt {
-			check_vl052_stmts(raw.stmts, sev, mut mc)
+			check_signed_add_overflow_stmts(raw.stmts, sev, mut mc)
 		}
 		.if_expr {
 			for b in raw.branches {
-				check_vl052_cond(b.cond, false, sev, mut mc)
-				check_vl052_stmts(b.stmts, sev, mut mc)
+				check_signed_add_overflow_cond(b.cond, false, sev, mut mc)
+				check_signed_add_overflow_stmts(b.stmts, sev, mut mc)
 			}
 		}
 		.match_expr {
 			for b in raw.branches {
-				check_vl052_stmts(b.stmts, sev, mut mc)
+				check_signed_add_overflow_stmts(b.stmts, sev, mut mc)
 			}
 		}
 		.block, .unsafe_expr, .defer_stmt, .lock_expr, .lambda_expr {
-			check_vl052_node(raw.expr, sev, mut mc)
-			check_vl052_stmts(raw.stmts, sev, mut mc)
+			check_signed_add_overflow_node(raw.expr, sev, mut mc)
+			check_signed_add_overflow_stmts(raw.stmts, sev, mut mc)
 		}
 		else {}
 	}

@@ -1,12 +1,64 @@
 module rules
 
+import v.flat
 import vlint.config
+
+// FileLintContext carries read-only cross-file facts shared across per-file rule checks.
+pub struct FileLintContext {
+pub:
+	prod_mode     bool
+	float_guards  map[string]bool
+	guarded       ComptimeDecls
+	layouts       &StructLayouts = unsafe { nil }
+	aliases       &TypeAliases   = unsafe { nil }
+	shadowed_vlib map[string]bool
+}
+
+// check_parsed_file runs every applicable AST and source rule on a single parsed V file.
+pub fn check_parsed_file(root string, path string, src string, ast &flat.FlatAst, cached_tree &MemFlatTree, v_sources map[string]string, pol config.Policy, mut storage StorageProgram, ctx FileLintContext) []config.Finding {
+	mut out := []config.Finding{cap: 8}
+	unsafe { out.flags.set(.noslices) }
+	if pol.any_rule_requires_lowering(path) {
+		append_owned_findings(mut out, check_file_memory_with_tree(path, src, ast, cached_tree,
+			pol, mut storage, ctx.layouts))
+	}
+	append_owned_findings(mut out, check_ffi_rules_with_guards(path, src, ast, pol, ctx.float_guards))
+	if pol.effective_severity('ffi-local-header-hazard', path) != .off {
+		append_owned_findings(mut out, check_local_c_headers(root, path, src, ast, pol))
+	}
+	if pol.effective_severity('build-comptime-guard-mismatch', path) != .off {
+		append_owned_findings(mut out, check_file_comptime(ParsedUnit{path, src, ast}, pol,
+			ctx.guarded))
+	}
+	if pol.effective_severity('build-submodule-vlib-conflict', path) != .off {
+		append_owned_findings(mut out, check_vlib_shadowing_with_dirs(path, src, ast, pol,
+			ctx.shadowed_vlib))
+	}
+	if pol.effective_severity('build-os-suffix-hazard', path) != .off {
+		append_owned_findings(mut out, check_os_suffix_with_sources(path, src, v_sources, pol))
+	}
+	if ctx.prod_mode && pol.effective_severity('build-prod-assert-hazard', path) != .off {
+		append_owned_findings(mut out, check_prod_asserts(path, src, ast, pol, ctx.prod_mode))
+	}
+	if pol.effective_severity('build-sum-alias-hazard', path) != .off {
+		append_owned_findings(mut out, check_sum_type_aliases(path, src, ast, pol, ctx.aliases))
+	}
+	if pol.effective_severity('build-test-global-hazard', path) != .off {
+		append_owned_findings(mut out, check_test_global_mutations(path, src, ast, pol))
+	}
+	return out
+}
 
 // needs_cross_file_prepare reports whether any policy layer enables a cross-file rule.
 pub fn needs_cross_file_prepare(pol config.Policy) bool {
 	return pol.any_rule_needs_float_guards() || pol.any_rule_needs_comptime()
 		|| pol.any_rule_needs_storage() || pol.any_rule_needs_struct_layouts()
-		|| pol.any_rule_needs_type_aliases()
+		|| pol.any_rule_needs_type_aliases() || pol.any_rule_needs_main_modules()
+}
+
+// needs_main_modules_prepare reports whether any policy layer enables main-module aggregation.
+pub fn needs_main_modules_prepare(pol config.Policy) bool {
+	return pol.any_rule_needs_main_modules()
 }
 
 // needs_comptime_prepare reports whether any policy layer enables comptime preparation.

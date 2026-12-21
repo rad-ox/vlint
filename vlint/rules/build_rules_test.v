@@ -784,3 +784,37 @@ fn test_build_fast_math_ignores_comments_substrings_and_non_build_commands() {
 	src := '# do not use -ffast-math\nCFLAGS = -O2 # do not use -Ofast\nbuild:\n\t# do not use -ffast-math\n\tv . # do not use -ffast-math\n\tcc -Dfoo=-ffast-math -o /tmp/-fast-math -Ofast-not-a-flag app.c\n\t@echo -ffast-math\n\tv version && echo -ffast-math\n'
 	assert check_build_file('Makefile', src, build_policy()).len == 0
 }
+
+fn test_makefile_parser_adversarial_inputs_terminate_safely() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	policy := config.Policy{
+		version: 2
+		rules:   {
+			'build-fast-math-fp-conflict':   config.Severity.error
+			'build-prod-fp-contract-hazard': config.Severity.error
+			'build-prod-lto-perf':           config.Severity.warn
+			'build-vet-stdout-unchecked':    config.Severity.error
+		}
+	}
+	defer { unsafe { policy.rules.free() } }
+	adversarial := [
+		'A = \$(B) \$(B)\nB = \$(A) \$(A)\nbuild:\n\tv \$(A) .\n',
+		'build:\n\tv -cflags "unclosed quote -prod .\n',
+		"build:\n\tv -cflags 'unclosed single -ffast-math .\n",
+		'FLAGS = \\\n\\\n\\\n\\\n\\\n\\\n-prod\nbuild:\n\tv \$(FLAGS) .\n',
+		'build:\x00\n\tv -prod \x01\x02 .\n',
+	]
+	for src in adversarial {
+		findings := check_build_file('Makefile', src, policy)
+		for f in findings {
+			unsafe { f.fingerprint.free() }
+		}
+		unsafe { findings.free() }
+		_ = build_sources_use_prod({
+			'Makefile': src
+		})
+	}
+}

@@ -458,3 +458,67 @@ fn release_lifetime_findings(findings []config.Finding) {
 		findings.free()
 	}
 }
+
+fn test_formatters_baseline_and_strict_config_reclaim_under_lsan() {
+	policy := config.Policy{
+		version:   2
+		gc_none:   true
+		v_version: '0.5.3'
+		v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
+		rules:     {
+			'mem-loop-alloc': config.Severity.error
+		}
+	}
+	sources := {
+		'loop.v': 'module demo\nfn work(xs []string) int {\n\tmut n := 0\n\tfor s in xs {\n\t\tn += s.split(",").len\n\t}\n\treturn n\n}\n'
+	}
+	build := map[string]string{}
+	defer {
+		unsafe {
+			policy.rules.free()
+			sources.free()
+			build.free()
+		}
+	}
+	for _ in 0 .. 4 {
+		report := run_on_memory(policy, sources, build, '')
+		defer { release_lifetime_findings(report.findings) }
+		assert report.findings.len == 1
+		txt := format_text(report)
+		jsn := format_json(report)
+		gh := format_github(report)
+		sarif := format_sarif(report)
+		stxt := format_summary_text(report)
+		sjsn := format_summary_json(report)
+		base := format_baseline_jsonl(report.findings)
+		chk := check_baseline_report(report, base)
+		pruned, kept, removed := prune_baseline_jsonl(report, base) or { panic(err) }
+		assert txt.len > 0 && jsn.len > 0 && gh.len > 0 && sarif.len > 0
+		assert stxt.len > 0 && sjsn.len > 0 && chk.exit_code == 0 && kept == 1 && removed == 0
+		unsafe {
+			txt.free()
+			jsn.free()
+			gh.free()
+			sarif.free()
+			stxt.free()
+			sjsn.free()
+			base.free()
+			pruned.free()
+			release_lifetime_findings(chk.findings)
+		}
+		if _ := config.parse_policy_strict('version = 2\n[profile]\ngc_none = true\nunknown = 1\n') {
+			assert false
+		} else {
+			msg := err.msg()
+			unsafe {
+				err.free()
+				msg.free()
+			}
+		}
+	}
+}
+
+fn run_on_memory_filtered(pol config.Policy, v_sources map[string]string, build_sources map[string]string, baseline_jsonl string, filter_targets bool, target_set map[string]bool) RunReport {
+	return run_on_root_filtered('', pol, v_sources, build_sources, baseline_jsonl, filter_targets,
+		target_set, RunOptions{})
+}

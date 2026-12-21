@@ -199,3 +199,14 @@ fn test_rule_sources_emit_only_registered_semantic_ids() {
 		check_rule_source_file(rules_dir, entry)
 	}
 }
+
+fn test_vlint_version_matches_v_mod() {
+	root := repo_root_from_test()
+	vmod_path := os.join_path(root, 'v.mod')
+	defer { unsafe { vmod_path.free() } }
+	raw := os.read_file(vmod_path) or { panic(err) }
+	defer { unsafe { raw.free() } }
+	expected := "version: '${vlint_version}'"
+	defer { unsafe { expected.free() } }
+	assert raw.contains(expected), 'config.vlint_version (${vlint_version}) does not match v.mod'
+}

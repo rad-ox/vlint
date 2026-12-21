@@ -590,3 +590,7 @@ fn probe(groups []string, mut m Matrix) {
 	lines := check_memory_rules('loop_clone.v', src, file, pol).map(it.line)
 	assert lines == [11, 13], 'expected mem-loop-clone-alloc on lines [11, 13], got ${lines}'
 }
+
+fn check_memory_tree(file_path string, src string, tree &MemFlatTree, pol config.Policy) []config.Finding {
+	return check_memory_tree_with_layouts(file_path, src, tree, pol, unsafe { nil })
+}

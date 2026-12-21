@@ -13,7 +13,9 @@ indirect = "none"
 out = ["RULE_FINDINGS#build"]
 
 [bind]
-code = ["vlint/rules/build_rules.v", "vlint/rules/build_source_rules.v"]
+code = [
+  "vlint/rules/build_rules.v", "vlint/rules/build_source_rules.v", "vlint/rules/build_test_rules.v",
+]
 
 [cases.build-comptime-guard-mismatch-flags-asymmetric-comptime-call]
 at = ["unit"]

@@ -1,6 +1,7 @@
 module engine
 
 import arena
+import encoding.utf8
 import os
 import strings
 import time
@@ -292,4 +293,387 @@ fn replace_baseline(path string, text string) ! {
 		}
 	}
 	return error('VL-E005: cannot replace baseline ${path}')
+}
+
+// format_baseline_jsonl encodes findings as one sorted JSON object per line for baseline ratcheting.
+pub fn format_baseline_jsonl(findings []config.Finding) string {
+	mut sorted := findings.clone()
+	defer { unsafe { sorted.free() } }
+	sorted.sort_with_compare(compare_findings)
+	mut buf := strings.new_builder(sorted.len * 110 + 16)
+	defer { unsafe { buf.free() } }
+	for f in sorted {
+		if f.rule_id == 'VL000' {
+			continue
+		}
+		buf.write_string('{"file":')
+		write_json_str(mut buf, f.file)
+		buf.write_string(',"rule_id":')
+		write_json_str(mut buf, f.rule_id)
+		buf.write_string(',"fingerprint":')
+		write_json_str(mut buf, f.fingerprint)
+		buf.writeln('}')
+	}
+	return copy_builder(mut buf)
+}
+
+fn parse_baseline_jsonl(text string) map[string]int {
+	mut out := map[string]int{}
+	if text == '' {
+		return out
+	}
+	mut pos := 0
+	for pos < text.len {
+		mut end := pos
+		for end < text.len && text[end] != `\n` {
+			end++
+		}
+		mut line_end := end
+		if line_end > pos && text[line_end - 1] == `\r` {
+			line_end--
+		}
+		if line_end > pos {
+			count_baseline_entry(unsafe { text.substr_unsafe(pos, line_end) }, mut out)
+		}
+		pos = if end < text.len { end + 1 } else { text.len }
+	}
+	return out
+}
+
+fn count_baseline_entry(line string, mut counts map[string]int) {
+	row := decode_baseline_row(line) or { return }
+	defer {
+		unsafe {
+			row.file.free()
+			row.rule_id.free()
+			row.fingerprint.free()
+		}
+	}
+	key := baseline_key(row.file, row.rule_id, row.fingerprint)
+	defer { unsafe { key.free() } }
+	counts[key]++
+}
+
+fn decode_baseline_row(line string) ?BaselineRow {
+	if !utf8.validate_str(line) {
+		return none
+	}
+	mut j := BaselineJson{
+		line: line
+	}
+	if !j.take(`{`) || j.take(`}`) {
+		return none
+	}
+	mut required := ['', '', '']!
+	mut valid := false
+	defer {
+		if !valid {
+			for value in required {
+				unsafe { value.free() }
+			}
+		}
+	}
+	for {
+		name := j.read_string(true) or { return none }
+		slot := match name {
+			'file' { 0 }
+			'rule_id' { 1 }
+			'fingerprint' { 2 }
+			else { -1 }
+		}
+		unsafe { name.free() }
+		if !j.take(`:`) {
+			return none
+		}
+		if slot >= 0 {
+			// Duplicate keys use the last case-sensitive decoded member.
+			unsafe { required[slot].free() }
+			required[slot] = ''
+			j.skip_space()
+			if j.pos < line.len && line[j.pos] == `"` {
+				required[slot] = j.read_string(true) or { return none }
+			} else if !j.skip_value(0) {
+				return none
+			}
+		} else if !j.skip_value(0) {
+			return none
+		}
+		if j.take(`}`) {
+			break
+		}
+		if !j.take(`,`) {
+			return none
+		}
+	}
+	j.skip_space()
+	if j.pos != line.len || required[0] == '' || required[1] == '' || required[2] == '' {
+		return none
+	}
+	valid = true
+	return BaselineRow{
+		file:        required[0]
+		rule_id:     required[1]
+		fingerprint: required[2]
+		raw:         line
+	}
+}
+
+struct BaselineJson {
+	line string
+mut:
+	pos int
+}
+
+fn (mut j BaselineJson) skip_space() {
+	for j.pos < j.line.len && j.line[j.pos] in [` `, `\t`, `\r`, `\n`] {
+		j.pos++
+	}
+}
+
+fn (mut j BaselineJson) take(ch u8) bool {
+	j.skip_space()
+	if j.pos < j.line.len && j.line[j.pos] == ch {
+		j.pos++
+		return true
+	}
+	return false
+}
+
+fn (mut j BaselineJson) skip_value(depth int) bool {
+	// Match the old parser's nesting ceiling without unbounded recursion.
+	if depth >= 1000 {
+		return false
+	}
+	j.skip_space()
+	if j.pos >= j.line.len {
+		return false
+	}
+	start := j.pos
+	ch := j.line[start]
+	match ch {
+		`{`, `[` {
+			j.pos++
+			end := if ch == `{` { `}` } else { `]` }
+			if j.take(end) {
+				return true
+			}
+			for {
+				if ch == `{` {
+					j.read_string(false) or { return false }
+					if !j.take(`:`) {
+						return false
+					}
+				}
+				if !j.skip_value(depth + 1) {
+					return false
+				}
+				if j.take(end) {
+					return true
+				}
+				if !j.take(`,`) {
+					return false
+				}
+			}
+		}
+		`"` {
+			j.read_string(false) or { return false }
+			return true
+		}
+		else {}
+	}
+	end := match ch {
+		`t` { baseline_json_literal_end(j.line, start, 'true') }
+		`f` { baseline_json_literal_end(j.line, start, 'false') }
+		`n` { baseline_json_literal_end(j.line, start, 'null') }
+		else { baseline_json_number_end(j.line, start) }
+	}
+	if end < 0 {
+		return false
+	}
+	j.pos = end
+	return true
+}
+
+fn (mut j BaselineJson) read_string(decode bool) ?string {
+	if !j.take(`"`) {
+		return none
+	}
+	start := j.pos
+	mut end := start
+	mut escaped := false
+	for end < j.line.len && j.line[end] != `"` {
+		if j.line[end] < 32 {
+			return none
+		}
+		if j.line[end] == `\\` {
+			escaped = true
+			end++
+		}
+		end++
+	}
+	if end >= j.line.len {
+		return none
+	}
+	j.pos = end + 1
+	if !escaped {
+		return if decode { unsafe { j.line.substr_unsafe(start, end) }.clone() } else { '' }
+	}
+	mut out := []u8{cap: if decode { end - start } else { 0 }}
+	defer { unsafe { out.free() } }
+	mut i := start
+	for i < end {
+		mut ch := j.line[i]
+		i++
+		if ch != `\\` {
+			if decode {
+				out << ch
+			}
+			continue
+		}
+		ch = j.line[i]
+		i++
+		if ch == `u` {
+			mut point := baseline_hex_quad(j.line, i, end) or { return none }
+			i += 4
+			if point >= 0xd800 && point <= 0xdbff {
+				if i + 2 > end || j.line[i] != `\\` || j.line[i + 1] != `u` {
+					return none
+				}
+				lo := baseline_hex_quad(j.line, i + 2, end) or { return none }
+				if lo < 0xdc00 || lo > 0xdfff {
+					return none
+				}
+				point = 0x10000 + ((point - 0xd800) << 10) + lo - 0xdc00
+				i += 6
+			} else if point == 0 || (point >= 0xdc00 && point <= 0xdfff) {
+				return none
+			}
+			if decode {
+				append_json_codepoint(mut out, point)
+			}
+			continue
+		}
+		b := match ch {
+			`"`, `\\`, `/` { ch }
+			`b` { u8(8) }
+			`f` { u8(12) }
+			`n` { `\n` }
+			`r` { `\r` }
+			`t` { `\t` }
+			else { return none }
+		}
+		if decode {
+			out << b
+		}
+	}
+	return if decode { out.bytestr() } else { '' }
+}
+
+fn baseline_hex_quad(line string, start int, end int) ?u32 {
+	if start + 4 > end {
+		return none
+	}
+	mut value := u32(0)
+	for i in start .. start + 4 {
+		ch := line[i]
+		digit := match ch {
+			`0`...`9` { ch - `0` }
+			`a`...`f` { ch - `a` + 10 }
+			`A`...`F` { ch - `A` + 10 }
+			else { return none }
+		}
+		value = (value << 4) + digit
+	}
+	return value
+}
+
+fn append_json_codepoint(mut out []u8, n u32) {
+	if n <= 0x7f {
+		out << u8(n)
+		return
+	}
+	if n <= 0x7ff {
+		out << u8(0xc0 | (n >> 6))
+	} else {
+		if n <= 0xffff {
+			out << u8(0xe0 | (n >> 12))
+		} else {
+			out << u8(0xf0 | (n >> 18))
+			out << u8(0x80 | ((n >> 12) & 0x3f))
+		}
+		out << u8(0x80 | ((n >> 6) & 0x3f))
+	}
+	out << u8(0x80 | (n & 0x3f))
+}
+
+fn baseline_json_literal_end(line string, start int, literal string) int {
+	end := start + literal.len
+	if end > line.len || unsafe { line.substr_unsafe(start, end) } != literal {
+		return -1
+	}
+	return baseline_json_scalar_end(line, end)
+}
+
+fn baseline_json_scalar_end(line string, end int) int {
+	if end == line.len {
+		return end
+	}
+	return match line[end] {
+		` `, `\t`, `\r`, `\n`, `,`, `]`, `}` { end }
+		else { -1 }
+	}
+}
+
+fn baseline_json_number_end(line string, start int) int {
+	mut i := start
+	if line[i] == `-` {
+		i++
+	}
+	if i == line.len || !line[i].is_digit() {
+		return -1
+	}
+	if line[i] == `0` {
+		i++
+	} else {
+		i = baseline_skip_digits(line, i)
+	}
+	if i < line.len && line[i] == `.` {
+		fraction := i + 1
+		i = baseline_skip_digits(line, fraction)
+		if i == fraction {
+			return -1
+		}
+	}
+	if i < line.len && (line[i] == `e` || line[i] == `E`) {
+		i++
+		if i < line.len && (line[i] == `+` || line[i] == `-`) {
+			i++
+		}
+		exponent := i
+		i = baseline_skip_digits(line, i)
+		if i == exponent {
+			return -1
+		}
+	}
+	return baseline_json_scalar_end(line, i)
+}
+
+fn baseline_skip_digits(line string, start int) int {
+	mut i := start
+	for i < line.len && line[i].is_digit() {
+		i++
+	}
+	return i
+}
+
+fn baseline_key(file string, rule_id string, fingerprint string) string {
+	mut buf := []u8{cap: file.len + rule_id.len + fingerprint.len + 2}
+	append_str(mut buf, file)
+	buf << 0
+	append_str(mut buf, rule_id)
+	buf << 0
+	append_str(mut buf, fingerprint)
+	res := buf.bytestr()
+	unsafe { buf.free() }
+	return res
 }

@@ -35,17 +35,21 @@ path = ""
 [rules.build]
 build-comptime-guard-mismatch = "error"
 build-fast-math-fp-conflict = "error"
+# Project-opt-in rule; configure [profile].monolith_main_max_files or monolith_main_max_imports to enable.
+build-monolith-main-perf = "off"
 build-os-suffix-hazard = "error"
 build-prod-assert-hazard = "warn"
 build-prod-fp-contract-hazard = "error"
 build-prod-lto-perf = "warn"
 build-submodule-vlib-conflict = "error"
 build-sum-alias-hazard = "error"
+build-test-global-hazard = "warn"
 build-vet-stdout-unchecked = "error"
 
 [rules.ffi]
 ffi-aligned-alloc-hazard = "error"
-ffi-banned-io-hazard = "warn"
+# Project-opt-in rule; vlint itself uses os.* file I/O and leaves banned_io_globs empty.
+ffi-banned-io-hazard = "off"
 ffi-c-flag-hazard = "error"
 ffi-c-fn-vlib-conflict = "error"
 ffi-const-align-abi = "error"

@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5d87bf.svg)
-[![89 rules](https://img.shields.io/badge/rules-89-2ea44f.svg)](#rule-catalogue)
+[![91 rules](https://img.shields.io/badge/rules-91-2ea44f.svg)](#rule-catalogue)
 [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-rad--ox-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/rad-ox)
 
 Incremental AST and policy linter for V repositories, written in zero-dependency
@@ -10,11 +10,11 @@ V (`-gc none`). Missing or invalid project policy fails closed.
 
 ## Why vlint?
 
-**Default GC:** 45 rules are GC-independent. They cover C interop, portability,
+**Default GC:** 58 rules are GC-independent. They cover C interop, portability,
 build recipes, correctness, and avoidable work. Which rules run still depends on
 the configured severities and target V version.
 
-**Manual memory:** `[profile] gc_none = true` makes 29 additional rules eligible,
+**Manual memory:** `[profile] gc_none = true` makes 33 additional rules eligible,
 subject to severity and version gates. They cover leaks, ownership, and lifetime
 hazards. Enable them in `[rules.memory]` or start with the `gc-none-v053` template.
 That template also enables the `mem-posix-stat-leak` advisory for direct libc-backed
@@ -213,12 +213,17 @@ replaced with semantic IDs. Update policy keys, overrides, inline suppressions,
 and baseline entries. There are no legacy aliases, and v1 policies are rejected
 with `VL-E003`.
 
-Optional profile lists describe known vlib C symbols (`vlib_c_symbols`),
-functions that return `[]string` with individually owned elements
-(`owned_string_slice_ctors`), functions that consume strings without
+Optional profile settings also support `prod = true` (explicitly mark `-prod`
+builds for `build-prod-assert-hazard`, in addition to detecting `v -prod` in
+configured `build_files`), `banned_io_globs` (relative path globs where
+`ffi-banned-io-hazard` forbids direct `os.*` file I/O), `monolith_main_max_files`
+and `monolith_main_max_imports` (opt-in non-negative integer thresholds for
+`build-monolith-main-perf`; `0` disables the corresponding check), known vlib C symbols
+(`vlib_c_symbols`), functions that return `[]string` with individually owned
+elements (`owned_string_slice_ctors`), functions that consume strings without
 taking ownership (`non_owning_string_sinks`), and non-owning generic
-containers/constructors whose type arguments must not own heap storage
-under `-gc none` (`nonowning_containers`, used by `mem-nonowning-container-leak`).
+containers/constructors whose type arguments must not own heap storage under
+`-gc none` (`nonowning_containers`, used by `mem-nonowning-container-leak`).
 
 `[profile].v_version` targets a compiler version or inclusive range, for example
 `"0.5.3"`, `">=0.5.3"`, `"<=0.5.2"`, or `"0.5.2..0.5.3"`. Invalid or inverted
@@ -331,7 +336,8 @@ These targets do not require the DRIFT CLI:
 | `make build PROD=1` | Build `.build/vlint.prod` and select it as `.build/vlint`. |
 | `make install` | Install the release binary to `$PREFIX/bin` (`$HOME/.local/bin` by default). |
 | `make fmt` / `make vet` | Verify V formatting / require no vet diagnostics. |
-| `make test-unit` | Run standalone lifetime, allocation-rule, and bridge tests. |
+| `make test-unit` | Run standalone CLI, invariant, lifetime, rule, and bridge tests without DRIFT. |
+| `make test-ci` | Run `drift check` and the full 22-file V suite using DRIFT Free/Core (`drift show`). |
 | `make lsan` | Run the lifetime test with leak, address, and undefined-behavior sanitizers. |
 | `make self-lint` | Lint this repository with its own policy. |
 | `make bridge-provenance` | Verify the vendored bridge checksums. |
@@ -363,7 +369,8 @@ git config merge.drift.driver "drift merge %O %A %B"
 Rule IDs follow `<category>-<subject>[-<qualifier>]-<defect>`, for example
 `mem-loop-alloc`. The prefix is `build`, `ffi`, or `mem` (for `memory`).
 The final token must be one of `leak`, `alloc`, `uaf`, `oob`, `overflow`,
-`perf`, `bug`, `hazard`, `unchecked`, `abi`, `conflict`, or `mismatch`.
+`perf`, `bug`, `hazard`, `unchecked`, `abi`, `conflict`, `mismatch`, `cloexec`,
+or `nofollow`.
 IDs must be unique. `vlint` forbids sequential rule numbers so independent
 branches do not compete for the next number, and the ID describes the finding.
 
@@ -375,12 +382,14 @@ rule's category or applicability.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `build-comptime-guard-mismatch` | `build` | `build` | `correctness` | `high` | `vlint-rules-build` | `code_invariant` | - |
 | `build-fast-math-fp-conflict` | `build` | `build` | `correctness` | `high` | `vlint-rules-build` | `code_invariant` | - |
+| `build-monolith-main-perf` | `build` | `build` | `performance` | `medium` | `vlint-rules-build` | `code_invariant` | - |
 | `build-os-suffix-hazard` | `build` | `build_platform` | `portability` | `medium` | `vlint-rules-build-platform` | `code_invariant` | - |
 | `build-prod-assert-hazard` | `build` | `build` | `correctness` | `high` | `vlint-rules-build` | `code_invariant` | - |
 | `build-prod-fp-contract-hazard` | `build` | `build` | `correctness` | `high` | `vlint-rules-build` | `code_invariant` | - |
 | `build-prod-lto-perf` | `build` | `build` | `performance` | `medium` | `vlint-rules-build` | `compiler_bug` | https://github.com/vlang/v/issues/34194 |
 | `build-submodule-vlib-conflict` | `build` | `build_shadow` | `portability` | `high` | `vlint-rules-build-shadow` | `code_invariant` | - |
 | `build-sum-alias-hazard` | `build` | `build` | `correctness` | `high` | `vlint-rules-build` | `compiler_bug` | - |
+| `build-test-global-hazard` | `build` | `build` | `correctness` | `medium` | `vlint-rules-build` | `code_invariant` | - |
 | `build-vet-stdout-unchecked` | `build` | `build` | `correctness` | `high` | `vlint-rules-build` | `code_invariant` | - |
 | `ffi-aligned-alloc-hazard` | `ffi` | `ffi` | `portability` | `high` | `vlint-rules-ffi` | `code_invariant` | - |
 | `ffi-banned-io-hazard` | `ffi` | `ffi` | `safety` | `medium` | `vlint-rules-ffi` | `code_invariant` | - |

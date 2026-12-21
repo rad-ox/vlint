@@ -1,3 +1,7 @@
 # V 0.5.3 allocates and drops literal temporaries during compiler-generated startup.
 # None of the test or lint entry points run from _vinit.
 leak:_vinit
+
+# V 0.5.3's lock-free arena range registry intentionally leaves superseded
+# VArenaRegistry snapshots allocated on growth (vlib/builtin/arena_d_builtin_arena.c.v).
+leak:arena_registry_add

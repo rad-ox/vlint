@@ -13,7 +13,10 @@ indirect = "none"
 out = ["RULE_FINDINGS#memory-core"]
 
 [bind]
-code = ["vlint/rules/memory_rules.v", "vlint/rules/memory_pointer_rules.v"]
+code = [
+  "vlint/rules/memory_flat_tree.v", "vlint/rules/memory_pointer_rules.v", "vlint/rules/memory_rules.v",
+  "vlint/rules/memory_scoped_alloc.v", "vlint/rules/memory_storage.v",
+]
 
 [cases.mem-loop-alloc-flags-alloc-in-loop-under-gc-none]
 at = ["unit"]

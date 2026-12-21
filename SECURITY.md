@@ -4,16 +4,14 @@
 
 | Version | Supported |
 | --- | --- |
-| `0.2.x` | Yes |
-| `< 0.2.0` | No |
+| `0.3.x` | Yes |
+| `< 0.3.0` | No |
 
 ## Reporting a Vulnerability
 
 Do not disclose vulnerabilities in public issues, discussions, or pull requests.
-Use one of these private channels:
-
-1. [GitHub Private Vulnerability Reporting](https://github.com/rad-ox/vlint/security/advisories/new).
-2. Email `rad-ox@users.noreply.github.com` with `[SECURITY] vlint` in the subject.
+Report vulnerabilities privately via
+[GitHub Private Vulnerability Reporting](https://github.com/rad-ox/vlint/security/advisories/new).
 
 Include the output of `vlint --version`, your OS and architecture, the exact
 command and observed result, and a minimal `vlint.toml` and V or Makefile
