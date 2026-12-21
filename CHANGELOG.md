@@ -2,6 +2,10 @@
 
 User-visible changes, newest release first.
 
+## 0.3.11 — 2026-12-21
+
+- Fix heap-use-after-free in `build_platform_rules_test.v` and `build_vlib_shadow_rules_test.v` where capturing closures passed to `drift_v.run_drift_case` were allocated after `scratch.push()`, causing `closure_live_set` entries to be freed with the local scratch arena (`mremap_chunk(): invalid pointer` on glibc/Ubuntu 24.04).
+
 ## 0.3.10 — 2026-12-21
 
 - Fix `.prefix_expr` AST traversal bug where `.prefix_expr` was grouped with `.expr_stmt`/`.return_stmt` visiting `raw.expr` instead of `raw.right`: fixed `check_narrow_result_leak_node` (`mem-narrow-result-leak`, including negated propagation `!narrow_fn()!`), `tasks_classify_ptr_operand`, `check_struct_ptr_eq_node`, `check_iface_box_node`, and `check_io_break_node`, with regression tests.
