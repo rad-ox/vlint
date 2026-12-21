@@ -8,16 +8,7 @@ import vlint.config
 import x.json2
 
 fn run_build_shadow_case(case_id string, test_name string, check_contains bool) {
-	mut scratch := arena.new()
-	defer { scratch.free() }
-	scratch.push()
-	defer { scratch.pop() }
-	res := drift_v.run_drift_case(drift_v.RunOptions{
-		contract: 'vlint-rules-build-shadow'
-		test:     'vlint.rules.build_vlib_shadow_rules_test#${test_name}'
-		cases:    [case_id]
-		level:    'unit'
-	}, fn [case_id, check_contains] (mut ctx drift_v.DriftContext) ! {
+	check := fn [case_id, check_contains] (mut ctx drift_v.DriftContext) ! {
 		src_name := ctx.when_str(case_id, 'source')!
 		src := match src_name {
 			'build-submodule-vlib-conflict_bad' {
@@ -65,7 +56,17 @@ fn run_build_shadow_case(case_id string, test_name string, check_contains bool) 
 				}
 			}
 		}
-	}) or { panic(err) }
+	}
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	res := drift_v.run_drift_case(drift_v.RunOptions{
+		contract: 'vlint-rules-build-shadow'
+		test:     'vlint.rules.build_vlib_shadow_rules_test#${test_name}'
+		cases:    [case_id]
+		level:    'unit'
+	}, check) or { panic(err) }
 	assert res == 'passed'
 }
 

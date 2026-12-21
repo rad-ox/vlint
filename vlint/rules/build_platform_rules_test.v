@@ -32,16 +32,7 @@ fn build_platform_obs(findings []config.Finding) string {
 }
 
 fn run_build_platform_case(case_id string, test_name string, check_contains bool) {
-	mut scratch := arena.new()
-	defer { scratch.free() }
-	scratch.push()
-	defer { scratch.pop() }
-	res := drift_v.run_drift_case(drift_v.RunOptions{
-		contract: 'vlint-rules-build-platform'
-		test:     'vlint.rules.build_platform_rules_test#${test_name}'
-		cases:    [case_id]
-		level:    'unit'
-	}, fn [case_id, check_contains] (mut ctx drift_v.DriftContext) ! {
+	check := fn [case_id, check_contains] (mut ctx drift_v.DriftContext) ! {
 		src_path := ctx.when_str(case_id, 'source')!
 		src := 'module reactor\nfn ok() {}\n'
 		siblings := {
@@ -78,7 +69,17 @@ fn run_build_platform_case(case_id string, test_name string, check_contains bool
 				return error('rule_ids contains predicate must cover one rule')
 			}
 		}
-	}) or { panic(err) }
+	}
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	res := drift_v.run_drift_case(drift_v.RunOptions{
+		contract: 'vlint-rules-build-platform'
+		test:     'vlint.rules.build_platform_rules_test#${test_name}'
+		cases:    [case_id]
+		level:    'unit'
+	}, check) or { panic(err) }
 	assert res == 'passed'
 }
 
