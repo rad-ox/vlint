@@ -97,13 +97,26 @@ fn scan(buf []u8) int {
 struct Holder {
 	buf [4]u8
 }
+struct Wrap {
+	data []u8
+}
 fn sink(xs []u8) int { return xs.len }
-fn probe(param [4]u8, h Holder) {
+fn probe(param [4]u8, h Holder) []u8 {
 	arr := [u8(1), 2, 3]!
 	_ = sink(arr[..])
 	_ = sink([u8(4), 5]![..])
 	_ = sink(param[1..3])
 	_ = sink(h.buf[..])
+	s := arr[..]
+	unsafe { s.free() }
+	mut s2 := arr[1..3]
+	s2 = param[..]
+	unsafe { s2.free() }
+	_ = Wrap{ data: arr[..] }
+	for x in arr[..] {
+		_ = x
+	}
+	return param[1..2]
 }
 '
 		}
@@ -111,14 +124,16 @@ fn probe(param [4]u8, h Holder) {
 			'module demo
 fn sink(xs []u8) int { return xs.len }
 fn fixed_sink(xs [2]u8) int { return xs.len }
-fn probe(dyn []u8) {
+fn probe(dyn []u8) int {
 	arr := [u8(1), 2]!
 	_ = fixed_sink(arr)
 	_ = fixed_sink([u8(1), 2]!)
 	_ = sink(dyn[..])
-	s := arr[..]
-	defer { unsafe { s.free() } }
+	s := dyn[0..1]
 	_ = sink(s)
+	mut copied := []u8{len: arr.len}
+	defer { unsafe { copied.free() } }
+	return int(arr[0]) + dyn.len
 }
 '
 		}
@@ -282,6 +297,46 @@ fn test_fixed_array_slice_leak_allows_dynamic_and_named_slices() {
 fn test_fixed_array_slice_leak_respects_gc_default() {
 	run_memory_kernels_case('mem-fixed-array-slice-leak-respects-gc-default',
 		'test_fixed_array_slice_leak_respects_gc_default', false)
+}
+
+fn test_fixed_array_slice_leak_diagnostic_hint() {
+	src := kernels_fixture_src('mem-fixed-array-slice-leak_bad.v') or { panic(err) }
+	mut scratch := arena.new(chunk_size: 4 * 1024 * 1024)
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	payload := flat.begin_payload_scope()
+	defer { flat.end_payload_scope(payload) }
+	mut p := parser.Parser.new(&pref.Preferences{
+		is_fmt:                         true
+		preserve_comptime_conditionals: true
+	})
+	file := p.parse_text('hint.v', src)
+	assert p.diagnostics.len == 0
+	policy := config.Policy{
+		version: 2
+		gc_none: true
+		rules:   {
+			'mem-fixed-array-slice-leak': config.Severity.error
+		}
+	}
+	findings := check_memory_rules('hint.v', src, file, policy)
+	defer {
+		unsafe {
+			policy.rules.free()
+			for finding in findings {
+				finding.fingerprint.free()
+			}
+			findings.free()
+		}
+	}
+	assert findings.len == 10
+	for f in findings {
+		assert f.rule_id == 'mem-fixed-array-slice-leak'
+		assert !f.message.contains('bind and free')
+		assert f.message.contains('.nofree | .nogrow')
+		assert f.message.contains('[]T{len: n}')
+	}
 }
 
 fn test_noscan_generic_hazard_flags_noscan_generic_allocs() {

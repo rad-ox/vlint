@@ -4,7 +4,7 @@ import hash.fnv1a
 import os
 import strings
 
-pub const vlint_version = '0.3.8'
+pub const vlint_version = '0.3.9'
 pub const pinned_v_version = '0.5.3'
 
 pub enum Severity {
@@ -195,6 +195,7 @@ pub:
 	vlib_c_symbols           []string
 	non_owning_string_sinks  []string
 	owned_string_slice_ctors []string
+	nonowning_containers     []string
 	include                  []string
 	exclude                  []string
 	build_files              []string
@@ -770,7 +771,7 @@ fn strict_policy_key_allowed(key string, section string) bool {
 		'' { key == 'version' }
 		'profile' {
 			key in ['gc_none', 'v_version', 'vlib_c_symbols', 'owned_string_slice_ctors',
-				'non_owning_string_sinks']!
+				'non_owning_string_sinks', 'nonowning_containers']!
 		}
 		'paths' { key in ['include', 'exclude', 'build_files']! }
 		'baseline' { key == 'path' }
@@ -936,6 +937,7 @@ fn parse_policy_tokens(mut tp TomlParser, strict bool) !Policy {
 	mut vlib_c_symbols := []string{}
 	mut non_owning_string_sinks := []string{}
 	mut owned_string_slice_ctors := []string{}
+	mut nonowning_containers := []string{}
 	mut has_paths := false
 	mut has_include := false
 	mut include_raw := []string{}
@@ -953,6 +955,7 @@ fn parse_policy_tokens(mut tp TomlParser, strict bool) !Policy {
 			free_toml_strings(vlib_c_symbols)
 			free_toml_strings(non_owning_string_sinks)
 			free_toml_strings(owned_string_slice_ctors)
+			free_toml_strings(nonowning_containers)
 			free_toml_strings(include_raw)
 			free_toml_strings(exclude)
 			free_toml_strings(build_files)
@@ -1140,6 +1143,14 @@ fn parse_policy_tokens(mut tp TomlParser, strict bool) !Policy {
 					non_owning_string_sinks = val.sarr
 					remove_empty_toml_strings(mut non_owning_string_sinks)
 					moved = true
+				} else if key == 'nonowning_containers' {
+					if val.kind != 4 {
+						return error('VL-E003: [profile].nonowning_containers must be an array')
+					}
+					free_toml_strings(nonowning_containers)
+					nonowning_containers = val.sarr
+					remove_empty_toml_strings(mut nonowning_containers)
+					moved = true
 				}
 			}
 			'paths' {
@@ -1272,6 +1283,7 @@ fn parse_policy_tokens(mut tp TomlParser, strict bool) !Policy {
 		vlib_c_symbols:           vlib_c_symbols
 		non_owning_string_sinks:  non_owning_string_sinks
 		owned_string_slice_ctors: owned_string_slice_ctors
+		nonowning_containers:     nonowning_containers
 		include:                  include_raw
 		exclude:                  exclude
 		build_files:              build_files
@@ -1561,6 +1573,16 @@ pub fn (p Policy) is_vlib_c_symbol(sym string) bool {
 // is_non_owning_string_sink reports whether sym is listed in policy [profile].non_owning_string_sinks.
 pub fn (p Policy) is_non_owning_string_sink(sym string) bool {
 	for s in p.non_owning_string_sinks {
+		if s == sym {
+			return true
+		}
+	}
+	return false
+}
+
+// is_nonowning_container reports whether sym is listed in policy [profile].nonowning_containers.
+pub fn (p Policy) is_nonowning_container(sym string) bool {
+	for s in p.nonowning_containers {
 		if s == sym {
 			return true
 		}

@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5d87bf.svg)
-[![81 rules](https://img.shields.io/badge/rules-81-2ea44f.svg)](#rule-catalogue)
+[![82 rules](https://img.shields.io/badge/rules-82-2ea44f.svg)](#rule-catalogue)
 [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-rad--ox-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/rad-ox)
 
 Incremental AST and policy linter for V repositories, written in zero-dependency
@@ -215,8 +215,10 @@ with `VL-E003`.
 
 Optional profile lists describe known vlib C symbols (`vlib_c_symbols`),
 functions that return `[]string` with individually owned elements
-(`owned_string_slice_ctors`), and functions that consume strings without
-taking ownership (`non_owning_string_sinks`).
+(`owned_string_slice_ctors`), functions that consume strings without
+taking ownership (`non_owning_string_sinks`), and non-owning generic
+containers/constructors whose type arguments must not own heap storage
+under `-gc none` (`nonowning_containers`, used by `mem-nonowning-container-leak`).
 
 `[profile].v_version` targets a compiler version or inclusive range, for example
 `"0.5.3"`, `">=0.5.3"`, `"<=0.5.2"`, or `"0.5.2..0.5.3"`. Invalid or inverted
@@ -407,7 +409,7 @@ rule's category or applicability.
 | `mem-double-map-perf` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-elem-deep-free-uaf` | `memory` | `memory_lifetime` | `safety` | `critical` | `vlint-rules-memory-lifetime` | `code_invariant` | - |
 | `mem-error-return-leak` | `memory` | `memory_kernels` | `correctness` | `high` | `vlint-rules-memory-kernels` | `code_invariant` | - |
-| `mem-fixed-array-slice-leak` | `memory` | `memory_kernels` | `correctness` | `high` | `vlint-rules-memory-kernels` | `code_invariant` | - |
+| `mem-fixed-array-slice-leak` | `memory` | `memory_kernels` | `correctness` | `high` | `vlint-rules-memory-kernels` | `compiler_bug` | https://github.com/vlang/v/issues/35421 |
 | `mem-for-sorted-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-generic-fixed-array-leak` | `memory` | `memory_collections` | `correctness` | `high` | `vlint-rules-memory-collections` | `compiler_bug` | https://github.com/vlang/v/issues/33697 |
 | `mem-interface-box-leak` | `memory` | `memory_tasks` | `correctness` | `high` | `vlint-rules-memory-tasks` | `compiler_bug` | https://github.com/vlang/v/issues/33855 |
@@ -425,6 +427,7 @@ rule's category or applicability.
 | `mem-map-keys-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-map-values-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-narrow-result-leak` | `memory` | `memory_collections` | `correctness` | `medium` | `vlint-rules-memory-collections` | `compiler_bug` | https://github.com/vlang/v/issues/33658 |
+| `mem-nonowning-container-leak` | `memory` | `memory_collections` | `correctness` | `high` | `vlint-rules-memory-collections` | `code_invariant` | - |
 | `mem-noscan-generic-hazard` | `memory` | `memory_kernels` | `safety` | `high` | `vlint-rules-memory-kernels` | `code_invariant` | - |
 | `mem-or-discard-codegen-bug` | `memory` | `memory_collections` | `correctness` | `high` | `vlint-rules-memory-collections` | `compiler_bug` | https://github.com/vlang/v/issues/33698 |
 | `mem-or-err-leak` | `memory` | `memory_core` | `correctness` | `high` | `vlint-rules-memory-core` | `code_invariant` | - |

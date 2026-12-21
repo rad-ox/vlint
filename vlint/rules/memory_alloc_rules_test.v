@@ -1506,6 +1506,32 @@ fn test_mem_or_err_leak_tight_return_propagation_and_exit_sink() {
 	f7 := parse_alloc_fixture('v6_7.v', src_method_panic)
 	r7 := check_memory_rules('v6_7.v', src_method_panic, f7, alloc_policy(true))
 	assert r7.len == 1 && has_rule(r7, 'mem-or-err-leak')
+
+	// Direct transfer to an outer variable (e.g. failure = err) transfers ownership.
+	src_outer_assign := 'module demo\nfn f() !int { return error("x") }\nfn run() int {\n\tmut failure := IError(none)\n\tv := f() or {\n\t\tfailure = err\n\t\t0\n\t}\n\t_ = failure\n\treturn v\n}\n'
+	f8 := parse_alloc_fixture('v6_8.v', src_outer_assign)
+	assert check_memory_rules('v6_8.v', src_outer_assign, f8, alloc_policy(true)).len == 0
+
+	// Direct transfer to an outer struct field transfers ownership.
+	src_field_assign := 'module demo\nstruct State { mut: last IError = none }\nfn f() !int { return error("x") }\nfn run(mut s State) int {\n\tv := f() or {\n\t\ts.last = err\n\t\treturn 0\n\t}\n\treturn v\n}\n'
+	f9 := parse_alloc_fixture('v6_9.v', src_field_assign)
+	assert check_memory_rules('v6_9.v', src_field_assign, f9, alloc_policy(true)).len == 0
+
+	// Blank discard, local-variable assignment, and err.msg() assignment still flag leaks.
+	src_blank_assign := 'module demo\nfn f() !int { return error("x") }\nfn run() int {\n\tv := f() or { _ = err; return 0 }\n\treturn v\n}\n'
+	f10 := parse_alloc_fixture('v6_10.v', src_blank_assign)
+	r10 := check_memory_rules('v6_10.v', src_blank_assign, f10, alloc_policy(true))
+	assert r10.len == 1 && has_rule(r10, 'mem-or-err-leak')
+
+	src_local_assign := 'module demo\nfn f() !int { return error("x") }\nfn run() int {\n\tv := f() or {\n\t\tmut local := IError(none)\n\t\tlocal = err\n\t\t_ = local\n\t\treturn 0\n\t}\n\treturn v\n}\n'
+	f11 := parse_alloc_fixture('v6_11.v', src_local_assign)
+	r11 := check_memory_rules('v6_11.v', src_local_assign, f11, alloc_policy(true))
+	assert r11.len == 1 && has_rule(r11, 'mem-or-err-leak')
+
+	src_msg_assign := 'module demo\nfn f() !int { return error("x") }\nfn run() int {\n\tmut msg := ""\n\tv := f() or {\n\t\tmsg = err.msg()\n\t\treturn msg.len\n\t}\n\treturn v\n}\n'
+	f12 := parse_alloc_fixture('v6_12.v', src_msg_assign)
+	r12 := check_memory_rules('v6_12.v', src_msg_assign, f12, alloc_policy(true))
+	assert r12.len == 1 && has_rule(r12, 'mem-or-err-leak')
 }
 
 fn test_mem_loop_alloc_cold_exit_suppression_at_depth_one_only() {

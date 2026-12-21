@@ -396,6 +396,9 @@ pub fn policy_template(name string) !string {
 	out.write_string('v_version = "')
 	out.write_string(pinned_v_version)
 	out.writeln('"')
+	if gc_none {
+		out.writeln('nonowning_containers = []')
+	}
 	out.writeln('\n[paths]\ninclude = ["**/*.v"]\nexclude = [".build/**", ".toolchain/**", "bridges/**"]\nbuild_files = ["Makefile"]\n\n[baseline]\npath = ""')
 	for category in rule_categories {
 		mut wrote_section := false

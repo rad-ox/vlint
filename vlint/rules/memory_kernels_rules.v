@@ -115,10 +115,6 @@ fn check_vl050_node(raw &MemFlatNode, anon_sev config.Severity, fixed_sev config
 						mc.emit('mem-anon-slice-arg-leak', anon_sev, aexpr.pos.line_nr,
 							aexpr.pos.col,
 							'anonymous slice literal or .bytes() argument allocates on the heap and leaks under -gc none; bind to a variable and free it')
-					} else if fixed_sev != .off && is_fixed_array_slice_arg(mc.tree, aexpr) {
-						mc.emit('mem-fixed-array-slice-leak', fixed_sev, aexpr.pos.line_nr,
-							aexpr.pos.col,
-							'slicing a fixed-size array as an anonymous call argument heap-copies via new_array_from_c_array and leaks under -gc none; bind and free or pass by value')
 					} else {
 						check_vl050_node(aexpr, anon_sev, fixed_sev, mut mc)
 					}
@@ -127,10 +123,14 @@ fn check_vl050_node(raw &MemFlatNode, anon_sev config.Severity, fixed_sev config
 			check_vl050_node(raw.left, anon_sev, fixed_sev, mut mc)
 			check_vl050_stmts(raw.or_block.stmts, anon_sev, fixed_sev, mut mc)
 		}
-		.expr_stmt, .return_stmt, .assert_stmt, .par_expr, .prefix_expr, .postfix_expr,
+		.expr_stmt, .return_stmt, .assert_stmt, .par_expr, .postfix_expr,
 		.cast_expr, .as_cast, .dump_expr, .likely, .selector_expr {
 			check_vl050_node(raw.expr, anon_sev, fixed_sev, mut mc)
 			check_vl050_stmts(raw.exprs, anon_sev, fixed_sev, mut mc)
+		}
+		.prefix_expr {
+			check_vl050_node(raw.right, anon_sev, fixed_sev, mut mc)
+			check_vl050_stmts(raw.or_block.stmts, anon_sev, fixed_sev, mut mc)
 		}
 		.assign_stmt {
 			check_vl050_stmts(raw.lefts, anon_sev, fixed_sev, mut mc)
@@ -141,6 +141,10 @@ fn check_vl050_node(raw &MemFlatNode, anon_sev config.Severity, fixed_sev config
 			check_vl050_node(raw.right, anon_sev, fixed_sev, mut mc)
 		}
 		.index_expr {
+			if fixed_sev != .off && is_fixed_array_slice_arg(mc.tree, raw) {
+				mc.emit('mem-fixed-array-slice-leak', fixed_sev, raw.pos.line_nr, raw.pos.col,
+					'slicing a fixed-size array heap-copies via new_array_from_c_array and leaks under -gc none (even if bound and freed, because .is_slice makes .free() a no-op); use a borrowed view with .nofree | .nogrow, copy explicitly into []T{len: n}, or pass by value')
+			}
 			check_vl050_node(raw.left, anon_sev, fixed_sev, mut mc)
 			check_vl050_node(raw.index, anon_sev, fixed_sev, mut mc)
 			check_vl050_stmts(raw.or_expr.stmts, anon_sev, fixed_sev, mut mc)

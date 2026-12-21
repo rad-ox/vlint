@@ -423,6 +423,72 @@ fn (mut b BranchBoth) destroy() {
 }
 '
 		}
+		'mem-nonowning-container-leak_bad.v' {
+			'module demo
+struct WithString {
+	label string
+}
+struct WithSlice {
+	data []u8
+}
+struct WithMap {
+	items map[string]int
+}
+struct Transitive {
+	inner WithSlice
+}
+struct WithDestroy {
+	handle voidptr = unsafe { nil }
+}
+fn (mut w WithDestroy) destroy() {}
+struct WithFree {
+	handle voidptr = unsafe { nil }
+}
+fn (w &WithFree) free() {}
+struct Cache[K, V] {}
+struct SlotMap[T] {}
+fn new_cache[K, V]() Cache[K, V] { return Cache[K, V]{} }
+fn new_slot_map[T]() SlotMap[T] { return SlotMap[T]{} }
+fn bad() {
+	_ = Cache[string, u32]{}
+	_ = Cache[u32, []u8]{}
+	_ = Cache[u32, map[string]int]{}
+	_ = SlotMap[WithString]{}
+	_ = SlotMap[Transitive]{}
+	_ = SlotMap[WithDestroy]{}
+	_ = SlotMap[WithFree]{}
+	_ = new_cache[u32, WithMap]()
+	_ = new_slot_map[WithString]()
+}
+'
+		}
+		'mem-nonowning-container-leak_good.v' {
+			'module demo
+import ext.pkg
+struct Pod {
+	x u32
+	y f64
+}
+struct WithString {
+	label string
+}
+struct Cache[K, V] {}
+struct SlotMap[T] {}
+fn new_cache[K, V]() Cache[K, V] { return Cache[K, V]{} }
+fn new_slot_map[T]() SlotMap[T] { return SlotMap[T]{} }
+struct OtherBox[T] {}
+fn good() {
+	_ = Cache[u32, Pod]{}
+	_ = SlotMap[u32]{}
+	_ = SlotMap[Pod]{}
+	_ = new_cache[u32, u64]()
+	_ = new_slot_map[Pod]()
+	_ = SlotMap[pkg.ExternalOpaque]{}
+	_ = OtherBox[string]{}
+	_ = SlotMap[&WithString]{}
+}
+'
+		}
 		else {
 			error('unknown memory collections fixture: ${name}')
 		}
@@ -455,9 +521,10 @@ fn run_memory_collections_case(case_id string, test_name string, check_contains 
 			config.parse_v_version_range(version)!
 		}
 		policy := config.Policy{
-			version:   2
-			gc_none:   gc_none.bool()
-			rules:     {
+			version:              2
+			gc_none:              gc_none.bool()
+			nonowning_containers: ['Cache', 'SlotMap', 'new_cache', 'new_slot_map']
+			rules:                {
 				'mem-generic-fixed-array-leak':     config.Severity.error
 				'mem-iterator-receiver-leak':       config.Severity.error
 				'mem-narrow-result-leak':           config.Severity.warn
@@ -467,14 +534,16 @@ fn run_memory_collections_case(case_id string, test_name string, check_contains 
 				'mem-unsigned-mul-overflow':        config.Severity.error
 				'mem-struct-reset-map-leak':        config.Severity.error
 				'mem-conditional-map-destroy-leak': config.Severity.error
+				'mem-nonowning-container-leak':     config.Severity.error
 			}
-			v_version: version
-			v_range:   range
+			v_version:            version
+			v_range:              range
 		}
 		findings := check_memory_rules(src_name, src, file, policy)
 		defer {
 			unsafe {
 				policy.rules.free()
+				(&array(&policy.nonowning_containers)).free()
 				for finding in findings {
 					finding.fingerprint.free()
 				}
@@ -1113,4 +1182,223 @@ pub fn (mut pg PointerNilGuardBad) destroy() {
 	}
 	assert reset_count == 2
 	assert cond_count == 4
+}
+
+fn test_nonowning_container_leak_flags_heap_owning_type_args() {
+	run_memory_collections_case('mem-nonowning-container-leak-flags-heap-owning-type-args',
+		'test_nonowning_container_leak_flags_heap_owning_type_args', true)
+}
+
+fn test_nonowning_container_leak_allows_pod_external_and_unconfigured() {
+	run_memory_collections_case('mem-nonowning-container-leak-allows-pod-external-and-unconfigured',
+		'test_nonowning_container_leak_allows_pod_external_and_unconfigured', false)
+}
+
+fn test_nonowning_container_leak_respects_gc_default() {
+	run_memory_collections_case('mem-nonowning-container-leak-respects-gc-default',
+		'test_nonowning_container_leak_respects_gc_default', false)
+}
+
+fn test_nonowning_container_leak_positive_and_negative_cases() {
+	mut scratch := arena.new(chunk_size: 8 * 1024 * 1024)
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	payload := flat.begin_payload_scope()
+	defer { flat.end_payload_scope(payload) }
+	src_owned := 'module demo
+import ext.pkg
+struct Pod {
+	x u32
+	y f64
+}
+struct WithString {
+	label string
+}
+struct WithSlice {
+	data []u8
+}
+struct WithMap {
+	items map[string]int
+}
+struct Transitive {
+	inner WithSlice
+}
+struct WithDestroy {
+	handle voidptr = unsafe { nil }
+}
+fn (mut w WithDestroy) destroy() {}
+struct WithFree {
+	handle voidptr = unsafe { nil }
+}
+fn (w &WithFree) free() {}
+struct Cache[K, V] {}
+struct SlotMap[T] {}
+fn new_cache[K, V]() Cache[K, V] { return Cache[K, V]{} }
+fn new_slot_map[T]() SlotMap[T] { return SlotMap[T]{} }
+struct OtherBox[T] {}
+fn bad() {
+	_ = Cache[string, u32]{}
+	_ = Cache[u32, []u8]{}
+	_ = Cache[u32, map[string]int]{}
+	_ = SlotMap[WithString]{}
+	_ = SlotMap[Transitive]{}
+	_ = SlotMap[WithDestroy]{}
+	_ = SlotMap[WithFree]{}
+	_ = new_cache[u32, WithMap]()
+	_ = new_slot_map[WithString]()
+}
+fn good() {
+	_ = Cache[u32, Pod]{}
+	_ = SlotMap[u32]{}
+	_ = SlotMap[Pod]{}
+	_ = new_cache[u32, u64]()
+	_ = new_slot_map[Pod]()
+	_ = SlotMap[pkg.ExternalOpaque]{}
+	_ = OtherBox[string]{}
+	_ = SlotMap[&WithString]{}
+}
+'
+	mut p := parser.Parser.new(&pref.Preferences{
+		is_fmt:                         true
+		preserve_comptime_conditionals: true
+	})
+	ast := p.parse_text('containers.v', src_owned)
+	assert p.diagnostics.len == 0, '${p.diagnostics}'
+	policy := config.Policy{
+		version:              2
+		gc_none:              true
+		nonowning_containers: ['Cache', 'SlotMap', 'new_cache', 'new_slot_map']
+		rules:                {
+			'mem-nonowning-container-leak': config.Severity.error
+		}
+	}
+	defer {
+		unsafe {
+			policy.rules.free()
+			(&array(&policy.nonowning_containers)).free()
+		}
+	}
+	findings := check_memory_rules('containers.v', src_owned, ast, policy)
+	defer {
+		unsafe {
+			for f in findings {
+				f.fingerprint.free()
+			}
+			findings.free()
+		}
+	}
+	assert findings.len == 9, 'expected 9 findings, got ${findings.len}: ${findings}'
+	for f in findings {
+		assert f.rule_id == 'mem-nonowning-container-leak'
+	}
+
+	// Empty policy list produces zero findings (mechanism/policy separation).
+	empty_pol := config.Policy{
+		version: 2
+		gc_none: true
+		rules:   {
+			'mem-nonowning-container-leak': config.Severity.error
+		}
+	}
+	defer { unsafe { empty_pol.rules.free() } }
+	empty_findings := check_memory_rules('containers.v', src_owned, ast, empty_pol)
+	defer { unsafe { empty_findings.free() } }
+	assert empty_findings.len == 0
+
+	// gc_none = false produces zero findings.
+	gc_pol := config.Policy{
+		version:              2
+		gc_none:              false
+		nonowning_containers: ['Cache', 'SlotMap', 'new_cache', 'new_slot_map']
+		rules:                {
+			'mem-nonowning-container-leak': config.Severity.error
+		}
+	}
+	defer {
+		unsafe {
+			gc_pol.rules.free()
+			(&array(&gc_pol.nonowning_containers)).free()
+		}
+	}
+	gc_findings := check_memory_rules('containers.v', src_owned, ast, gc_pol)
+	defer { unsafe { gc_findings.free() } }
+	assert gc_findings.len == 0
+}
+
+fn test_nonowning_container_leak_cross_module_and_qualified_match() {
+	mut scratch := arena.new(chunk_size: 8 * 1024 * 1024)
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	payload := flat.begin_payload_scope()
+	defer { flat.end_payload_scope(payload) }
+	files := {
+		'pkg/types/types.v': 'module types
+pub struct Owned {
+	name string
+}
+pub struct Pod {
+	id u32
+}
+'
+		'pkg/slot/slot.v':   'module slot
+pub struct SlotMap[T] {}
+pub fn new_slot_map[T]() SlotMap[T] { return SlotMap[T]{} }
+'
+		'pkg/app/app.v':     'module app
+import pkg.types as ty
+import pkg.slot as sm
+fn run() {
+	_ = sm.SlotMap[ty.Owned]{}
+	_ = sm.new_slot_map[ty.Owned]()
+	_ = sm.SlotMap[ty.Pod]{}
+}
+'
+	}
+	defer { unsafe { files.free() } }
+	paths := ['pkg/types/types.v', 'pkg/slot/slot.v', 'pkg/app/app.v']!
+	mut layouts := StructLayouts{}
+	defer { layouts.free() }
+	mut parsed := []&flat.FlatAst{cap: paths.len}
+	defer { unsafe { (&array(&parsed)).free() } }
+	prefs := &pref.Preferences{
+		is_fmt:                         true
+		preserve_comptime_conditionals: true
+	}
+	for path in paths {
+		mut p := parser.Parser.new(prefs)
+		ast := p.parse_text(path, files[path])
+		assert p.diagnostics.len == 0, '${path}: ${p.diagnostics}'
+		parsed << ast
+		layouts.collect(path, ast)
+	}
+	pol := config.Policy{
+		version:              2
+		gc_none:              true
+		nonowning_containers: ['pkg.slot.SlotMap', 'pkg.slot.new_slot_map']
+		rules:                {
+			'mem-nonowning-container-leak': config.Severity.error
+		}
+	}
+	defer {
+		unsafe {
+			pol.rules.free()
+			(&array(&pol.nonowning_containers)).free()
+		}
+	}
+	findings := check_memory_rules_with_layouts('pkg/app/app.v', files['pkg/app/app.v'], parsed[2],
+		pol, &layouts)
+	defer {
+		unsafe {
+			for f in findings {
+				f.fingerprint.free()
+			}
+			findings.free()
+		}
+	}
+	assert findings.len == 2, 'expected 2 cross-module findings, got ${findings.len}'
+	for f in findings {
+		assert f.rule_id == 'mem-nonowning-container-leak'
+	}
 }

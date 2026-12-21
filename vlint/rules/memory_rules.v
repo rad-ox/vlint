@@ -590,21 +590,35 @@ fn expr_uses_ident(expr &MemFlatNode, target string) bool {
 }
 
 fn stmts_free_or_propagate_err(stmts []&MemFlatNode) bool {
+	return stmts_free_or_propagate_err_in(stmts, stmts)
+}
+
+fn stmts_free_or_propagate_err_in(stmts []&MemFlatNode, or_stmts []&MemFlatNode) bool {
 	for stmt in stmts {
 		match stmt.kind {
 			.block {
-				if stmts_free_or_propagate_err(stmt.stmts) {
+				if stmts_free_or_propagate_err_in(stmt.stmts, or_stmts) {
 					return true
 				}
 			}
 			.defer_stmt {
-				if stmts_free_or_propagate_err(stmt.stmts) {
+				if stmts_free_or_propagate_err_in(stmt.stmts, or_stmts) {
 					return true
 				}
 			}
 			.expr_stmt {
 				if expr_frees_or_panics_err(stmt.expr) {
 					return true
+				}
+			}
+			.assign_stmt {
+				if stmt.op == .assign && stmt.lefts.len == stmt.rights.len {
+					for i, lhs in stmt.lefts {
+						if is_outer_err_assign_target(lhs, or_stmts)
+							&& expr_is_err_value_transfer(stmt.rights[i]) {
+							return true
+						}
+					}
 				}
 			}
 			.return_stmt {
@@ -616,6 +630,79 @@ fn stmts_free_or_propagate_err(stmts []&MemFlatNode) bool {
 			}
 			else {}
 		}
+	}
+	return false
+}
+
+fn stmts_contain_node(stmts []&MemFlatNode, target &MemFlatNode) bool {
+	for stmt in stmts {
+		if voidptr(stmt) == voidptr(target) {
+			return true
+		}
+		match stmt.kind {
+			.assign_stmt {
+				for lhs in stmt.lefts {
+					if voidptr(lhs) == voidptr(target) {
+						return true
+					}
+				}
+			}
+			.block, .defer_stmt, .unsafe_expr, .lock_expr {
+				if stmts_contain_node(stmt.stmts, target) {
+					return true
+				}
+			}
+			.if_expr, .match_expr {
+				for b in stmt.branches {
+					if stmts_contain_node(b.stmts, target) {
+						return true
+					}
+				}
+			}
+			.for_in_stmt, .for_c_stmt, .for_stmt {
+				if stmts_contain_node(stmt.stmts, target) {
+					return true
+				}
+			}
+			else {}
+		}
+	}
+	return false
+}
+
+fn is_outer_err_assign_target(raw &MemFlatNode, or_stmts []&MemFlatNode) bool {
+	lhs := unwrap_par_expr(raw)
+	if lhs.is_blank_ident() {
+		return false
+	}
+	if lhs.kind == .selector_expr || lhs.kind == .index_expr {
+		return true
+	}
+	if lhs.kind == .ident {
+		if b := lhs.bound_var() {
+			return !stmts_contain_node(or_stmts, b)
+		}
+		return true
+	}
+	return false
+}
+
+fn expr_is_err_value_transfer(expr &MemFlatNode) bool {
+	match expr.kind {
+		.ident {
+			return expr.name == 'err'
+		}
+		.par_expr, .unsafe_expr, .cast_expr {
+			return expr_is_err_value_transfer(expr.expr)
+		}
+		.struct_init {
+			for f in expr.init_fields {
+				if expr_is_err_value_transfer(f.expr) {
+					return true
+				}
+			}
+		}
+		else {}
 	}
 	return false
 }

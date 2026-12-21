@@ -4,6 +4,13 @@ User-visible changes, newest release first.
 
 ## [Unreleased]
 
+## 0.3.9 — 2026-12-21
+
+- Extend `mem-fixed-array-slice-leak` (`memory_kernels`, `-gc none`, `compiler_bug`, `error`, [vlang/v#35421](https://github.com/vlang/v/issues/35421)) to flag all fixed-size array slices (`arr[..]`, `arr[a..b]`) across bindings, assignments, `return`, struct fields, `for ... in`, and anonymous call arguments, and fix its diagnostic hint to recommend a borrowed view (`.nofree | .nogrow`), explicit copy into `[]T{len: n}`, or passing by value instead of binding and calling `.free()` (which is a no-op because `.is_slice` is set).
+- Add `mem-nonowning-container-leak` (`memory_collections`, `-gc none`, `code_invariant`, `error`) with explicit `[profile].nonowning_containers` policy configuration (including `vlint init` template support and strict `check-config` validation): flags instantiations of configured non-owning generic containers and constructors with heap-owning type arguments (`string`, `[]T`, `map[K]V`, or structs in the lint root directly/transitively containing heap fields or defining `destroy()`/`free()`/`close()`), while staying silent on POD types, unresolvable external types, and empty policy lists.
+- Improve `mem-or-err-leak` precision by accepting direct outer-variable ownership transfers (`failure = err`, `state.err = err`) inside `or {}` blocks while continuing to flag blank discards (`_ = err`), locals declared inside the `or {}` block, and non-transfer expressions (`err.msg()`, `wrap(err)`).
+- Evaluate and defer optional `mem-sumtype-alias-is-hazard`: parser-only `v.flat` ASTs lack full expression typing to distinguish `x` of an aliased sum type from unrelated sum types containing `Base` without false positives, and V 0.5.3 returned `true` for `s is Base` on `type Alias = Base; type Sum = Base | Alias` in our probe.
+
 ## 0.3.8 — 2026-12-21
 
 - Add `ffi-libc-v-free-mismatch` (`ffi`, `code_invariant`, `error`): detects libc-allocated pointers (`C.malloc`, `C.calloc`, `C.realloc`, `C.aligned_alloc`, `C.strdup`, `C.strndup`, `C.realpath(..., nil)`) released via V's `free()`/`builtin.free()` or returned directly as owned V strings via `tos()` instead of `C.free()` + `tos_clone()`.

@@ -22,6 +22,11 @@ struct StructFieldDefaultEntry {
 	val  StructFieldDefault
 }
 
+struct StructTypeRef {
+	target_mod  string
+	target_type string
+}
+
 struct StructLayoutEntry {
 mut:
 	has_direct_fixed_array bool
@@ -29,15 +34,18 @@ mut:
 	has_direct_map         bool
 	map_fields             []StructMapField
 	field_defaults         []StructFieldDefaultEntry
+	has_direct_heap_field  bool
+	heap_deps              []StructTypeRef
 }
 
 // StructLayouts indexes struct value-field edges and mut-receiver types across files.
 // Keys and dependency names are owned strings so the index never borrows parser storage.
 pub struct StructLayouts {
 mut:
-	structs     map[string]StructLayoutEntry
-	mut_methods map[string]bool
-	by_mod_name map[string][]string
+	structs          map[string]StructLayoutEntry
+	mut_methods      map[string]bool
+	teardown_methods map[string]bool
+	by_mod_name      map[string][]string
 }
 
 // free releases owned dependency slices and index maps.
@@ -58,9 +66,15 @@ pub fn (mut sl StructLayouts) free() {
 				fd.name.free()
 			}
 			entry.field_defaults.free()
+			for hd in entry.heap_deps {
+				hd.target_mod.free()
+				hd.target_type.free()
+			}
+			entry.heap_deps.free()
 		}
 		sl.structs.free()
 		sl.mut_methods.free()
+		sl.teardown_methods.free()
 		for _, keys in sl.by_mod_name {
 			for k in keys {
 				k.free()
@@ -173,16 +187,19 @@ fn (mut sl StructLayouts) ensure_struct_entry(key string, has_fixed bool) {
 	mut deps := []string{cap: 4}
 	mut mfs := []StructMapField{cap: 4}
 	mut fds := []StructFieldDefaultEntry{cap: 2}
+	mut hds := []StructTypeRef{cap: 4}
 	unsafe {
 		deps.flags.set(.noslices)
 		mfs.flags.set(.noslices)
 		fds.flags.set(.noslices)
+		hds.flags.set(.noslices)
 	}
 	sl.structs[key] = StructLayoutEntry{
 		has_direct_fixed_array: has_fixed
 		value_deps:             deps
 		map_fields:             mfs
 		field_defaults:         fds
+		heap_deps:              hds
 	}
 }
 
@@ -245,6 +262,35 @@ fn (mut sl StructLayouts) add_field_default(key string, name string, val StructF
 	entry.field_defaults << StructFieldDefaultEntry{
 		name: clone_nonempty_str(name)
 		val:  val
+	}
+	sl.structs[key] = entry
+}
+
+fn (mut sl StructLayouts) mark_direct_heap_field(key string) {
+	if key !in sl.structs {
+		sl.ensure_struct_entry(key, false)
+	}
+	mut entry := sl.structs[key]
+	entry.has_direct_heap_field = true
+	sl.structs[key] = entry
+}
+
+fn (mut sl StructLayouts) add_heap_dep(key string, dep StructTypeRef) {
+	if dep.target_type == '' {
+		return
+	}
+	if key !in sl.structs {
+		sl.ensure_struct_entry(key, false)
+	}
+	mut entry := sl.structs[key]
+	for existing in entry.heap_deps {
+		if existing.target_mod == dep.target_mod && existing.target_type == dep.target_type {
+			return
+		}
+	}
+	entry.heap_deps << StructTypeRef{
+		target_mod:  clone_nonempty_str(dep.target_mod)
+		target_type: clone_nonempty_str(dep.target_type)
 	}
 	sl.structs[key] = entry
 }
@@ -439,11 +485,16 @@ fn (mut sl StructLayouts) collect_node(a &flat.FlatAst, id flat.NodeId, dir stri
 		.fn_decl {
 			if n.children_count > 0 {
 				recv := a.child_node(n, 0)
-				if recv.kind == .param && recv.op == .dot && recv.is_mut {
+				if recv.kind == .param && recv.op == .dot {
 					base := strip_generic_type_base(recv.typ_text())
 					if base != '' {
 						key := struct_layout_key(dir, mod, base)
-						sl.mut_methods[key] = true
+						if recv.is_mut {
+							sl.mut_methods[key] = true
+						}
+						if is_teardown_method_name(scoped_short_name(n.value_text())) {
+							sl.teardown_methods[key] = true
+						}
 						unsafe { key.free() }
 					}
 				}
@@ -481,6 +532,12 @@ fn (mut sl StructLayouts) collect_node(a &flat.FlatAst, id flat.NodeId, dir stri
 				if mf := parse_by_value_map_field(ftyp, fname, imports) {
 					sl.add_struct_map_field(key, mf)
 				}
+				direct_heap, heap_dep := classify_heap_field_type(ftyp, imports)
+				if direct_heap {
+					sl.mark_direct_heap_field(key)
+				} else if heap_dep.target_type != '' {
+					sl.add_heap_dep(key, heap_dep)
+				}
 				if fname != '' {
 					def := classify_flat_field_default(a, f)
 					if def != .zero {
@@ -498,8 +555,14 @@ pub fn (mut sl StructLayouts) merge(other StructLayouts) {
 	for key, _ in other.mut_methods {
 		sl.mut_methods[key] = true
 	}
+	for key, _ in other.teardown_methods {
+		sl.teardown_methods[key] = true
+	}
 	for key, entry in other.structs {
 		sl.ensure_struct_entry(key, entry.has_direct_fixed_array)
+		if entry.has_direct_heap_field {
+			sl.mark_direct_heap_field(key)
+		}
 		for dep in entry.value_deps {
 			sl.add_struct_dep(key, dep)
 		}
@@ -508,6 +571,9 @@ pub fn (mut sl StructLayouts) merge(other StructLayouts) {
 		}
 		for fd in entry.field_defaults {
 			sl.add_field_default(key, fd.name, fd.val)
+		}
+		for hd in entry.heap_deps {
+			sl.add_heap_dep(key, hd)
 		}
 	}
 	for mk, keys in other.by_mod_name {
@@ -603,16 +669,17 @@ fn check_collections_memory_rules(tree &MemFlatTree, mut mc MemoryChecker, layou
 	unsigned_mul_sev := mc.severity('mem-unsigned-mul-overflow')
 	struct_reset_map_sev := mc.gc_none_severity('mem-struct-reset-map-leak')
 	conditional_map_destroy_sev := mc.gc_none_severity('mem-conditional-map-destroy-leak')
+	nonowning_container_sev := mc.gc_none_severity('mem-nonowning-container-leak')
 	if generic_fixed_array_sev == .off && iterator_receiver_sev == .off && narrow_result_sev == .off
 		&& or_discard_sev == .off && vcalloc_sev == .off && unsigned_add_sev == .off
 		&& unsigned_mul_sev == .off && struct_reset_map_sev == .off
-		&& conditional_map_destroy_sev == .off {
+		&& conditional_map_destroy_sev == .off && nonowning_container_sev == .off {
 		return
 	}
 	mut local_layouts := StructLayouts{}
 	defer { local_layouts.free() }
 	need_layouts := generic_fixed_array_sev != .off || struct_reset_map_sev != .off
-		|| conditional_map_destroy_sev != .off
+		|| conditional_map_destroy_sev != .off || nonowning_container_sev != .off
 	effective_layouts := if !need_layouts {
 		layouts
 	} else if isnil(layouts) {
@@ -625,6 +692,9 @@ fn check_collections_memory_rules(tree &MemFlatTree, mut mc MemoryChecker, layou
 	}
 	if generic_fixed_array_sev != .off {
 		check_vl057_generic_fixed_arrays(tree, generic_fixed_array_sev, mut mc, effective_layouts)
+	}
+	if nonowning_container_sev != .off && mc.pol.nonowning_containers.len > 0 {
+		check_nonowning_containers(tree, nonowning_container_sev, mut mc, effective_layouts)
 	}
 	mut narrow_fns := map[string]bool{}
 	defer { unsafe { narrow_fns.free() } }
@@ -2381,4 +2451,303 @@ fn check_conditional_map_destroy_leak_fn(fn_node &MemFlatNode, dir string, mod s
 		mut freed_on_default)
 	check_conditional_map_destroy_stmts(fn_node.stmts, fn_node.receiver.name, entry, map_fields,
 		freed_on_default, mut emitted, false, false, sev, mut mc)
+}
+
+// classify_heap_field_type classifies whether a type string directly owns heap storage
+// (string, []T, map[K]V, optionally wrapped in ? or [N]) or references a value struct
+// that must be checked transitively in StructLayouts.
+fn classify_heap_field_type(raw_type string, imports map[string]string) (bool, StructTypeRef) {
+	mut s := trim_ascii_spaces(raw_type)
+	for {
+		if s == '' {
+			return false, StructTypeRef{}
+		}
+		if s[0] == `?` {
+			s = trim_ascii_spaces(unsafe { s.substr_unsafe(1, s.len) })
+			continue
+		}
+		if s[0] == `&` || s[0] == `*` || s[0] == `!` {
+			return false, StructTypeRef{}
+		}
+		if s.starts_with('[]') || s.starts_with('map[') || s == 'string' {
+			return true, StructTypeRef{}
+		}
+		if s.starts_with('chan ') || s.starts_with('shared ') || s.starts_with('fn ')
+			|| s.starts_with('fn(') {
+			return false, StructTypeRef{}
+		}
+		stripped := strip_fixed_array_prefixes(s)
+		if stripped.len != s.len {
+			s = stripped
+			continue
+		}
+		break
+	}
+	if s == '' || s[0] == `[` {
+		return false, StructTypeRef{}
+	}
+	mut end := 0
+	for end < s.len && s[end] != `[` {
+		if s[end] == ` ` || s[end] == `\t` {
+			return false, StructTypeRef{}
+		}
+		end++
+	}
+	if end == 0 {
+		return false, StructTypeRef{}
+	}
+	base := unsafe { s.substr_unsafe(0, end) }
+	dot := base.last_index_u8(`.`)
+	if dot > 0 && dot + 1 < base.len {
+		alias := unsafe { base.substr_unsafe(0, dot) }
+		tname := unsafe { base.substr_unsafe(dot + 1, base.len) }
+		if alias == 'C' || alias == 'JS' || tname == '' {
+			return false, StructTypeRef{}
+		}
+		imp_path := imports[alias] or { alias }
+		return false, StructTypeRef{
+			target_mod:  imp_path
+			target_type: tname
+		}
+	}
+	if dot >= 0 || is_primitive_value_type_name(base) {
+		return false, StructTypeRef{}
+	}
+	return false, StructTypeRef{
+		target_mod:  ''
+		target_type: base
+	}
+}
+
+fn (sl &StructLayouts) dfs_heap_owning(key string, mut visited map[string]bool) bool {
+	if key == '' || key in visited {
+		return false
+	}
+	visited[key] = true
+	if key in sl.teardown_methods {
+		return true
+	}
+	if key !in sl.structs {
+		return false
+	}
+	entry := sl.structs[key]
+	if entry.has_direct_heap_field {
+		return true
+	}
+	cur_dir, cur_mod := key_split_dir_mod(key)
+	for dep in entry.heap_deps {
+		next_key := sl.resolve_target_struct_key(cur_dir, cur_mod, dep.target_mod, dep.target_type)
+		if next_key != '' {
+			hit := sl.dfs_heap_owning(next_key, mut visited)
+			unsafe { next_key.free() }
+			if hit {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn (sl &StructLayouts) type_arg_is_heap_owning(dir string, mod string, imports map[string]string, raw_type string) bool {
+	direct_heap, dep := classify_heap_field_type(raw_type, imports)
+	if direct_heap {
+		return true
+	}
+	if dep.target_type == '' {
+		return false
+	}
+	target_key := sl.resolve_target_struct_key(dir, mod, dep.target_mod, dep.target_type)
+	if target_key == '' {
+		return false
+	}
+	defer { unsafe { target_key.free() } }
+	mut visited := map[string]bool{}
+	defer { unsafe { visited.free() } }
+	return sl.dfs_heap_owning(target_key, mut visited)
+}
+
+fn matches_qualified_container_entry(imp_slashes string, sym string, entry string) bool {
+	expected_len := imp_slashes.len + 1 + sym.len
+	if entry.len != expected_len || entry[imp_slashes.len] != `.` {
+		return false
+	}
+	for i := 0; i < imp_slashes.len; i++ {
+		eb := entry[i]
+		ib := imp_slashes[i]
+		if eb != ib && !(ib == `/` && eb == `.`) {
+			return false
+		}
+	}
+	for j := 0; j < sym.len; j++ {
+		if entry[imp_slashes.len + 1 + j] != sym[j] {
+			return false
+		}
+	}
+	return true
+}
+
+fn matches_nonowning_container(raw_name string, imports map[string]string, pol config.Policy) bool {
+	if raw_name == '' || pol.nonowning_containers.len == 0 {
+		return false
+	}
+	dot := raw_name.last_index_u8(`.`)
+	if dot < 0 {
+		for entry in pol.nonowning_containers {
+			if entry == raw_name {
+				return true
+			}
+		}
+		return false
+	}
+	if dot == 0 || dot + 1 >= raw_name.len {
+		return false
+	}
+	alias := unsafe { raw_name.substr_unsafe(0, dot) }
+	sym := unsafe { raw_name.substr_unsafe(dot + 1, raw_name.len) }
+	imp_slashes := imports[alias] or { '' }
+	for entry in pol.nonowning_containers {
+		if entry == raw_name {
+			return true
+		}
+		if entry.index_u8(`.`) < 0 {
+			if entry == sym {
+				return true
+			}
+			continue
+		}
+		if imp_slashes != '' && matches_qualified_container_entry(imp_slashes, sym, entry) {
+			return true
+		}
+	}
+	return false
+}
+
+fn split_generic_struct_init(raw string) (string, string) {
+	open := raw.index_u8(`[`)
+	if open <= 0 || raw == '' || raw[raw.len - 1] != `]` || open >= raw.len - 1 {
+		return '', ''
+	}
+	base := trim_ascii_spaces(unsafe { raw.substr_unsafe(0, open) })
+	args := unsafe { raw.substr_unsafe(open + 1, raw.len - 1) }
+	return base, args
+}
+
+fn format_nonowning_container_msg(container string, arg string) string {
+	mut sb := strings.new_builder(160)
+	defer { unsafe { sb.free() } }
+	sb.write_string('non-owning generic container ')
+	sb.write_string(container)
+	sb.write_string(' instantiated with heap-owning type ')
+	sb.write_string(arg)
+	sb.write_string('; elements leak under -gc none because the container does not own or destroy them')
+	return copy_collections_builder(mut sb)
+}
+
+fn emit_nonowning_container_for_args(raw_name string, args_str string, pos MemFlatPos, dir string, mod string, imports map[string]string, layouts &StructLayouts, sev config.Severity, mut mc MemoryChecker) {
+	mut depth := 0
+	mut start := 0
+	for i := 0; i <= args_str.len; i++ {
+		at_end := i == args_str.len
+		if !at_end {
+			ch := args_str[i]
+			if ch == `[` || ch == `(` {
+				depth++
+				continue
+			} else if (ch == `]` || ch == `)`) && depth > 0 {
+				depth--
+				continue
+			} else if ch != `,` || depth != 0 {
+				continue
+			}
+		}
+		arg := trim_ascii_spaces(unsafe { args_str.substr_unsafe(start, i) })
+		start = i + 1
+		if arg != '' && layouts.type_arg_is_heap_owning(dir, mod, imports, arg) {
+			msg := format_nonowning_container_msg(raw_name, arg)
+			mc.emit('mem-nonowning-container-leak', sev, pos.line_nr, pos.col, msg)
+			return
+		}
+	}
+}
+
+fn check_nonowning_container_node(tree &MemFlatTree, id flat.NodeId, dir string, mod string, imports map[string]string, layouts &StructLayouts, sev config.Severity, mut mc MemoryChecker) {
+	if id < 0 {
+		return
+	}
+	a := tree.ast
+	n := a.node(id)
+	if n.kind == .struct_init {
+		raw := n.value_text()
+		base, args_str := split_generic_struct_init(raw)
+		if base != '' && matches_nonowning_container(base, imports, mc.pol) {
+			pos := tree.source_pos(n.pos)
+			emit_nonowning_container_for_args(base, args_str, pos, dir, mod, imports, layouts, sev,
+				mut mc)
+		}
+	} else if n.kind == .call && n.children_count > 0 {
+		callee := a.child_node(n, 0)
+		if callee.kind == .index && callee.children_count >= 2 {
+			target := a.child_node(callee, 0)
+			mut raw_name := ''
+			mut owned_name := false
+			if target.kind == .ident {
+				raw_name = target.value_text()
+			} else if target.kind == .selector && target.children_count > 0 {
+				rcv := a.child_node(target, 0)
+				if rcv.kind == .ident {
+					rcv_name := rcv.value_text()
+					fn_name := target.value_text()
+					mut sb := strings.new_builder(rcv_name.len + 1 + fn_name.len)
+					sb.write_string(rcv_name)
+					sb.write_u8(`.`)
+					sb.write_string(fn_name)
+					raw_name = sb.str()
+					unsafe { sb.free() }
+					owned_name = true
+				}
+			}
+			if raw_name != '' && matches_nonowning_container(raw_name, imports, mc.pol) {
+				children := a.children_of(callee)
+				for i := 1; i < children.len; i++ {
+					tn := a.node(children[i])
+					arg_raw := if tn.typ_text() != '' { tn.typ_text() } else { tn.value_text() }
+					arg := trim_ascii_spaces(arg_raw)
+					if arg != '' && layouts.type_arg_is_heap_owning(dir, mod, imports, arg) {
+						pos := tree.source_pos(n.pos)
+						msg := format_nonowning_container_msg(raw_name, arg)
+						mc.emit('mem-nonowning-container-leak', sev, pos.line_nr, pos.col, msg)
+						break
+					}
+				}
+			}
+			if owned_name {
+				unsafe { raw_name.free() }
+			}
+		}
+	}
+	for cid in a.children_of(n) {
+		check_nonowning_container_node(tree, cid, dir, mod, imports, layouts, sev, mut mc)
+	}
+}
+
+fn check_nonowning_containers(tree &MemFlatTree, sev config.Severity, mut mc MemoryChecker, layouts &StructLayouts) {
+	if isnil(tree.ast) || tree.ast.file_node_ids.len == 0 {
+		return
+	}
+	dir := struct_layout_dir(mc.file_path)
+	mod := struct_layout_module(tree.ast)
+	mut imports := map[string]string{}
+	defer {
+		unsafe {
+			for _, v in imports {
+				v.free()
+			}
+			imports.free()
+		}
+	}
+	collect_file_imports(tree.ast, mut imports)
+	for raw_id in tree.ast.file_node_ids {
+		check_nonowning_container_node(tree, flat.NodeId(raw_id), dir, mod, imports, layouts, sev,
+			mut mc)
+	}
 }

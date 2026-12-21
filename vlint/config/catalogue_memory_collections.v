@@ -56,4 +56,11 @@ const memory_collections_catalogue = [
 			'Unconditionally free/destroy by-value map fields or heap-box optional state behind a nullable pointer so default-initialized instances do not leak.')
 		prepare: PrepareDeps{ struct_layouts: true }
 	},
+	RuleMeta{
+		...describe_rule('mem-nonowning-container-leak', memory_collections_family, 'correctness',
+			'high', true, 'all', 'Instantiating a configured non-owning generic container with a heap-owning type argument leaks elements under -gc none.',
+			'Store POD/non-owning values, wrap elements behind explicit owner lifecycle management, or use an owning container.')
+		prepare: PrepareDeps{ struct_layouts: true }
+		origin:  .code_invariant
+	},
 ]!

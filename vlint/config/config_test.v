@@ -36,9 +36,17 @@ mem-elem-deep-free-uaf = "off"
 '
 	defaults := parse_policy(base) or { panic(err) }
 	assert defaults.owned_string_slice_ctors.len == 0
-	text := base.replace('gc_none = true', 'gc_none = true\nowned_string_slice_ctors = ["demo.read", "produce"]')
+	assert defaults.nonowning_containers.len == 0
+	text := base.replace('gc_none = true', 'gc_none = true\nowned_string_slice_ctors = ["demo.read", "produce"]\nnonowning_containers = ["Cache", "slotmap.SlotMap", "new_slot_map"]')
 	pol := parse_policy(text) or { panic(err) }
 	assert pol.owned_string_slice_ctors == ['demo.read', 'produce']
+	assert pol.nonowning_containers == ['Cache', 'slotmap.SlotMap', 'new_slot_map']
+	assert pol.is_nonowning_container('Cache')
+	assert !pol.is_nonowning_container('Other')
+	bad_text := base.replace('gc_none = true', 'gc_none = true\nnonowning_containers = "Cache"')
+	if _ := parse_policy(bad_text) {
+		assert false, 'nonowning_containers must reject non-array value'
+	}
 	assert pol.effective_severity('mem-push-free-uaf', 'a.v') == .error
 	assert pol.effective_severity('mem-borrowed-slice-uaf', 'a.v') == .warn
 	assert pol.effective_severity('mem-elem-deep-free-uaf', 'a.v') == .off
@@ -509,7 +517,7 @@ fn test_rule_catalogue_and_spans() {
 	scratch.push()
 	defer { scratch.pop() }
 	validate_catalogue() or { panic(err) }
-	assert rule_count() == 81
+	assert rule_count() == 82
 	metas := all_rule_meta()
 	ids := known_rule_ids()
 	assert metas.len == rule_count()
@@ -571,12 +579,14 @@ fn test_rule_catalogue_origin_metadata() {
 	issue_33872 := 'https://github.com/vlang/v/issues/33872'
 	issue_34194 := 'https://github.com/vlang/v/issues/34194'
 	issue_35004 := 'https://github.com/vlang/v/issues/35004'
+	issue_35421 := 'https://github.com/vlang/v/issues/35421'
 	for id in ids {
 		meta := rule_meta(id) or { panic(err) }
-		assert meta.origin == if id in ['mem-loop-defer-hazard', 'mem-posix-stat-leak',
-			'mem-generic-fixed-array-leak', 'mem-narrow-result-leak', 'mem-or-discard-codegen-bug',
-			'mem-spawn-stack-addr-leak', 'mem-struct-ptr-eq-hazard', 'mem-interface-box-leak',
-			'ffi-win-macro-conflict', 'ffi-win-proto-conflict', 'build-prod-lto-perf']! {
+		assert meta.origin == if id in ['mem-fixed-array-slice-leak', 'mem-loop-defer-hazard',
+			'mem-posix-stat-leak', 'mem-generic-fixed-array-leak', 'mem-narrow-result-leak',
+			'mem-or-discard-codegen-bug', 'mem-spawn-stack-addr-leak', 'mem-struct-ptr-eq-hazard',
+			'mem-interface-box-leak', 'ffi-win-macro-conflict', 'ffi-win-proto-conflict',
+			'build-prod-lto-perf']! {
 			RuleOrigin.compiler_bug
 		} else if id in ['mem-io-break-hazard', 'mem-vlib-log-leak']! {
 			RuleOrigin.vlib_bug
@@ -607,6 +617,8 @@ fn test_rule_catalogue_origin_metadata() {
 			issue_34194
 		} else if id == 'mem-spawn-stack-addr-leak' {
 			issue_35004
+		} else if id == 'mem-fixed-array-slice-leak' {
+			issue_35421
 		} else {
 			''
 		}
@@ -620,6 +632,7 @@ fn test_rule_catalogue_origin_metadata() {
 	assert table.contains(issue)
 	assert table.contains(issue_33697)
 	assert table.contains(issue_33698)
+	assert table.contains(issue_35421)
 
 	markdown := format_rules_markdown()
 	defer { unsafe { markdown.free() } }
