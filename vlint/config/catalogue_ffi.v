@@ -40,4 +40,25 @@ const ffi_catalogue = [
 	describe_rule('ffi-libc-v-free-mismatch', ffi_family, 'safety', 'high', false, 'all',
 		'A libc-allocated pointer is released with V free() or returned as an owned V string via tos().',
 		'Release libc allocations with C.free() and clone into a V string via tos_clone() before freeing the C buffer.'),
+	describe_rule('ffi-open-missing-cloexec', ffi_family, 'safety', 'high', false, 'all',
+		'C.open() omits O_CLOEXEC, risking file-descriptor leaks across exec.',
+		'Include C.O_CLOEXEC in the open flags.'),
+	RuleMeta{
+		...describe_rule('ffi-open-missing-nofollow', ffi_family, 'safety', 'medium', false, 'all',
+			'C.open() on a non-literal path omits O_NOFOLLOW, risking symlink traversal.',
+			'Include C.O_NOFOLLOW in the open flags for dynamic paths.')
+		template_severity: .warn
+	},
+	RuleMeta{
+		...describe_rule('ffi-open-creat-hazard', ffi_family, 'safety', 'medium', false, 'all',
+			'C.open() uses O_CREAT without both O_EXCL and O_NOFOLLOW.',
+			'Add C.O_EXCL and C.O_NOFOLLOW when creating files with C.open().')
+		template_severity: .warn
+	},
+	RuleMeta{
+		...describe_rule('ffi-banned-io-hazard', ffi_family, 'safety', 'medium', false, 'all',
+			'A file matching [profile].banned_io_globs calls a banned os file I/O helper (os.read_file, os.read_bytes, os.write_file*).',
+			'Use bounded, safe descriptor-based I/O instead of whole-file os helpers.')
+		template_severity: .warn
+	},
 ]!

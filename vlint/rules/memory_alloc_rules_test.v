@@ -2262,3 +2262,73 @@ fn check(seq &Sequence) string {
 }
 ', 'mem-split-index-alloc', [17, 18, 19])
 }
+
+fn test_mem_into_direct_alloc_flags_allocs_and_allows_clean_writes() {
+	src := 'module demo
+struct Box {
+	data []u8
+}
+struct Counter {
+	n int
+}
+fn (c Counter) clone() Counter {
+	return Counter{ n: c.n }
+}
+fn format_into(mut dst []u8, src []u8, label string, c Counter) {
+	tmp := []u8{len: src.len}
+	_ = tmp
+	zero := []u8{len: 0}
+	_ = zero
+	lit := [1, 2]
+	_ = lit
+	b := Box{ data: src.clone() }
+	_ = b
+	cc := c.clone()
+	_ = cc
+	msg := "tag:\${label}"
+	_ = msg
+	joined := label + "_end"
+	_ = joined
+	trimmed := label.trim_space()
+	_ = trimmed
+}
+fn copy_into(mut dst []u8, src []u8) {
+	for i := 0; i < src.len && i < dst.len; i++ {
+		dst[i] = src[i]
+	}
+}
+fn normal_fn(src []u8) []u8 {
+	return src.clone()
+}
+'
+	prefs := &pref.Preferences{
+		is_fmt:                         true
+		preserve_comptime_conditionals: true
+	}
+	mut p := parser.Parser.new(prefs)
+	ast := p.parse_text('demo/into.v', src)
+	assert p.diagnostics.len == 0, '${p.diagnostics}'
+	pol := config.Policy{
+		version: 2
+		gc_none: false
+		rules:   {
+			'mem-into-direct-alloc': config.Severity.warn
+		}
+	}
+	defer { unsafe { pol.rules.free() } }
+	findings := check_alloc_rules('demo/into.v', src, ast, pol)
+	defer {
+		unsafe {
+			for f in findings {
+				f.fingerprint.free()
+			}
+			findings.free()
+		}
+	}
+	// tmp, lit, Box{data: src.clone()}, msg, joined, trimmed (6)
+	// zero ([]u8{len: 0}) and cc (Counter.clone()) must NOT be flagged.
+	assert findings.len == 6, 'expected 6 mem-into-direct-alloc findings, got ${findings.len}'
+	for f in findings {
+		assert f.rule_id == 'mem-into-direct-alloc'
+	}
+}

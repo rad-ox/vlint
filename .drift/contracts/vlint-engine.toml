@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "vlint-engine"
-intent = "Run V AST and build-file rules fail-closed on unreadable inputs, enforce motivated inline suppressions, apply baseline ratchets, and emit deterministic diagnostics and exit codes."
+intent = "Run V AST and build-file rules fail-closed on unreadable inputs (including loading configured build_files context in --files mode), enforce motivated inline suppressions, apply baseline ratchets, and emit deterministic diagnostics and exit codes."
 
 [use]
 profile = "vlint-cli@1"
@@ -205,6 +205,16 @@ then.exit_code = 2
 then.ok = false
 then.error_code = "VL-E004"
 
+[cases.files-mode-loads-configured-build-files-for-prod-context]
+at = ["unit"]
+when.operation = "lint-files-prod-context"
+when.source = "prod_assert_target.v"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["build-prod-assert-hazard"] }
+then.diagnostic_count = 1
+
 [decisions.baseline-format]
 kind = "choice"
 ask = "Which format should store pinned legacy violations for baseline ratcheting?"
@@ -216,7 +226,7 @@ options.jsonl = { does = "One sorted JSON line per legacy finding for clean git 
 options.toml = { does = "TOML array-of-tables [[finding]] file; readable but noisier diffs on large baselines.", complexity = "1/4", effort_h = 2.0, risk = "1/4", undo = "easy" }
 
 [approval]
-behavior_ref = "dr2b:b72739308a0e"
+behavior_ref = "dr2b:65d9308e4c33"
 assurance_ref = "dr2a:0be6378de4bc"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T12:16:31Z
+at = 2026-12-21T13:26:37Z

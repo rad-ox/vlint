@@ -36,6 +36,28 @@ fn mem_policy(gc_none bool) config.Policy {
 
 fn mem_fixture_src(name string) !string {
 	return match name {
+		'mem-loop-alloc_deferred_free_good.v' {
+			'module demo
+fn probe(items []string) {
+	for item in items {
+		filename := "\${item}.json"
+		defer { unsafe { filename.free() } }
+		_ = filename
+	}
+}
+'
+		}
+		'mem-loop-clone-alloc_append_transfer_good.v' {
+			'module demo
+fn probe(groups []string) []string {
+	mut out := []string{cap: groups.len}
+	for group in groups {
+		out << group.clone()
+	}
+	return out
+}
+'
+		}
 		'mem-to-wide-buf-leak_boundary.v' {
 			'module demo
 struct WideLike {}
@@ -275,6 +297,16 @@ fn test_loop_alloc_allows_index_scan_in_loop() {
 		'test_loop_alloc_allows_index_scan_in_loop', 0)
 }
 
+fn test_loop_alloc_allows_same_block_deferred_free() {
+	run_mem_case('mem-loop-alloc-exempts-same-block-deferred-free-local',
+		'test_loop_alloc_allows_same_block_deferred_free', 0)
+}
+
+fn test_loop_clone_alloc_allows_append_ownership_transfer() {
+	run_mem_case('mem-loop-clone-alloc-exempts-direct-append-ownership-transfer',
+		'test_loop_clone_alloc_allows_append_ownership_transfer', 0)
+}
+
 fn test_loop_alloc_respects_gc_none_false() {
 	run_mem_case('mem-loop-alloc-respects-gc-none-false', 'test_loop_alloc_respects_gc_none_false', 0)
 }
@@ -482,4 +514,79 @@ fn probe() {
 	assert findings.len == 1
 	assert findings[0].rule_id == 'ffi-aligned-alloc-hazard'
 	assert findings[0].severity == .error
+}
+
+fn test_mem_loop_alloc_exempts_same_block_freed_local() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	payload := flat.begin_payload_scope()
+	defer { flat.end_payload_scope(payload) }
+	src := 'module demo
+fn probe(items []string, cond bool) {
+	for item in items {
+		expected_name := "\${item}.json"
+		defer { unsafe { expected_name.free() } }
+		_ = expected_name
+		direct := item.trim_space()
+		unsafe { direct.free() }
+		leaked := "\${item}.bad"
+		_ = leaked
+		_ = "\${item}.tmp"
+		after_exit := "\${item}.late"
+		if cond {
+			continue
+		}
+		unsafe { after_exit.free() }
+		trimmed := item.trim_space()
+		_ = trimmed
+	}
+}
+'
+	pol := config.Policy{
+		version: 2
+		gc_none: true
+		rules:   {
+			'mem-loop-alloc': config.Severity.error
+		}
+	}
+	file := parse_mem_fixture('loop_alloc.v', src)
+	lines := check_memory_rules('loop_alloc.v', src, file, pol).map(it.line)
+	assert lines == [9, 11, 12, 17], 'expected mem-loop-alloc on lines [9, 11, 12, 17], got ${lines}'
+}
+
+fn test_mem_loop_clone_alloc_exempts_direct_append_transfer() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	payload := flat.begin_payload_scope()
+	defer { flat.end_payload_scope(payload) }
+	src := 'module demo
+struct Matrix {
+mut:
+	groups []string
+}
+fn probe(groups []string, mut m Matrix) {
+	mut capped := []string{cap: groups.len}
+	for group in groups {
+		m.groups << group.clone()
+		capped << group.clone()
+		copy := group.clone()
+		_ = copy
+		capped << group.clone().clone()
+	}
+}
+'
+	pol := config.Policy{
+		version: 2
+		gc_none: true
+		rules:   {
+			'mem-loop-clone-alloc': config.Severity.error
+		}
+	}
+	file := parse_mem_fixture('loop_clone.v', src)
+	lines := check_memory_rules('loop_clone.v', src, file, pol).map(it.line)
+	assert lines == [11, 13], 'expected mem-loop-clone-alloc on lines [11, 13], got ${lines}'
 }

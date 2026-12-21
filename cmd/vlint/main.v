@@ -9,6 +9,7 @@ import vlint.engine
 fn C._setmode(int, int) int
 
 $if !windows {
+	// vlint:allow(ffi-c-fn-vlib-conflict): pinned V 0.5.3 C.stat binding matches libc signature for CLI path probe
 	fn C.stat(&char, &C.stat) i32
 	fn C.S_ISREG(u32) bool
 }
@@ -451,6 +452,9 @@ fn check_config(root string, cfg string) int {
 	println('version_gated_rules: ${res.version_gated_rules.len}')
 	println('disabled_rules: ${res.disabled_rules.len}')
 	println('matched_files: ${matched}')
+	if 'ffi-banned-io-hazard' in res.enabled_rules && res.policy.banned_io_globs.len == 0 {
+		eprintln('warning: ffi-banned-io-hazard is enabled with empty [profile].banned_io_globs')
+	}
 	if matched == 0 {
 		eprintln('warning: [paths].include matched 0 files under ${root}')
 		return 1

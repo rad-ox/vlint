@@ -311,7 +311,7 @@ fn tasks_classify_ptr_operand(tree &MemFlatTree, raw &MemFlatNode, local_ifaces 
 	}
 	// Explicit `&x` where x is a struct value.
 	if expr.kind == .prefix_expr && expr.op == .amp {
-		inner_typ := string(tree.memory_expr_type(expr.expr, 12))
+		inner_typ := string(tree.memory_expr_type(expr.right, 12))
 		if inner_typ != '' && !inner_typ.starts_with('&')
 			&& !tasks_is_primitive_or_container_base(inner_typ)
 			&& !tasks_is_known_iface_name(inner_typ, local_ifaces, io_alias) {
@@ -381,10 +381,14 @@ fn check_struct_ptr_eq_node(raw &MemFlatNode, local_ifaces []string, io_alias st
 			check_struct_ptr_eq_node(raw.left, local_ifaces, io_alias, sev, mut mc)
 			check_struct_ptr_eq_node(raw.right, local_ifaces, io_alias, sev, mut mc)
 		}
-		.expr_stmt, .return_stmt, .assert_stmt, .par_expr, .prefix_expr, .postfix_expr,
-		.cast_expr, .as_cast, .dump_expr, .likely, .selector_expr {
+		.expr_stmt, .return_stmt, .assert_stmt, .par_expr, .postfix_expr, .cast_expr, .as_cast,
+		.dump_expr, .likely, .selector_expr {
 			check_struct_ptr_eq_node(raw.expr, local_ifaces, io_alias, sev, mut mc)
 			check_struct_ptr_eq_stmts(raw.exprs, local_ifaces, io_alias, sev, mut mc)
+		}
+		.prefix_expr {
+			check_struct_ptr_eq_node(raw.right, local_ifaces, io_alias, sev, mut mc)
+			check_struct_ptr_eq_stmts(raw.or_block.stmts, local_ifaces, io_alias, sev, mut mc)
 		}
 		.assign_stmt {
 			check_struct_ptr_eq_stmts(raw.lefts, local_ifaces, io_alias, sev, mut mc)
@@ -568,10 +572,14 @@ fn check_iface_box_node(raw &MemFlatNode, local_ifaces []string, io_alias string
 			}
 			check_iface_box_stmts(raw.or_block.stmts, local_ifaces, io_alias, slots, sev, mut mc)
 		}
-		.expr_stmt, .return_stmt, .assert_stmt, .par_expr, .prefix_expr, .postfix_expr,
-		.as_cast, .dump_expr, .likely, .selector_expr {
+		.expr_stmt, .return_stmt, .assert_stmt, .par_expr, .postfix_expr, .as_cast, .dump_expr,
+		.likely, .selector_expr {
 			check_iface_box_node(raw.expr, local_ifaces, io_alias, slots, sev, mut mc)
 			check_iface_box_stmts(raw.exprs, local_ifaces, io_alias, slots, sev, mut mc)
+		}
+		.prefix_expr {
+			check_iface_box_node(raw.right, local_ifaces, io_alias, slots, sev, mut mc)
+			check_iface_box_stmts(raw.or_block.stmts, local_ifaces, io_alias, slots, sev, mut mc)
 		}
 		.assign_stmt {
 			check_iface_box_stmts(raw.lefts, local_ifaces, io_alias, slots, sev, mut mc)
@@ -697,10 +705,14 @@ fn check_io_break_node(raw &MemFlatNode, loop_depth int, io_alias string, sev co
 			check_io_break_node(raw.inc, loop_depth, io_alias, sev, mut mc)
 			check_io_break_stmts(raw.stmts, loop_depth + 1, io_alias, sev, mut mc)
 		}
-		.expr_stmt, .return_stmt, .assert_stmt, .par_expr, .prefix_expr, .postfix_expr,
-		.cast_expr, .as_cast, .dump_expr, .likely, .selector_expr {
+		.expr_stmt, .return_stmt, .assert_stmt, .par_expr, .postfix_expr, .cast_expr, .as_cast,
+		.dump_expr, .likely, .selector_expr {
 			check_io_break_node(raw.expr, loop_depth, io_alias, sev, mut mc)
 			check_io_break_stmts(raw.exprs, loop_depth, io_alias, sev, mut mc)
+		}
+		.prefix_expr {
+			check_io_break_node(raw.right, loop_depth, io_alias, sev, mut mc)
+			check_io_break_stmts(raw.or_block.stmts, loop_depth, io_alias, sev, mut mc)
 		}
 		.assign_stmt {
 			check_io_break_stmts(raw.lefts, loop_depth, io_alias, sev, mut mc)

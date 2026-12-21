@@ -312,8 +312,19 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.mem-narrow-result-leak-flags-negated-prefix-propagate-unwrap]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-narrow-result-leak_prefix_not_bad.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["mem-narrow-result-leak"] }
+then.diagnostic_count = 1
+
 [approval]
-behavior_ref = "dr2b:794384a8120f"
+behavior_ref = "dr2b:5f67fa41b2c6"
 assurance_ref = "dr2a:a63a68346a33"
 by = "Lukasz Radkiewicz"
-at = 2026-12-21T02:15:48Z
+at = 2026-12-21T13:26:37Z

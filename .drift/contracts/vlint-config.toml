@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "vlint-config"
-intent = "Load explicit version 2 vlint.toml policies fail-closed, validate flat semantic rule IDs in flat and category tables, and apply optional [profile].v_version targets and ranges."
+intent = "Load explicit version 2 vlint.toml policies fail-closed, validate flat semantic rule IDs in flat and category tables, and apply optional [profile] fields (v_version targets/ranges, prod mode, banned_io_globs, and builtin vlib_c_symbols)."
 
 [use]
 profile = "vlint-cli@1"
@@ -174,6 +174,24 @@ then.exit_code = 2
 then.ok = false
 then.error_code = "VL-E003"
 
+[cases.profile-prod-and-banned-io-globs-load]
+at = ["unit"]
+when.operation = "load-config"
+when.config = "prod-and-banned-io"
+when.gc_none = true
+then.exit_code = 0
+then.ok = true
+then.error_code = ""
+
+[cases.invalid-profile-prod-or-banned-io-globs-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "load-config"
+when.config = "invalid-prod-or-banned-io"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E003"
+
 [decisions.v-version-policy-default]
 kind = "choice"
 ask = "How should vlint behave when [profile].v_version is omitted from vlint.toml?"
@@ -218,7 +236,7 @@ options.flat-grammar-v2 = { does = "Require version 2 and one unique semantic ID
 options.category-local-ids = { does = "Make rule keys relative to category tables rather than using a single flat rule namespace.", complexity = "3/4", effort_h = 4.0, risk = "3/4", undo = "costly" }
 
 [approval]
-behavior_ref = "dr2b:ce725a55a120"
+behavior_ref = "dr2b:46eda5665ce2"
 assurance_ref = "dr2a:9b65d47a615f"
 by = "Lukasz Radkiewicz"
-at = 2026-12-10T15:50:06Z
+at = 2026-12-21T13:26:37Z

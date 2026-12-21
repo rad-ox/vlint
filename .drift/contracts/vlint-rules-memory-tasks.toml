@@ -220,8 +220,19 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.mem-struct-ptr-eq-hazard-flags-negated-prefix-struct-ptr-eq]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-struct-ptr-eq-hazard_prefix_not_bad.v"
+when.gc_none = false
+when.v_version = "0.5.3"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-struct-ptr-eq-hazard"] }
+then.diagnostic_count = 1
+
 [approval]
-behavior_ref = "dr2b:4fc45ee65a6d"
+behavior_ref = "dr2b:f8f61743d14a"
 assurance_ref = "dr2a:b99eb9ef7b8f"
 by = "Lukasz Radkiewicz"
-at = 2026-12-18T22:57:46Z
+at = 2026-12-21T13:26:37Z

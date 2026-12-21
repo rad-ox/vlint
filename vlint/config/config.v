@@ -190,12 +190,14 @@ pub struct Policy {
 pub:
 	version                  int
 	gc_none                  bool
+	prod                     bool
 	v_version                string
 	v_range                  VersionRange
 	vlib_c_symbols           []string
 	non_owning_string_sinks  []string
 	owned_string_slice_ctors []string
 	nonowning_containers     []string
+	banned_io_globs          []string
 	include                  []string
 	exclude                  []string
 	build_files              []string
@@ -770,8 +772,8 @@ fn strict_policy_key_allowed(key string, section string) bool {
 	return match section {
 		'' { key == 'version' }
 		'profile' {
-			key in ['gc_none', 'v_version', 'vlib_c_symbols', 'owned_string_slice_ctors',
-				'non_owning_string_sinks', 'nonowning_containers']!
+			key in ['gc_none', 'prod', 'v_version', 'vlib_c_symbols', 'owned_string_slice_ctors',
+				'non_owning_string_sinks', 'nonowning_containers', 'banned_io_globs']!
 		}
 		'paths' { key in ['include', 'exclude', 'build_files']! }
 		'baseline' { key == 'path' }
@@ -932,12 +934,14 @@ fn parse_policy_tokens(mut tp TomlParser, strict bool) !Policy {
 	mut has_profile := false
 	mut has_gc_none := false
 	mut gc_none := false
+	mut prod := false
 	mut v_version := ''
 	mut v_range := VersionRange{}
 	mut vlib_c_symbols := []string{}
 	mut non_owning_string_sinks := []string{}
 	mut owned_string_slice_ctors := []string{}
 	mut nonowning_containers := []string{}
+	mut banned_io_globs := []string{}
 	mut has_paths := false
 	mut has_include := false
 	mut include_raw := []string{}
@@ -956,6 +960,7 @@ fn parse_policy_tokens(mut tp TomlParser, strict bool) !Policy {
 			free_toml_strings(non_owning_string_sinks)
 			free_toml_strings(owned_string_slice_ctors)
 			free_toml_strings(nonowning_containers)
+			free_toml_strings(banned_io_globs)
 			free_toml_strings(include_raw)
 			free_toml_strings(exclude)
 			free_toml_strings(build_files)
@@ -1143,6 +1148,19 @@ fn parse_policy_tokens(mut tp TomlParser, strict bool) !Policy {
 					non_owning_string_sinks = val.sarr
 					remove_empty_toml_strings(mut non_owning_string_sinks)
 					moved = true
+				} else if key == 'prod' {
+					if val.kind != 2 {
+						return error('VL-E003: [profile].prod must be a boolean')
+					}
+					prod = val.bval
+				} else if key == 'banned_io_globs' {
+					if val.kind != 4 {
+						return error('VL-E003: [profile].banned_io_globs must be an array')
+					}
+					free_toml_strings(banned_io_globs)
+					banned_io_globs = val.sarr
+					remove_empty_toml_strings(mut banned_io_globs)
+					moved = true
 				} else if key == 'nonowning_containers' {
 					if val.kind != 4 {
 						return error('VL-E003: [profile].nonowning_containers must be an array')
@@ -1278,12 +1296,14 @@ fn parse_policy_tokens(mut tp TomlParser, strict bool) !Policy {
 	return Policy{
 		version:                  int(version)
 		gc_none:                  gc_none
+		prod:                     prod
 		v_version:                v_version
 		v_range:                  v_range
 		vlib_c_symbols:           vlib_c_symbols
 		non_owning_string_sinks:  non_owning_string_sinks
 		owned_string_slice_ctors: owned_string_slice_ctors
 		nonowning_containers:     nonowning_containers
+		banned_io_globs:          banned_io_globs
 		include:                  include_raw
 		exclude:                  exclude
 		build_files:              build_files
@@ -1327,6 +1347,7 @@ enum RuleNeed {
 	storage
 	vlib_shadowing
 	struct_layouts
+	type_aliases
 }
 
 fn (need RuleNeed) matches(meta RuleMeta) bool {
@@ -1337,6 +1358,7 @@ fn (need RuleNeed) matches(meta RuleMeta) bool {
 		.storage { meta.prepare.storage_effects }
 		.vlib_shadowing { meta.prepare.vlib_shadowing }
 		.struct_layouts { meta.prepare.struct_layouts }
+		.type_aliases { meta.prepare.type_aliases }
 	}
 }
 
@@ -1409,6 +1431,16 @@ pub fn (p Policy) any_rule_needs_struct_layouts() bool {
 // any_rule_needs_struct_layouts_for reports whether an effective rule needs struct layout preparation.
 pub fn (p Policy) any_rule_needs_struct_layouts_for(file_path string) bool {
 	return p.any_rule_needs(.struct_layouts, true, file_path)
+}
+
+// any_rule_needs_type_aliases reports whether any policy layer enables type-alias preparation.
+pub fn (p Policy) any_rule_needs_type_aliases() bool {
+	return p.any_rule_needs(.type_aliases, false, '')
+}
+
+// any_rule_needs_type_aliases_for reports whether an effective rule needs type-alias preparation.
+pub fn (p Policy) any_rule_needs_type_aliases_for(file_path string) bool {
+	return p.any_rule_needs(.type_aliases, true, file_path)
 }
 
 pub struct PathExplanation {
@@ -1584,6 +1616,16 @@ pub fn (p Policy) is_non_owning_string_sink(sym string) bool {
 pub fn (p Policy) is_nonowning_container(sym string) bool {
 	for s in p.nonowning_containers {
 		if s == sym {
+			return true
+		}
+	}
+	return false
+}
+
+// is_banned_io_path reports whether rel_path matches any [profile].banned_io_globs pattern.
+pub fn (p Policy) is_banned_io_path(rel_path string) bool {
+	for pat in p.banned_io_globs {
+		if match_glob(pat, rel_path) {
 			return true
 		}
 	}

@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "vlint-rules-build"
-intent = "Detect asymmetric compile-time feature guards across V files (including _d_ and _notd_ suffixes, but allowing compiler-elided void @[if ...] calls) and build hazards (unchecked v vet diagnostics, missing -ffp-contract=off, fast-math conflicts, and implicit LTO in monolithic V production builds)."
+intent = "Detect asymmetric compile-time feature guards across V files (including _d_ and _notd_ suffixes, but allowing compiler-elided void @[if ...] calls), build hazards (unchecked v vet diagnostics, missing -ffp-contract=off, fast-math conflicts, implicit LTO in monolithic V production builds, and production-stripped assert statements), and V 0.5.3 sum-type alias collisions."
 
 [use]
 profile = "vlint-cli@1"
@@ -13,7 +13,7 @@ indirect = "none"
 out = ["RULE_FINDINGS#build"]
 
 [bind]
-code = ["vlint/rules/build_rules.v"]
+code = ["vlint/rules/build_rules.v", "vlint/rules/build_source_rules.v"]
 
 [cases.build-comptime-guard-mismatch-flags-asymmetric-comptime-call]
 at = ["unit"]
@@ -166,8 +166,68 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.build-prod-assert-hazard-flags-non-test-assert-in-prod-build]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "build-prod-assert-hazard_bad"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["build-prod-assert-hazard"] }
+then.diagnostic_count = 1
+
+[cases.build-prod-assert-hazard-ignores-test-files-and-non-prod-builds]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "build-prod-assert-hazard_good"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.build-sum-alias-hazard-flags-colliding-sum-variants-and-is-on-v053]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "build-sum-alias-hazard_bad"
+when.v_version = "0.5.3"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["build-sum-alias-hazard"] }
+then.diagnostic_count = { min = 2 }
+
+[cases.build-sum-alias-hazard-allows-non-colliding-alias-and-match]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "build-sum-alias-hazard_good"
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.build-sum-alias-hazard-excludes-v054]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "build-sum-alias-hazard_bad"
+when.v_version = "0.5.4"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[decisions.build-prod-assert-activation]
+kind = "choice"
+ask = "How should build-prod-assert-hazard determine whether a repository builds with -prod?"
+pick = "profile-or-build-files"
+cases = [
+  "build-prod-assert-hazard-flags-non-test-assert-in-prod-build",
+  "build-prod-assert-hazard-ignores-test-files-and-non-prod-builds",
+]
+evidence = "observed"
+why = "Choose profile-or-build-files because repos with v -prod in Makefile are protected automatically while [profile].prod handles custom build scripts; trade-off is loading build_files as context in --files mode."
+revisit_if = "build_files context loading adds unacceptable latency in --files mode"
+decide_by = "approval"
+options.profile-or-build-files = { does = "Activate when [profile].prod = true or any configured build file invokes v -prod.", complexity = "2/4", effort_h = 2.0, risk = "1/4", undo = "easy" }
+options.profile-flag-only = { does = "Activate only when [profile].prod = true is set explicitly in vlint.toml.", complexity = "1/4", effort_h = 1.0, risk = "2/4", undo = "easy" }
+
 [approval]
-behavior_ref = "dr2b:173abd3f2b1f"
+behavior_ref = "dr2b:7ee917ef78ac"
 assurance_ref = "dr2a:953d6f8a0ca9"
 by = "Lukasz Radkiewicz"
-at = 2026-12-14T15:05:29Z
+at = 2026-12-21T13:26:37Z

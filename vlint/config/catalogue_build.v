@@ -24,4 +24,18 @@ const build_catalogue = [
 	},
 	describe_rule('build-fast-math-fp-conflict', build_family, 'correctness', 'high', false, 'all',
 		'Fast-math build flags can invalidate IEEE-754 finite-value guards.', 'Remove the fast-math flags from strict floating-point code.'),
+	RuleMeta{
+		...describe_rule('build-prod-assert-hazard', build_family, 'correctness', 'high', false,
+			'all', 'Production -prod builds strip assert statements from non-test files.',
+			'Replace runtime invariants with explicit error returns or panic checks in production code.')
+		template_severity: .warn
+	},
+	RuleMeta{
+		...describe_rule('build-sum-alias-hazard', build_family, 'correctness', 'high', false,
+			'0.5.3', 'A sum type declares alias-equivalent variants or an `is` check tests an aliased variant (V 0.5.3 expands `is` across all alias-equivalent variants while `match` uses exact type tags).',
+			'Wrap distinct semantic roles in newtype structs instead of type aliases inside sum types.')
+		exact_version_pin: true
+		prepare:           PrepareDeps{ type_aliases: true }
+		origin:            .compiler_bug
+	},
 ]!

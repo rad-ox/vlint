@@ -10,6 +10,9 @@ import x.json2
 
 fn collections_fixture_src(name string) !string {
 	return match name {
+		'mem-narrow-result-leak_prefix_not_bad.v' {
+			narrow_result_negated_propagate_src
+		}
 		'mem-generic-fixed-array-leak_bad.v' {
 			'module demo
 struct SmallBox[T] {
@@ -1401,4 +1404,57 @@ fn run() {
 	for f in findings {
 		assert f.rule_id == 'mem-nonowning-container-leak'
 	}
+}
+
+const narrow_result_negated_propagate_src = 'module demo
+struct Owner {
+mut:
+	raw &u8 = unsafe { nil }
+}
+fn (mut o Owner) destroy() {}
+fn same_text(a string, b string) !bool {
+	return a == b
+}
+fn run(a string, b string) ! {
+	mut o := Owner{}
+	defer { o.destroy() }
+	if !same_text(a, b)! {
+		return error("mismatch")
+	}
+}
+'
+
+fn test_narrow_result_leak_prefix_expr_negated_propagate() {
+	src := narrow_result_negated_propagate_src
+	prefs := &pref.Preferences{
+		is_fmt:                         true
+		preserve_comptime_conditionals: true
+	}
+	mut p := parser.Parser.new(prefs)
+	ast := p.parse_text('demo/compile.v', src)
+	assert p.diagnostics.len == 0, '${p.diagnostics}'
+	pol := config.Policy{
+		version:   2
+		gc_none:   true
+		v_version: '0.5.3'
+		v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
+		rules:     {
+			'mem-narrow-result-leak': config.Severity.warn
+		}
+	}
+	defer { unsafe { pol.rules.free() } }
+	findings := check_memory_rules('demo/compile.v', src, ast, pol)
+	defer {
+		unsafe {
+			for f in findings {
+				f.fingerprint.free()
+			}
+			findings.free()
+		}
+	}
+	assert findings.len == 1, 'expected 1 finding for !same_text(a, b)!, got ${findings.len}'
+	assert findings[0].rule_id == 'mem-narrow-result-leak'
+	assert findings[0].line == 13
+	run_memory_collections_case('mem-narrow-result-leak-flags-negated-prefix-propagate-unwrap',
+		'test_narrow_result_leak_prefix_expr_negated_propagate', true)
 }

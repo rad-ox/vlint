@@ -10,6 +10,18 @@ vlib_c_symbols = [
 	"GetStdHandle",
 	"CreateFileW",
 	"CloseHandle",
+	"open",
+	"read",
+	"write",
+	"close",
+	"lstat",
+	"stat",
+	"rename",
+	"mkdir",
+	"rmdir",
+	"fcntl",
+	"dup2",
+	"pipe",
 ]
 
 [paths]
@@ -24,13 +36,16 @@ path = ""
 build-comptime-guard-mismatch = "error"
 build-fast-math-fp-conflict = "error"
 build-os-suffix-hazard = "error"
+build-prod-assert-hazard = "warn"
 build-prod-fp-contract-hazard = "error"
 build-prod-lto-perf = "warn"
 build-submodule-vlib-conflict = "error"
+build-sum-alias-hazard = "error"
 build-vet-stdout-unchecked = "error"
 
 [rules.ffi]
 ffi-aligned-alloc-hazard = "error"
+ffi-banned-io-hazard = "warn"
 ffi-c-flag-hazard = "error"
 ffi-c-fn-vlib-conflict = "error"
 ffi-const-align-abi = "error"
@@ -41,6 +56,9 @@ ffi-int-ptr-abi = "error"
 ffi-isa-header-hazard = "error"
 ffi-libc-v-free-mismatch = "error"
 ffi-local-header-hazard = "error"
+ffi-open-creat-hazard = "warn"
+ffi-open-missing-cloexec = "error"
+ffi-open-missing-nofollow = "warn"
 ffi-tos-c-call-hazard = "error"
 ffi-win-macro-conflict = "error"
 ffi-win-proto-conflict = "error"
@@ -65,6 +83,7 @@ mem-fixed-array-slice-leak = "error"
 mem-for-sorted-alloc = "warn"
 mem-generic-fixed-array-leak = "error"
 mem-interface-box-leak = "error"
+mem-into-direct-alloc = "warn"
 mem-io-break-hazard = "warn"
 mem-iterator-receiver-leak = "warn"
 mem-linear-slice-perf = "warn"

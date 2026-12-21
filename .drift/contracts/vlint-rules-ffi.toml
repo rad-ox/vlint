@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "vlint-rules-ffi"
-intent = "Detect unscoped #flag directives, non-NUL-terminated tos views passed to C APIs, vlib C declaration collisions, unguarded float-to-integer casts (including V 0.5.3 uint/i128/u128), pointer-width int/uint ABI hazards, invalid constant alignment arguments, aligned allocation size and allocation/free mismatches, and unscoped ISA headers or TU-wide ISA #flag hazards."
+intent = "Detect unscoped #flag directives, non-NUL-terminated tos views passed to C APIs, vlib C declaration collisions, unguarded float-to-integer casts (including V 0.5.3 uint/i128/u128), pointer-width int/uint and variadic ...voidptr ABI hazards, invalid constant alignment arguments, aligned allocation size and allocation/free mismatches, unscoped ISA headers or TU-wide ISA #flag hazards, and unsafe POSIX C.open/openat/creat flags or policy-banned os file I/O helpers."
 
 [use]
 profile = "vlint-cli@1"
@@ -13,7 +13,9 @@ indirect = "none"
 out = ["RULE_FINDINGS#ffi"]
 
 [bind]
-code = ["vlint/rules/ffi_rules.v", "vlint/rules/memory_pointer_rules.v"]
+code = [
+  "vlint/rules/ffi_rules.v", "vlint/rules/ffi_io_rules.v", "vlint/rules/memory_pointer_rules.v",
+]
 
 [cases.ffi-c-flag-hazard-flags-unscoped-c-flag]
 at = ["unit"]
@@ -187,8 +189,81 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.ffi-int-ptr-abi-flags-variadic-voidptr-c-param]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "ffi-int-ptr-abi_variadic_voidptr_bad.v"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["ffi-int-ptr-abi"] }
+then.diagnostic_count = 2
+
+[cases.ffi-open-missing-cloexec-flags-missing-cloexec-and-allows-dynamic-flags]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "ffi-open-missing-cloexec_boundary.v"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["ffi-open-missing-cloexec"] }
+then.diagnostic_count = 1
+
+[cases.ffi-open-missing-nofollow-flags-dynamic-path-and-allows-literal-path]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "ffi-open-missing-nofollow_boundary.v"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["ffi-open-missing-nofollow"] }
+then.diagnostic_count = 1
+
+[cases.ffi-open-creat-hazard-flags-creat-without-excl-and-allows-creat-excl]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "ffi-open-creat-hazard_boundary.v"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["ffi-open-creat-hazard"] }
+then.diagnostic_count = 1
+
+[cases.ffi-open-rules-recognize-openat-and-qualified-lowercase-flags]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "ffi-open-openat_good.v"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.ffi-banned-io-hazard-flags-os-file-helpers-in-banned-globs]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "ffi-banned-io-hazard_bad.v"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["ffi-banned-io-hazard"] }
+then.diagnostic_count = { min = 2 }
+
+[cases.ffi-banned-io-hazard-allows-unmatched-globs]
+at = ["unit"]
+when.operation = "rule-ffi"
+when.source = "ffi-banned-io-hazard_good.v"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[decisions.ffi-open-unknown-flags]
+kind = "choice"
+ask = "How should C.open()/C.openat() rules treat dynamic or unresolved flag expressions?"
+pick = "skip-unresolved"
+cases = ["ffi-open-missing-cloexec-flags-missing-cloexec-and-allows-dynamic-flags"]
+evidence = "observed"
+why = "Choose skip-unresolved because helpers wrapping C.open(path, flags, mode) pass validated flags via parameters; trade-off is dynamic flag builders are not statically verified."
+revisit_if = "cross-function dataflow tracking becomes available in vlint"
+decide_by = "approval"
+options.skip-unresolved = { does = "Skip missing-flag diagnostics when the flags expression cannot be statically resolved.", complexity = "2/4", effort_h = 2.0, risk = "1/4", undo = "easy" }
+options.flag-unresolved = { does = "Emit a diagnostic whenever C.open() flags are not an inline bitwise OR of constants.", complexity = "1/4", effort_h = 1.0, risk = "3/4", undo = "easy" }
+
 [approval]
-behavior_ref = "dr2b:319816a48b0d"
+behavior_ref = "dr2b:51992bd3e931"
 assurance_ref = "dr2a:758cfd707d32"
 by = "Lukasz Radkiewicz"
-at = 2026-12-20T22:11:18Z
+at = 2026-12-21T13:26:37Z

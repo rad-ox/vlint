@@ -14,7 +14,9 @@ import vlint.rules
 #include <errno.h>
 
 $if !windows && !freestanding && !syscalls {
+	// vlint:allow(ffi-c-fn-vlib-conflict): pinned V 0.5.3 C.stat/C.lstat bindings match libc signature for input_file_type
 	fn C.stat(&char, &C.stat) i32
+	// vlint:allow(ffi-c-fn-vlib-conflict): pinned V 0.5.3 C.stat/C.lstat bindings match libc signature for input_file_type
 	fn C.lstat(&char, &C.stat) i32
 }
 
@@ -382,6 +384,18 @@ fn run_file_inputs(root string, policy_path string, baseline_override string, ta
 		}
 	}
 
+	for bf in pol.build_files {
+		if bf in build_sources {
+			continue
+		}
+		full := os.join_path(root_abs, bf)
+		exists := input_exists(full) or { return unreadable_os_input(full, err) }
+		if exists {
+			txt := read_lint_input(full) or { return unreadable_os_input(full, err) }
+			build_sources[bf] = txt
+		}
+	}
+
 	baseline_jsonl := load_baseline_text(root, pol, baseline_override)
 	return run_on_root_filtered(root_abs, pol, v_sources, build_sources, baseline_jsonl, true,
 		target_set, opts)
@@ -480,9 +494,10 @@ fn run_lint_batch(root string, pol config.Policy, v_sources map[string]string, b
 		}
 		unsafe { bad_allows.free() }
 	}
+	prod_mode := pol.prod || rules.build_sources_use_prod(build_sources)
 	parse_start := raw_findings.len
-	lint_v_files(root, v_paths, v_sources, prefs, pol, filter_targets, target_set, opts.max_jobs,
-		mut raw_findings)
+	lint_v_files(root, v_paths, v_sources, prefs, pol, prod_mode, filter_targets, target_set,
+		opts.max_jobs, mut raw_findings)
 	mut parse_failed_files := map[string]bool{}
 	if opts.check_suppressions {
 		for i := parse_start; i < raw_findings.len; i++ {
@@ -525,6 +540,7 @@ mut:
 	float_guards   map[string]bool
 	guarded        rules.ComptimeDecls
 	struct_layouts rules.StructLayouts
+	type_aliases   rules.TypeAliases
 	storage        rules.StorageProgram
 	scope          arena.Arena
 	summaries      arena.Arena
@@ -612,14 +628,16 @@ fn compare_lint_weight(a &LintWeight, b &LintWeight) int {
 	return compare_strings(a.key, b.key)
 }
 
-fn lint_v_files(root string, paths []string, sources map[string]string, prefs &pref.Preferences, pol config.Policy, filter_targets bool, target_set map[string]bool, max_jobs int, mut out []config.Finding) {
+fn lint_v_files(root string, paths []string, sources map[string]string, prefs &pref.Preferences, pol config.Policy, prod_mode bool, filter_targets bool, target_set map[string]bool, max_jobs int, mut out []config.Finding) {
 	prepared := rules.needs_cross_file_prepare(pol)
 	mut lint_paths := []string{cap: paths.len}
 	mut prove_storage := false
 	mut prove_comptime := false
 	mut prove_struct_layouts := false
+	mut prove_type_aliases := false
 	check_comptime := rules.needs_comptime_prepare(pol)
 	check_struct_layouts := rules.needs_struct_layouts_prepare(pol)
+	check_type_aliases := rules.needs_type_aliases_prepare(pol)
 	mut cache_bytes := i64(0)
 	for path in paths {
 		if filter_targets && path !in target_set {
@@ -636,6 +654,10 @@ fn lint_v_files(root string, paths []string, sources map[string]string, prefs &p
 			&& rules.needs_struct_layouts_prepare_for(pol, path) {
 			prove_struct_layouts = true
 		}
+		if check_type_aliases && !prove_type_aliases
+			&& rules.needs_type_aliases_prepare_for(pol, path) {
+			prove_type_aliases = true
+		}
 		cache_bytes += sources[path].len
 	}
 	if lint_paths.len == 0 {
@@ -651,12 +673,13 @@ fn lint_v_files(root string, paths []string, sources map[string]string, prefs &p
 	}
 	if prepared {
 		prepare_shards(mut shards, root, sources, prefs, prove_storage, prove_comptime,
-			prove_struct_layouts, filter_targets, target_set, cache_targets)
+			prove_struct_layouts, prove_type_aliases, filter_targets, target_set, cache_targets)
 	}
 
 	mut float_guards := map[string]bool{}
 	mut guarded := rules.ComptimeDecls{}
 	mut struct_layouts := rules.StructLayouts{}
+	mut type_aliases := rules.TypeAliases{}
 	shadowed_vlib := if pol.any_rule_needs_vlib_shadowing() {
 		rules.collect_shadowed_vlib_dirs(root)
 	} else {
@@ -665,6 +688,7 @@ fn lint_v_files(root string, paths []string, sources map[string]string, prefs &p
 	defer {
 		guarded.free()
 		struct_layouts.free()
+		type_aliases.free()
 		unsafe { shadowed_vlib.free() }
 	}
 	for shard in shards {
@@ -675,14 +699,25 @@ fn lint_v_files(root string, paths []string, sources map[string]string, prefs &p
 		if prove_struct_layouts {
 			struct_layouts.merge(shard.struct_layouts)
 		}
+		if prove_type_aliases {
+			type_aliases.merge(shard.type_aliases)
+		}
 		for f in shard.parse_errors {
 			out << retain_finding(shard.scope, f)
 		}
+	}
+	if prove_type_aliases {
+		type_aliases.finalize()
 	}
 	layouts_ptr := if prove_struct_layouts {
 		&struct_layouts
 	} else {
 		&rules.StructLayouts(unsafe { nil })
+	}
+	aliases_ptr := if prove_type_aliases {
+		&type_aliases
+	} else {
+		&rules.TypeAliases(unsafe { nil })
 	}
 	if split {
 		// Replay storage proofs in their original path order, with exactly one
@@ -699,19 +734,19 @@ fn lint_v_files(root string, paths []string, sources map[string]string, prefs &p
 		}
 		merged.valid_paths.sort()
 		merged.storage.order_prepared()
-		lint_shard(mut merged, root, sources, prefs, pol, true, float_guards, guarded,
-			layouts_ptr, shadowed_vlib, mut out)
+		lint_shard(mut merged, root, sources, prefs, pol, prod_mode, true, float_guards, guarded,
+			layouts_ptr, aliases_ptr, shadowed_vlib, mut out)
 		return
 	}
 	if shards.len == 1 {
 		mut shard := shards[0]
-		lint_shard(mut shard, root, sources, prefs, pol, prepared, float_guards, guarded,
-			layouts_ptr, shadowed_vlib, mut out)
+		lint_shard(mut shard, root, sources, prefs, pol, prod_mode, prepared, float_guards,
+			guarded, layouts_ptr, aliases_ptr, shadowed_vlib, mut out)
 	} else {
 		mut threads := []thread []config.Finding{cap: shards.len}
 		for mut shard in shards {
-			threads << spawn shard.lint(root, sources, prefs, pol, prepared, float_guards,
-				guarded, layouts_ptr, shadowed_vlib)
+			threads << spawn shard.lint(root, sources, prefs, pol, prod_mode, prepared,
+				float_guards, guarded, layouts_ptr, aliases_ptr, shadowed_vlib)
 		}
 		for i, t in threads {
 			for f in t.wait() {
@@ -721,24 +756,24 @@ fn lint_v_files(root string, paths []string, sources map[string]string, prefs &p
 	}
 }
 
-fn lint_shard(mut shard LintShard, root string, sources map[string]string, prefs &pref.Preferences, pol config.Policy, prepared bool, float_guards map[string]bool, guarded rules.ComptimeDecls, layouts &rules.StructLayouts, shadowed_vlib map[string]bool, mut out []config.Finding) {
-	for f in shard.lint(root, sources, prefs, pol, prepared, float_guards, guarded, layouts,
-		shadowed_vlib) {
+fn lint_shard(mut shard LintShard, root string, sources map[string]string, prefs &pref.Preferences, pol config.Policy, prod_mode bool, prepared bool, float_guards map[string]bool, guarded rules.ComptimeDecls, layouts &rules.StructLayouts, aliases &rules.TypeAliases, shadowed_vlib map[string]bool, mut out []config.Finding) {
+	for f in shard.lint(root, sources, prefs, pol, prod_mode, prepared, float_guards, guarded,
+		layouts, aliases, shadowed_vlib) {
 		out << retain_finding(shard.scope, f)
 	}
 }
 
-fn prepare_shards(mut shards []&LintShard, root string, sources map[string]string, prefs &pref.Preferences, prove_storage bool, prove_comptime bool, prove_struct_layouts bool, filter_targets bool, target_set map[string]bool, cache_targets bool) {
+fn prepare_shards(mut shards []&LintShard, root string, sources map[string]string, prefs &pref.Preferences, prove_storage bool, prove_comptime bool, prove_struct_layouts bool, prove_type_aliases bool, filter_targets bool, target_set map[string]bool, cache_targets bool) {
 	if shards.len == 1 {
 		mut shard := shards[0]
 		shard.prepare(root, sources, prefs, prove_storage, prove_comptime, prove_struct_layouts,
-			filter_targets, target_set, cache_targets)
+			prove_type_aliases, filter_targets, target_set, cache_targets)
 		return
 	}
 	mut threads := []thread{cap: shards.len}
 	for mut shard in shards {
 		threads << spawn shard.prepare(root, sources, prefs, prove_storage, prove_comptime,
-			prove_struct_layouts, filter_targets, target_set, cache_targets)
+			prove_struct_layouts, prove_type_aliases, filter_targets, target_set, cache_targets)
 	}
 	threads.wait()
 }
@@ -786,7 +821,7 @@ fn parse_lint_source(mut p parser.Parser, root string, path string, src string) 
 	return p.parse_text(if root == '' { path } else { os.join_path(root, path) }, src)
 }
 
-fn (mut shard LintShard) prepare(root string, v_sources map[string]string, prefs &pref.Preferences, prove_storage bool, prove_comptime bool, prove_struct_layouts bool, filter_targets bool, target_set map[string]bool, cache_targets bool) {
+fn (mut shard LintShard) prepare(root string, v_sources map[string]string, prefs &pref.Preferences, prove_storage bool, prove_comptime bool, prove_struct_layouts bool, prove_type_aliases bool, filter_targets bool, target_set map[string]bool, cache_targets bool) {
 	shard.scope.push()
 	defer { shard.scope.pop() }
 	mut scratch := arena.new(chunk_size: 16 * 1024 * 1024)
@@ -829,6 +864,9 @@ fn (mut shard LintShard) prepare(root string, v_sources map[string]string, prefs
 		if prove_struct_layouts {
 			shard.struct_layouts.collect(path, a)
 		}
+		if prove_type_aliases {
+			shard.type_aliases.collect(path, src, a)
+		}
 		if prove_storage {
 			shard.storage.index_declarations(path, shard.summaries, decls)
 			scratch.push()
@@ -847,7 +885,7 @@ fn (mut shard LintShard) prepare(root string, v_sources map[string]string, prefs
 	}
 }
 
-fn (mut shard LintShard) lint(root string, v_sources map[string]string, prefs &pref.Preferences, pol config.Policy, prepared bool, float_guards map[string]bool, guarded rules.ComptimeDecls, layouts &rules.StructLayouts, shadowed_vlib map[string]bool) []config.Finding {
+fn (mut shard LintShard) lint(root string, v_sources map[string]string, prefs &pref.Preferences, pol config.Policy, prod_mode bool, prepared bool, float_guards map[string]bool, guarded rules.ComptimeDecls, layouts &rules.StructLayouts, aliases &rules.TypeAliases, shadowed_vlib map[string]bool) []config.Finding {
 	shard.scope.push()
 	defer { shard.scope.pop() }
 	mut scratch := arena.new(chunk_size: 16 * 1024 * 1024)
@@ -888,9 +926,11 @@ fn (mut shard LintShard) lint(root string, v_sources map[string]string, prefs &p
 		sym := rules.check_file_comptime(rules.ParsedUnit{path, src, a}, pol, guarded)
 		shd := rules.check_vlib_shadowing_with_dirs(path, src, a, pol, shadowed_vlib)
 		plt := rules.check_os_suffix_with_sources(path, src, v_sources, pol)
+		pas := rules.check_prod_asserts(path, src, a, pol, prod_mode)
+		sal := rules.check_sum_type_aliases(path, src, a, pol, aliases)
 		flat.end_payload_scope(payload)
 		scratch.pop()
-		for findings in [memory, ffi, hdr, sym, shd, plt] {
+		for findings in [memory, ffi, hdr, sym, shd, plt, pas, sal] {
 			for f in findings {
 				owned := retain_finding(scratch, f)
 				out << if isnil(cached.scope) { owned } else { retain_finding(cached.scope, owned) }

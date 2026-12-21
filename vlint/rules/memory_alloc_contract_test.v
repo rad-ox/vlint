@@ -10,6 +10,32 @@ import x.json2
 
 fn mem_alloc_drift_fixture(name string) !string {
 	return match name {
+		'mem-into-direct-alloc_bad.v' {
+			'module demo
+fn format_into(src []u8, label string) {
+	_ = []u8{len: src.len}
+	_ = src.clone()
+	_ = "tag:\${label}"
+}
+'
+		}
+		'mem-into-direct-alloc_good.v' {
+			'module demo
+struct Counter {
+	n int
+}
+fn (c Counter) clone() Counter {
+	return Counter{ n: c.n }
+}
+fn copy_into(mut dst []u8, src []u8, c Counter) {
+	_ = []u8{len: 0}
+	_ = c.clone()
+	for i := 0; i < src.len && i < dst.len; i++ {
+		dst[i] = src[i]
+	}
+}
+'
+		}
 		'mem-loop-defer-hazard_nocapture_loop.v' {
 			'module demo
 fn work() {
@@ -252,6 +278,7 @@ fn mem_alloc_drift_run(case_id string, test_name string, check_contains bool) {
 			'mem-range-clone-leak':       config.Severity.error
 			'mem-map-key-clone-leak':     config.Severity.error
 			'mem-loop-runes-alloc':       config.Severity.error
+			'mem-into-direct-alloc':      config.Severity.warn
 		}
 		defer { unsafe { rule_map.free() } }
 		if src_name == 'arena_noop_leaks_good.v' {
@@ -306,6 +333,16 @@ fn mem_alloc_drift_run(case_id string, test_name string, check_contains bool) {
 fn test_mem_alloc_drift_defer_fn_in_loop_on_legacy_v() {
 	mem_alloc_drift_run('mem-loop-defer-hazard-flags-defer-fn-in-loop-on-legacy-v',
 		'test_mem_alloc_drift_defer_fn_in_loop_on_legacy_v', true)
+}
+
+fn test_mem_alloc_drift_into_direct_alloc_flags_heap_allocations() {
+	mem_alloc_drift_run('mem-into-direct-alloc-flags-direct-heap-allocations-in-into-fn',
+		'test_mem_alloc_drift_into_direct_alloc_flags_heap_allocations', true)
+}
+
+fn test_mem_alloc_drift_into_direct_alloc_allows_zero_len_and_custom_clone() {
+	mem_alloc_drift_run('mem-into-direct-alloc-allows-zero-len-and-non-allocating-custom-clone',
+		'test_mem_alloc_drift_into_direct_alloc_allows_zero_len_and_custom_clone', false)
 }
 
 fn test_mem_alloc_drift_nocapture_defer_fn_on_v053() {

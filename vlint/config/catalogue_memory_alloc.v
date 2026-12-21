@@ -107,4 +107,10 @@ const memory_alloc_catalogue = [
 			'A loop allocates rune slices without releasing them.', 'Iterate without materializing runes, or hoist and free the slice.')
 		template_severity: .warn
 	},
+	RuleMeta{
+		...describe_rule('mem-into-direct-alloc', memory_alloc_family, 'performance', 'medium', false, 'all',
+			'A *_into function performs a direct heap allocation (slice init, .clone(), string concat/interpolation, or allocating method).',
+			'Write directly into the caller-supplied buffer without allocating.')
+		template_severity: .warn
+	},
 ]!

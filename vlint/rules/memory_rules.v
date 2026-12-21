@@ -132,6 +132,10 @@ fn (mut mc MemoryChecker) walk_stmts_value(stmts []&MemFlatNode, value_tail bool
 			mc.walk_stmts_value(stmt.stmts, true)
 			continue
 		}
+		if stmt.kind == .assign_stmt {
+			mc.walk_assign_stmt(stmt, stmts[i + 1..])
+			continue
+		}
 		mc.walk_stmt(stmt)
 	}
 	mc.in_cold_exit = prev_cold
@@ -177,39 +181,7 @@ fn (mut mc MemoryChecker) walk_stmt(stmt &MemFlatNode) {
 			unsafe { saved.free() }
 		}
 		.assign_stmt {
-			if stmt.op == .decl_assign {
-				if stmt.lefts.len == stmt.rights.len {
-					for i, lhs in stmt.lefts {
-						if lhs.kind == .ident {
-							rhs := stmt.rights[i]
-							if rhs.kind == .array_init && !rhs.has_cap && !rhs.has_len && !rhs.is_fixed
-								&& rhs.exprs.len == 0 {
-								mc.no_cap_decl_depth[lhs.name] = mc.loop_depth
-							} else {
-								mc.no_cap_decl_depth.delete(lhs.name)
-							}
-						}
-					}
-				} else {
-					for lhs in stmt.lefts {
-						if lhs.kind == .ident {
-							mc.no_cap_decl_depth.delete(lhs.name)
-						}
-					}
-				}
-			} else if stmt.lefts.len == stmt.rights.len {
-				for i, lhs in stmt.lefts {
-					if lhs.kind == .ident {
-						rhs := stmt.rights[i]
-						if rhs.kind == .array_init && (rhs.has_cap || rhs.has_len) {
-							mc.no_cap_decl_depth.delete(lhs.name)
-						}
-					}
-				}
-			}
-			for rhs in stmt.rights {
-				mc.walk_expr(rhs)
-			}
+			mc.walk_assign_stmt(stmt, []&MemFlatNode{})
 		}
 		.for_in_stmt {
 			mc.walk_expr(stmt.cond)
@@ -288,8 +260,127 @@ fn (mut mc MemoryChecker) walk_stmt(stmt &MemFlatNode) {
 	}
 }
 
+fn stmt_frees_local(stmt &MemFlatNode, name string) bool {
+	match stmt.kind {
+		.defer_stmt, .block {
+			for s in stmt.stmts {
+				if stmt_frees_local(s, name) {
+					return true
+				}
+			}
+		}
+		.expr_stmt {
+			ex := stmt.expr
+			if !isnil(ex) && ex.kind == .call_expr && ex.is_method && ex.name == 'free'
+				&& ex.args.len == 0 && !isnil(ex.left) && ex.left.kind == .ident
+				&& ex.left.name == name {
+				return true
+			}
+		}
+		else {}
+	}
+	return false
+}
+
+fn stmt_may_exit_block(stmt &MemFlatNode) bool {
+	match stmt.kind {
+		.return_stmt, .branch_stmt {
+			return true
+		}
+		.block {
+			for s in stmt.stmts {
+				if stmt_may_exit_block(s) {
+					return true
+				}
+			}
+		}
+		.expr_stmt {
+			if !isnil(stmt.expr) && stmt.expr.kind in [.if_expr, .match_expr] {
+				return expr_may_exit_block(stmt.expr)
+			}
+			if !isnil(stmt.expr) && stmt.expr.kind == .call_expr && !stmt.expr.is_method
+				&& stmt.expr.name in ['panic', 'exit'] {
+				return true
+			}
+		}
+		else {}
+	}
+	return false
+}
+
+fn expr_may_exit_block(expr &MemFlatNode) bool {
+	for br in expr.branches {
+		for s in br.stmts {
+			if stmt_may_exit_block(s) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn block_frees_local(rest []&MemFlatNode, name string) bool {
+	if name == '' || name == '_' {
+		return false
+	}
+	for s in rest {
+		if stmt_frees_local(s, name) {
+			return true
+		}
+		if stmt_may_exit_block(s) {
+			return false
+		}
+	}
+	return false
+}
+
+fn (mut mc MemoryChecker) walk_assign_stmt(stmt &MemFlatNode, rest []&MemFlatNode) {
+	if stmt.op == .decl_assign {
+		if stmt.lefts.len == stmt.rights.len {
+			for i, lhs in stmt.lefts {
+				if lhs.kind == .ident {
+					rhs := stmt.rights[i]
+					if rhs.kind == .array_init && !rhs.has_cap && !rhs.has_len && !rhs.is_fixed
+						&& rhs.exprs.len == 0 {
+						mc.no_cap_decl_depth[lhs.name] = mc.loop_depth
+					} else {
+						mc.no_cap_decl_depth.delete(lhs.name)
+					}
+				}
+			}
+		} else {
+			for lhs in stmt.lefts {
+				if lhs.kind == .ident {
+					mc.no_cap_decl_depth.delete(lhs.name)
+				}
+			}
+		}
+	} else if stmt.lefts.len == stmt.rights.len {
+		for i, lhs in stmt.lefts {
+			if lhs.kind == .ident {
+				rhs := stmt.rights[i]
+				if rhs.kind == .array_init && (rhs.has_cap || rhs.has_len) {
+					mc.no_cap_decl_depth.delete(lhs.name)
+				}
+			}
+		}
+	}
+	if mc.loop_depth > 0 && !mc.in_cold_exit && stmt.op == .decl_assign
+		&& stmt.lefts.len == stmt.rights.len {
+		for i, rhs in stmt.rights {
+			lhs := stmt.lefts[i]
+			alloc_exempt := lhs.kind == .ident && block_frees_local(rest, lhs.name)
+			mc.walk_expr_with_exemptions(rhs, false, alloc_exempt, false)
+		}
+		return
+	}
+	for rhs in stmt.rights {
+		mc.walk_expr(rhs)
+	}
+}
+
 fn (mut mc MemoryChecker) walk_expr(expr &MemFlatNode) {
-	mc.walk_expr_with_trim_exemption(expr, false)
+	mc.walk_expr_with_exemptions(expr, false, false, false)
 }
 
 fn (mut mc MemoryChecker) walk_control_expr(expr &MemFlatNode, value_tail bool) {
@@ -306,10 +397,10 @@ fn (mut mc MemoryChecker) walk_control_expr(expr &MemFlatNode, value_tail bool) 
 	}
 }
 
-fn (mut mc MemoryChecker) walk_expr_with_trim_exemption(expr &MemFlatNode, trim_exempt bool) {
+fn (mut mc MemoryChecker) walk_expr_with_exemptions(expr &MemFlatNode, trim_exempt bool, alloc_exempt bool, clone_exempt bool) {
 	match expr.kind {
 		.string_inter_literal {
-			if mc.loop_depth > 0 && !mc.in_cold_exit {
+			if mc.loop_depth > 0 && !mc.in_cold_exit && !alloc_exempt {
 				mc.emit('mem-loop-alloc', mc.gc_none_severity('mem-loop-alloc'), expr.pos.line_nr,
 					expr.pos.col,
 					'string interpolation allocates inside loop under -gc none')
@@ -325,13 +416,13 @@ fn (mut mc MemoryChecker) walk_expr_with_trim_exemption(expr &MemFlatNode, trim_
 				mc.walk_expr(arg.expr)
 			}
 			if mc.loop_depth > 0 && !mc.in_cold_exit && expr.is_method && !trim_exempt
-				&& is_allocating_loop_method(expr.name) {
+				&& !alloc_exempt && is_allocating_loop_method(expr.name) {
 				mc.emit('mem-loop-alloc', mc.gc_none_severity('mem-loop-alloc'), expr.pos.line_nr,
 					expr.pos.col,
 					'allocating method call inside loop under -gc none')
 			}
 			if mc.loop_depth > 0 && mc.guard_depth == 0 && expr.is_method
-				&& expr.name == 'clone' {
+				&& expr.name == 'clone' && !clone_exempt {
 				mc.emit('mem-loop-clone-alloc', mc.severity('mem-loop-clone-alloc'), expr.pos.line_nr,
 					expr.pos.col,
 					'unconditional .clone() inside loop; guard or hoist before cloning')
@@ -358,12 +449,19 @@ fn (mut mc MemoryChecker) walk_expr_with_trim_exemption(expr &MemFlatNode, trim_
 				if fused := mc.tree.fused_literal_comparison_call(expr, 'trim_space') {
 					left := unwrap_par_expr(expr.left)
 					right := unwrap_par_expr(expr.right)
-					mc.walk_expr_with_trim_exemption(left, left == fused)
-					mc.walk_expr_with_trim_exemption(right, right == fused)
+					mc.walk_expr_with_exemptions(left, left == fused, false, false)
+					mc.walk_expr_with_exemptions(right, right == fused, false, false)
 					return
 				}
 			}
 			mc.walk_expr(expr.left)
+			if mc.loop_depth > 0 && expr.op == .left_shift {
+				rhs := unwrap_par_expr(expr.right)
+				if rhs.kind == .call_expr && rhs.is_method && rhs.name == 'clone' {
+					mc.walk_expr_with_exemptions(rhs, false, false, true)
+					return
+				}
+			}
 			mc.walk_expr(expr.right)
 		}
 		.if_expr, .match_expr {

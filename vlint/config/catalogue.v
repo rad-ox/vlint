@@ -27,6 +27,7 @@ pub:
 	storage_effects bool
 	vlib_shadowing  bool
 	struct_layouts  bool
+	type_aliases    bool
 }
 
 pub struct RuleMeta {
@@ -51,7 +52,7 @@ pub:
 }
 
 pub const rule_defect_suffixes = ['leak', 'alloc', 'uaf', 'oob', 'overflow', 'perf', 'bug', 'hazard',
-	'unchecked', 'abi', 'conflict', 'mismatch']!
+	'unchecked', 'abi', 'conflict', 'mismatch', 'cloexec', 'nofollow']!
 
 const rule_categories = ['build', 'ffi', 'memory']!
 
@@ -396,6 +397,7 @@ pub fn policy_template(name string) !string {
 	out.write_string('v_version = "')
 	out.write_string(pinned_v_version)
 	out.writeln('"')
+	out.writeln('vlib_c_symbols = ["open", "read", "write", "close", "lstat", "stat", "rename", "mkdir", "rmdir", "fcntl", "dup2", "pipe"]')
 	if gc_none {
 		out.writeln('nonowning_containers = []')
 	}

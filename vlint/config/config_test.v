@@ -43,6 +43,12 @@ mem-elem-deep-free-uaf = "off"
 	assert pol.nonowning_containers == ['Cache', 'slotmap.SlotMap', 'new_slot_map']
 	assert pol.is_nonowning_container('Cache')
 	assert !pol.is_nonowning_container('Other')
+	prod_text := base.replace('gc_none = true', 'gc_none = true\nprod = true\nbanned_io_globs = ["kernel/**", "distill/*.v"]')
+	prod_pol := parse_policy(prod_text) or { panic(err) }
+	assert prod_pol.prod
+	assert prod_pol.is_banned_io_path('kernel/a/b.v')
+	assert prod_pol.is_banned_io_path('distill/io.v')
+	assert !prod_pol.is_banned_io_path('tools/io.v')
 	bad_text := base.replace('gc_none = true', 'gc_none = true\nnonowning_containers = "Cache"')
 	if _ := parse_policy(bad_text) {
 		assert false, 'nonowning_containers must reject non-array value'
@@ -312,6 +318,43 @@ fn target_fixture(text string, version string) string {
 	return text.replace('gc_none = true', 'gc_none = true\nv_version = "${version}"')
 }
 
+fn test_policy_prod_and_banned_io_contract() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	res := drift_v.run_drift_case(drift_v.RunOptions{
+		contract: 'vlint-config'
+		test:     'vlint.config.config_test#test_policy_prod_and_banned_io_contract'
+		cases:    ['profile-prod-and-banned-io-globs-load',
+			'invalid-profile-prod-or-banned-io-globs-fails-closed']
+		level:    'unit'
+	}, fn (mut ctx drift_v.DriftContext) ! {
+		valid := 'profile-prod-and-banned-io-globs-load'
+		assert ctx.when_str(valid, 'operation')! == 'load-config'
+		assert ctx.when_str(valid, 'config')! == 'prod-and-banned-io'
+		gc_none := ctx.when_any(valid, 'gc_none')!.bool()
+		base := fixture_config('valid-gc-none')
+		text := base.replace('gc_none = true', 'gc_none = ${gc_none}\nprod = true\nbanned_io_globs = ["kernel/**", "distill/*.v"]')
+		pol := parse_policy(text)!
+		assert pol.gc_none == gc_none
+		assert pol.prod
+		assert pol.is_banned_io_path('kernel/a/b.v')
+		assert pol.is_banned_io_path('distill/io.v')
+		assert !pol.is_banned_io_path('tools/io.v')
+		check_policy_observation(mut ctx, valid, observe_ok_policy(pol, ''))!
+
+		invalid := 'invalid-profile-prod-or-banned-io-globs-fails-closed'
+		assert ctx.when_str(invalid, 'operation')! == 'load-config'
+		assert ctx.when_str(invalid, 'config')! == 'invalid-prod-or-banned-io'
+		bad_prod := text.replace('prod = true', 'prod = "true"')
+		bad_globs := text.replace('["kernel/**", "distill/*.v"]', '"kernel/**"')
+		ctx.check_projection(invalid, observe_policy_text(bad_globs, ''))!
+		check_policy_observation(mut ctx, invalid, observe_policy_text(bad_prod, ''))!
+	}) or { panic(err) }
+	assert res == 'passed'
+}
+
 fn test_policy_version_contract() {
 	mut scratch := arena.new()
 	defer { scratch.free() }
@@ -517,7 +560,7 @@ fn test_rule_catalogue_and_spans() {
 	scratch.push()
 	defer { scratch.pop() }
 	validate_catalogue() or { panic(err) }
-	assert rule_count() == 82
+	assert rule_count() == 89
 	metas := all_rule_meta()
 	ids := known_rule_ids()
 	assert metas.len == rule_count()
@@ -586,7 +629,7 @@ fn test_rule_catalogue_origin_metadata() {
 			'mem-posix-stat-leak', 'mem-generic-fixed-array-leak', 'mem-narrow-result-leak',
 			'mem-or-discard-codegen-bug', 'mem-spawn-stack-addr-leak', 'mem-struct-ptr-eq-hazard',
 			'mem-interface-box-leak', 'ffi-win-macro-conflict', 'ffi-win-proto-conflict',
-			'build-prod-lto-perf']! {
+			'build-prod-lto-perf', 'build-sum-alias-hazard']! {
 			RuleOrigin.compiler_bug
 		} else if id in ['mem-io-break-hazard', 'mem-vlib-log-leak']! {
 			RuleOrigin.vlib_bug
@@ -775,6 +818,14 @@ fn test_named_templates_create_valid_explicit_policies() {
 		checked := parse_policy_strict(text) or { panic(err) }
 		assert checked.policy.v_version == '0.5.3'
 		assert checked.policy.version == 2
+		assert checked.policy.is_vlib_c_symbol('open')
+		assert checked.policy.is_vlib_c_symbol('lstat')
+		assert checked.policy.is_vlib_c_symbol('dup2')
+		assert !checked.policy.is_vlib_c_symbol('fsync')
+		assert !checked.policy.is_vlib_c_symbol('flock')
+		assert !checked.policy.is_vlib_c_symbol('fstat')
+		assert !checked.policy.is_vlib_c_symbol('unlink')
+		assert !checked.policy.is_vlib_c_symbol('dup')
 		assert checked.policy.rules['mem-posix-stat-leak'] == if name == 'gc-none-v053' {
 			Severity.warn
 		} else {

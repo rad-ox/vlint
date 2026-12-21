@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "vlint-rules-memory-alloc"
-intent = "Detect allocation and ownership hazards in string, array, map and builder operations, including version-aware loop allocations and defer captures and arena-aware buffer leak checks."
+intent = "Detect allocation and ownership hazards in string, array, map and builder operations, including version-aware loop allocations and defer captures, arena-aware buffer leak checks, and direct heap allocations inside *_into functions."
 
 [use]
 profile = "vlint-cli@1"
@@ -211,8 +211,27 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.mem-into-direct-alloc-flags-direct-heap-allocations-in-into-fn]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-into-direct-alloc_bad.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["mem-into-direct-alloc"] }
+then.diagnostic_count = { min = 3 }
+
+[cases.mem-into-direct-alloc-allows-zero-len-and-non-allocating-custom-clone]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-into-direct-alloc_good.v"
+when.gc_none = false
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
 [approval]
-behavior_ref = "dr2b:3598b9585986"
+behavior_ref = "dr2b:19aa680801a2"
 assurance_ref = "dr2a:5a894b56bf18"
 by = "Lukasz Radkiewicz"
-at = 2026-12-19T16:05:42Z
+at = 2026-12-21T13:26:37Z

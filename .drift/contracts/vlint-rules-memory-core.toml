@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "vlint-rules-memory-core"
-intent = "Detect hidden loop allocations (including cross-pass string equality fusions), uncapped appends, unconditional loop clones, and leaks of or-block errors, wide buffers, and POSIX stat wrappers."
+intent = "Detect hidden loop allocations (including cross-pass string equality fusions, while exempting locals freed in the same loop block), uncapped appends, unconditional loop clones (exempting direct << ownership transfers), and leaks of or-block errors, wide buffers, and POSIX stat wrappers."
 
 [use]
 profile = "vlint-cli@1"
@@ -182,8 +182,26 @@ then.ok = true
 then.rule_ids = { contains = ["mem-posix-stat-leak"] }
 then.diagnostic_count = 7
 
+[cases.mem-loop-alloc-exempts-same-block-deferred-free-local]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-loop-alloc_deferred_free_good.v"
+when.gc_none = true
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-loop-clone-alloc-exempts-direct-append-ownership-transfer]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-loop-clone-alloc_append_transfer_good.v"
+when.gc_none = true
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
 [approval]
-behavior_ref = "dr2b:acc16f52e958"
+behavior_ref = "dr2b:0e8a5f974df4"
 assurance_ref = "dr2a:fd4a8caf145d"
 by = "Lukasz Radkiewicz"
-at = 2026-12-11T13:15:13Z
+at = 2026-12-21T13:26:37Z

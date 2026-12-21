@@ -1186,10 +1186,19 @@ fn check_vl059_node(raw &MemFlatNode, narrow map[string]bool, sev config.Severit
 			}
 			check_vl059_stmts(raw.or_block.stmts, narrow, sev, mut mc)
 		}
-		.expr_stmt, .return_stmt, .assert_stmt, .par_expr, .prefix_expr, .postfix_expr,
-		.cast_expr, .as_cast, .dump_expr, .likely, .selector_expr {
+		.expr_stmt, .return_stmt, .assert_stmt, .par_expr, .postfix_expr, .cast_expr, .as_cast,
+		.dump_expr, .likely, .selector_expr {
 			check_vl059_node(raw.expr, narrow, sev, mut mc)
 			check_vl059_stmts(raw.exprs, narrow, sev, mut mc)
+		}
+		.prefix_expr {
+			if raw.or_block.kind == .propagate && raw.op == .not && !isnil(raw.right)
+				&& raw.right.kind == .call_expr && narrow[raw.right.name] {
+				mc.emit('mem-narrow-result-leak', sev, raw.right.pos.line_nr, raw.right.pos.col,
+					'unwrapping narrow-scalar Result (!) alongside stack-owned deferred resources can trigger V 0.5.3 memdup heap-promotion leak (vlang/v#33658); isolate in a helper taking mut &T')
+			}
+			check_vl059_node(raw.right, narrow, sev, mut mc)
+			check_vl059_stmts(raw.or_block.stmts, narrow, sev, mut mc)
 		}
 		.assign_stmt {
 			check_vl059_stmts(raw.rights, narrow, sev, mut mc)

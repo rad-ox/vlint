@@ -175,6 +175,7 @@ pub fn check_ffi_rules_with_guards(file_path string, src string, ast &flat.FlatA
 		fc.walk(flat.NodeId(raw_id), scope, mut vars)
 	}
 	append_ffi_portability_rules(file_path, src, ast, pol, mut fc.findings)
+	append_ffi_io_rules(file_path, src, ast, pol, mut fc.findings)
 	return check_pointer_pairs(file_path, src, ast, fc.severity('ffi-aligned-alloc-hazard'),
 		fc.severity('ffi-libc-v-free-mismatch'), fc.findings)
 }
@@ -228,9 +229,15 @@ fn (mut fc FfiChecker) walk(id flat.NodeId, scope FfiDirectiveScope, mut vars Ff
 			if abi_sev != .off && n.value.starts_with('C:') {
 				for child in a.children_of(n) {
 					p := a.node(child)
-					if p.kind == .param && fc.is_unsafe_c_signature_type(p.typ_text()) {
-						fc.emit('ffi-int-ptr-abi', abi_sev, p.pos,
-							'C parameter must use fixed-width integers instead of word-sized aliases or pointers')
+					if p.kind == .param {
+						ptyp := p.typ_text()
+						if is_variadic_voidptr_param(ptyp) {
+							fc.emit('ffi-int-ptr-abi', abi_sev, p.pos,
+								'C variadic parameter ...voidptr bypasses argument width checks; use a typed parameter or fixed-width wrapper')
+						} else if fc.is_unsafe_c_signature_type(ptyp) {
+							fc.emit('ffi-int-ptr-abi', abi_sev, p.pos,
+								'C parameter must use fixed-width integers instead of word-sized aliases or pointers')
+						}
 					}
 				}
 				if fc.is_unsafe_c_signature_type(n.typ_text()) {
@@ -434,6 +441,11 @@ fn strip_abi_pointers(typ string) string {
 		start++
 	}
 	return unsafe { typ.substr_unsafe(start, typ.len) }
+}
+
+fn is_variadic_voidptr_param(typ string) bool {
+	t := trim_ascii_spaces(typ)
+	return t == '...voidptr' || t == '... voidptr'
 }
 
 fn (fc &FfiChecker) is_unsafe_c_signature_type(typ string) bool {

@@ -10,6 +10,9 @@ import x.json2
 
 fn tasks_fixture_src(name string) !string {
 	return match name {
+		'mem-struct-ptr-eq-hazard_prefix_not_bad.v' {
+			struct_ptr_eq_negated_src
+		}
 		'mem-struct-ptr-eq-hazard_bad.v' {
 			'module demo
 struct Node {
@@ -504,4 +507,51 @@ fn test_uninit_voidptr_field_flags_len_array_without_default() {
 fn test_uninit_voidptr_field_allows_nil_default_and_explicit_init() {
 	run_memory_tasks_case('mem-uninit-voidptr-hazard-allows-nil-default-and-explicit-init',
 		'test_uninit_voidptr_field_allows_nil_default_and_explicit_init', false)
+}
+
+const struct_ptr_eq_negated_src = 'module demo
+struct Node {
+	id int
+}
+fn same(a Node, b Node) bool {
+	if !(&a == &b) {
+		return false
+	}
+	return true
+}
+'
+
+fn test_struct_ptr_eq_prefix_expr_amp_and_not() {
+	src := struct_ptr_eq_negated_src
+	prefs := &pref.Preferences{
+		is_fmt:                         true
+		preserve_comptime_conditionals: true
+	}
+	mut p := parser.Parser.new(prefs)
+	ast := p.parse_text('demo/ptr.v', src)
+	assert p.diagnostics.len == 0, '${p.diagnostics}'
+	pol := config.Policy{
+		version:   2
+		gc_none:   true
+		v_version: '0.5.3'
+		v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
+		rules:     {
+			'mem-struct-ptr-eq-hazard': config.Severity.error
+		}
+	}
+	defer { unsafe { pol.rules.free() } }
+	findings := check_memory_rules('demo/ptr.v', src, ast, pol)
+	defer {
+		unsafe {
+			for f in findings {
+				f.fingerprint.free()
+			}
+			findings.free()
+		}
+	}
+	assert findings.len == 1, 'expected 1 finding for !(&a == &b), got ${findings.len}'
+	assert findings[0].rule_id == 'mem-struct-ptr-eq-hazard'
+	assert findings[0].line == 6
+	run_memory_tasks_case('mem-struct-ptr-eq-hazard-flags-negated-prefix-struct-ptr-eq',
+		'test_struct_ptr_eq_prefix_expr_amp_and_not', true)
 }

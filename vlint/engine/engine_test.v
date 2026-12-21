@@ -73,6 +73,37 @@ fn inject_zero_lint_report_frame(json_str string) string {
 
 const input_test_config = 'version = 2\n[profile]\ngc_none = true\n[paths]\ninclude = ["**/*.v"]\nbuild_files = ["Makefile"]\n[rules]\nffi-c-flag-hazard = "error"\n'
 
+fn test_files_mode_loads_configured_build_files_for_prod_context() {
+	case_id := 'files-mode-loads-configured-build-files-for-prod-context'
+	check := fn [case_id] (mut ctx drift_v.DriftContext) ! {
+		assert ctx.when_str(case_id, 'operation')! == 'lint-files-prod-context'
+		assert ctx.when_str(case_id, 'format')! == 'json'
+		source := ctx.when_str(case_id, 'source')!
+		assert source == 'prod_assert_target.v'
+		root := os.join_path(os.getwd(), '.build', 'vlint-files-prod-${os.getpid()}')
+		os.mkdir_all(root)!
+		defer { os.rmdir_all(root) or { panic(err) } }
+		cfg := os.join_path(root, 'vlint.toml')
+		os.write_file(cfg, input_test_config + 'build-prod-assert-hazard = "warn"\n')!
+		os.write_file(os.join_path(root, source), 'module demo\nfn check(n int) {\n\tassert n > 0\n}\n')!
+		os.write_file(os.join_path(root, 'Makefile'), 'release:\n\tv -prod -o app cmd/app\n')!
+		rep := run_on_files(root, cfg, '', [source])
+		check_engine_observation(mut ctx, case_id, format_json(rep))!
+		engine_require_nonempty_contains(mut ctx, case_id, 'rule_ids')!
+	}
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	res := drift_v.run_drift_case(drift_v.RunOptions{
+		contract: 'vlint-engine'
+		test:     'vlint.engine.engine_test#test_files_mode_loads_configured_build_files_for_prod_context'
+		cases:    [case_id]
+		level:    'unit'
+	}, check) or { panic(err) }
+	assert res == 'passed'
+}
+
 fn test_unreadable_source_fails_closed() {
 	case_id := 'unreadable-source-fails-closed'
 	res := drift_v.run_drift_case(drift_v.RunOptions{

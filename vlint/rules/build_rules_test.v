@@ -235,6 +235,134 @@ fn run_build_file_case(case_id string, test_name string, check_contains bool) {
 	assert res == 'passed'
 }
 
+fn build_prod_assert_findings(name string) ![]config.Finding {
+	src := 'module demo\nfn check(n int) {\n\tassert n > 0\n}\n'
+	pol := config.Policy{
+		version: 2
+		rules:   {
+			'build-prod-assert-hazard': config.Severity.warn
+		}
+	}
+	prod := build_sources_use_prod({
+		'Makefile': 'release:\n\tv -prod -o app cmd/app\n'
+	})
+	return match name {
+		'build-prod-assert-hazard_bad' {
+			path := 'check.v'
+			check_prod_asserts(path, src, parse_build_fixture(path, src), pol, prod)
+		}
+		'build-prod-assert-hazard_good' {
+			dev := build_sources_use_prod({
+				'Makefile': 'build:\n\tv -o app cmd/app\n'
+			})
+			mut findings := check_prod_asserts('check_test.v', src,
+				parse_build_fixture('check_test.v', src), pol, prod)
+			unsafe { findings.flags.set(.noslices) }
+			append_owned_findings(mut findings, check_prod_asserts('check.v', src,
+				parse_build_fixture('check.v', src), pol, dev))
+			findings
+		}
+		else {
+			return error('unknown production assert fixture: ${name}')
+		}
+	}
+}
+
+fn build_sum_alias_fixture(name string) !string {
+	return match name {
+		'build-sum-alias-hazard_bad' {
+			'module demo
+type First = int
+type Second = int
+type Value = First | Second | string
+fn probe(v Value) bool {
+	return v is First
+}
+'
+		}
+		'build-sum-alias-hazard_good' {
+			'module demo
+type First = int
+type Value = First | string
+fn probe(v Value) bool {
+	return match v {
+		First { true }
+		string { false }
+	}
+}
+'
+		}
+		else {
+			return error('unknown sum alias fixture: ${name}')
+		}
+	}
+}
+
+fn run_build_source_case(case_id string, test_name string, check_contains bool) {
+	check := fn [case_id, check_contains] (mut ctx drift_v.DriftContext) ! {
+		assert ctx.when_str(case_id, 'operation')! == 'rule-build'
+		name := ctx.when_str(case_id, 'source')!
+		findings := if name.starts_with('build-prod-assert-hazard_') {
+			build_prod_assert_findings(name)!
+		} else {
+			src := build_sum_alias_fixture(name)!
+			version := ctx.when_str(case_id, 'v_version')!
+			pol := config.Policy{
+				version:   2
+				v_version: version
+				v_range:   config.parse_v_version_range(version)!
+				rules:     {
+					'build-sum-alias-hazard': config.Severity.error
+				}
+			}
+			path := 'values.v'
+			check_sum_type_aliases(path, src, parse_build_fixture(path, src), pol, unsafe { nil })
+		}
+		check_build_observation(mut ctx, case_id, findings)!
+		if check_contains {
+			build_require_nonempty_contains(mut ctx, case_id, 'rule_ids')!
+		}
+	}
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	payload := flat.begin_payload_scope()
+	defer { flat.end_payload_scope(payload) }
+	res := drift_v.run_drift_case(drift_v.RunOptions{
+		contract: 'vlint-rules-build'
+		test:     'vlint.rules.build_rules_test#${test_name}'
+		cases:    [case_id]
+		level:    'unit'
+	}, check) or { panic(err) }
+	assert res == 'passed'
+}
+
+fn test_build_prod_assert_flags_prod_source() {
+	run_build_source_case('build-prod-assert-hazard-flags-non-test-assert-in-prod-build',
+		'test_build_prod_assert_flags_prod_source', true)
+}
+
+fn test_build_prod_assert_allows_test_and_dev_source() {
+	run_build_source_case('build-prod-assert-hazard-ignores-test-files-and-non-prod-builds',
+		'test_build_prod_assert_allows_test_and_dev_source', false)
+}
+
+fn test_build_sum_alias_flags_collisions_on_v053() {
+	run_build_source_case('build-sum-alias-hazard-flags-colliding-sum-variants-and-is-on-v053',
+		'test_build_sum_alias_flags_collisions_on_v053', true)
+}
+
+fn test_build_sum_alias_allows_non_colliding_match() {
+	run_build_source_case('build-sum-alias-hazard-allows-non-colliding-alias-and-match',
+		'test_build_sum_alias_allows_non_colliding_match', false)
+}
+
+fn test_build_sum_alias_excludes_v054() {
+	run_build_source_case('build-sum-alias-hazard-excludes-v054', 'test_build_sum_alias_excludes_v054',
+		false)
+}
+
 fn test_build_comptime_flags_asymmetric_call() {
 	run_build_comptime_case('build-comptime-guard-mismatch-flags-asymmetric-comptime-call',
 		'test_build_comptime_flags_asymmetric_call', true)

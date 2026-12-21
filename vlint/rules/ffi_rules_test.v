@@ -50,6 +50,19 @@ fn ffi_portability_policy(gc_none bool) config.Policy {
 	}
 }
 
+fn ffi_drift_io_policy() config.Policy {
+	return config.Policy{
+		version:         2
+		banned_io_globs: ['**/ffi-banned-io-hazard_bad.v']
+		rules:           {
+			'ffi-open-missing-cloexec':  config.Severity.error
+			'ffi-open-missing-nofollow': config.Severity.warn
+			'ffi-open-creat-hazard':     config.Severity.warn
+			'ffi-banned-io-hazard':      config.Severity.warn
+		}
+	}
+}
+
 fn ffi_obs_json(findings []config.Finding) string {
 	mut capacity := 2
 	for f in findings {
@@ -105,6 +118,49 @@ fn ffi_require_nonempty_contains(mut ctx drift_v.DriftContext, case_id string, k
 
 fn ffi_fixture_src(name string) string {
 	return match name {
+		'ffi-int-ptr-abi_variadic_voidptr_bad.v' {
+			ffi_variadic_voidptr_src
+		}
+		'ffi-open-missing-cloexec_boundary.v' {
+			'module demo
+fn probe(dirfd i32, p string, flags i32, mode u32) {
+	C.openat(dirfd, &char(p.str), C.O_RDONLY | C.O_NOFOLLOW, mode)
+	C.open(&char(p.str), flags, mode)
+}
+'
+		}
+		'ffi-open-missing-nofollow_boundary.v' {
+			'module demo
+fn probe(p string, mode u32) {
+	C.open(&char(p.str), C.O_RDONLY | C.O_CLOEXEC, mode)
+	C.open(&char("/fixed".str), C.O_RDONLY | C.O_CLOEXEC, mode)
+}
+'
+		}
+		'ffi-open-creat-hazard_boundary.v' {
+			'module demo
+fn probe(p string, mode u32) {
+	C.open(&char(p.str), C.O_CREAT | C.O_NOFOLLOW | C.O_CLOEXEC | C.O_RDWR, mode)
+	C.open(&char(p.str), C.O_CREAT | C.O_EXCL | C.O_NOFOLLOW | C.O_CLOEXEC | C.O_RDWR, mode)
+}
+'
+		}
+		'ffi-open-openat_good.v' {
+			'module demo
+fn probe(dirfd i32, p string, mode u32) {
+	C.openat(dirfd, &char(p.str), fcntl.o_cloexec | fcntl.o_nofollow | fcntl.o_rdonly, mode)
+}
+'
+		}
+		'ffi-banned-io-hazard_bad.v', 'ffi-banned-io-hazard_good.v' {
+			'module demo
+import os
+fn probe(path string) ! {
+	_ = os.read_file(path)!
+	os.write_file(path, "data")!
+}
+'
+		}
 		'ffi-const-align-abi_windows.v' {
 			'module demo
 fn probe() {
@@ -340,6 +396,8 @@ fn run_ffi_case(case_id string, test_name string, check_contains bool) {
 		} else {
 			pol := if src_name == 'ffi-aligned-alloc-hazard_boundary.v' {
 				ffi_portability_policy(true)
+			} else if src_name.starts_with('ffi-open-') || src_name.starts_with('ffi-banned-io-') {
+				ffi_drift_io_policy()
 			} else {
 				ffi_policy()
 			}
@@ -770,4 +828,46 @@ fn probe(buf &char, dst &char) string {
 }
 '
 	assert_ffi_lines('fixture.v', src, 'ffi-libc-v-free-mismatch', [10])
+}
+
+const ffi_variadic_voidptr_src = 'module demo
+fn C.openat(i32, &char, i32, ...voidptr) i32
+fn C.open(&char, i32, u32) i32
+fn C.fcntl(i32, i32, ... voidptr) i32
+'
+
+fn test_ffi_int_ptr_abi_flags_variadic_voidptr_param() {
+	assert_ffi_lines('fixture.c.v', ffi_variadic_voidptr_src, 'ffi-int-ptr-abi', [2, 4])
+	run_ffi_case('ffi-int-ptr-abi-flags-variadic-voidptr-c-param',
+		'test_ffi_int_ptr_abi_flags_variadic_voidptr_param', true)
+}
+
+fn test_ffi_open_missing_cloexec_and_dynamic_flags() {
+	run_ffi_case('ffi-open-missing-cloexec-flags-missing-cloexec-and-allows-dynamic-flags',
+		'test_ffi_open_missing_cloexec_and_dynamic_flags', true)
+}
+
+fn test_ffi_open_missing_nofollow_and_literal_path() {
+	run_ffi_case('ffi-open-missing-nofollow-flags-dynamic-path-and-allows-literal-path',
+		'test_ffi_open_missing_nofollow_and_literal_path', true)
+}
+
+fn test_ffi_open_creat_without_and_with_excl() {
+	run_ffi_case('ffi-open-creat-hazard-flags-creat-without-excl-and-allows-creat-excl',
+		'test_ffi_open_creat_without_and_with_excl', true)
+}
+
+fn test_ffi_openat_accepts_qualified_lowercase_flags() {
+	run_ffi_case('ffi-open-rules-recognize-openat-and-qualified-lowercase-flags',
+		'test_ffi_openat_accepts_qualified_lowercase_flags', false)
+}
+
+fn test_ffi_banned_io_hazard_flags_matched_glob() {
+	run_ffi_case('ffi-banned-io-hazard-flags-os-file-helpers-in-banned-globs',
+		'test_ffi_banned_io_hazard_flags_matched_glob', true)
+}
+
+fn test_ffi_banned_io_hazard_allows_unmatched_glob() {
+	run_ffi_case('ffi-banned-io-hazard-allows-unmatched-globs',
+		'test_ffi_banned_io_hazard_allows_unmatched_glob', false)
 }
