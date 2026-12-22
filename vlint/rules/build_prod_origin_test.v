@@ -24,6 +24,10 @@ fn recipe_limits(recipe string) []string {
 	return limit_summary('Makefile', 'build:\n\t${recipe}\n')
 }
 
+fn header_limits(header string) []string {
+	return limit_summary('Makefile', '${header}\n')
+}
+
 fn test_origins_follow_variables_to_the_physical_line() {
 	assert origin_summary('build:\n\tv -prod .\n') == ['flag:2:4']
 	// A continued recipe points at the continuation line.
@@ -91,6 +95,60 @@ fn test_external_script_limits_name_every_script_in_a_recipe() {
 		'external-script:4',
 	]
 	assert limit_summary('ci.yml', 'steps:\n  - run: ./build.sh\n') == ['external-script:2']
+}
+
+fn test_external_script_limits_find_the_inline_recipe_of_a_rule_header() {
+	for header in ['build: | out ; ./build.sh', 'build: | out;./build.sh',
+		'build: $(subst ;,x,a) | out ; ./build.sh', r'build: ${patsubst ;,(x),a} ; ./build.sh',
+		r'build: a\;b ; ./build.sh', 'build: ; @./build.sh'] {
+		assert header_limits(header) == ['external-script:1'], header
+	}
+	// Prerequisite names and commented or unexpanded text are not recipes.
+	for header in ['build: gen.sh | out.vsh ; true', 'build: | out.sh', 'build: a # ; ./b.sh',
+		'build: $(subst ;, b.sh ,a)', 'build: ; @# ./build.sh'] {
+		assert header_limits(header) == [], header
+	}
+}
+
+fn test_external_script_limits_tell_comments_from_arguments() {
+	for recipe in ['curl -# -o ./build.sh https://example.invalid/file', 'x +# build.sh',
+		'x @# build.sh', 'x a,# build.sh'] {
+		assert recipe_limits(recipe) == ['external-script:2'], recipe
+	}
+	for recipe in ['@# ./build.sh', '@-# ./build.sh', '@ -# ./build.sh', '(true)# ./build.sh'] {
+		assert recipe_limits(recipe) == [], recipe
+	}
+}
+
+fn test_external_script_limits_ignore_sentence_punctuation() {
+	for recipe in ['@echo "See ./build.sh."', '@echo "Use run.vsh!"', 'echo run.sh?',
+		"echo 'try ./a.vsh...'"] {
+		assert recipe_limits(recipe) == ['external-script:2'], recipe
+	}
+	assert recipe_limits('@echo "See build.sh.in."') == []
+}
+
+fn test_external_script_limits_follow_the_recipe_prefix() {
+	assert limit_summary('Makefile', '.RECIPEPREFIX = >\nbuild:\n>./build.sh\n') == [
+		'external-script:3',
+	]
+	assert limit_summary('Makefile', '.RECIPEPREFIX := >\r\nbuild:\r\n>@# ./a.sh\r\n># ./b.sh\r\n>-./c.sh\r\n') == [
+		'external-script:5',
+	]
+	// The first character of the last assignment counts; an empty one restores the tab.
+	assert limit_summary('Makefile', 'override .RECIPEPREFIX += ~!\na:\n~./a.sh\n.RECIPEPREFIX =\nb:\n\t./b.sh\n~./c.sh\n') == [
+		'external-script:3',
+		'external-script:6',
+	]
+	// `?=` does not replace the predefined value.
+	assert limit_summary('Makefile', '.RECIPEPREFIX ?= >\nbuild:\n\t./build.sh\n') == [
+		'external-script:3',
+	]
+	// The verdict does not depend on the prefix.
+	sources := {
+		'Makefile': '.RECIPEPREFIX = >\nbuild:\n>v -prod .\n'
+	}
+	assert analyze_build_prod(sources).uses_prod == build_sources_use_prod(sources)
 }
 
 fn test_make_function_limits_see_v_commands_after_shell_control_words() {

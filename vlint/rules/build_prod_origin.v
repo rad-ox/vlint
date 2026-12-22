@@ -51,6 +51,7 @@ fn scan_build_prod(build_sources map[string]string, trace bool) BuildProdAnalysi
 		mut referenced := map[string]bool{}
 		defer { unsafe { referenced.free() } }
 		mut target := ''
+		mut recipe_prefix := u8(`\t`) // Only the script scan follows .RECIPEPREFIX.
 		mut pos := 0
 		mut command_end := -1
 		for pos < content.len {
@@ -89,8 +90,15 @@ fn scan_build_prod(build_sources map[string]string, trace bool) BuildProdAnalysi
 					}
 					if trace {
 						scan_recipe_functions(path, content, command, mut referenced, mut limits)
-						if !makefile || raw_line.starts_with('\t') {
+						if !makefile {
 							scan_recipe_scripts(path, content, command, mut limits)
+						} else if raw_line.len > 0 && raw_line[0] == recipe_prefix {
+							// A tab is already trimmed off command; other prefixes are not.
+							skip := if recipe_prefix == `\t` { 0 } else { 1 }
+							body := unsafe { command.substr_unsafe(skip, command.len) }
+							scan_recipe_scripts(path, content, body, mut limits)
+						} else if a := build_assignment(command) {
+							recipe_prefix = next_recipe_prefix(a, recipe_prefix)
 						} else if inline := inline_recipe(command) {
 							scan_recipe_scripts(path, content, inline, mut limits)
 						}
@@ -570,12 +578,41 @@ fn is_makefile_path(path string) bool {
 		|| lower.ends_with('.mk')
 }
 
-// inline_recipe returns the command of a `target: deps; command` rule line.
+// next_recipe_prefix returns the recipe prefix in force after an assignment. A value
+// that is not literal cannot be followed and resets it to a tab.
+fn next_recipe_prefix(a BuildAssignment, current u8) u8 {
+	// make predefines .RECIPEPREFIX, so `?=` never assigns it.
+	if a.name != '.RECIPEPREFIX' || a.op == '?=' || (a.op == '+=' && current != `\t`) {
+		return current
+	}
+	value := trim_ascii_spaces(a.value)
+	return if value == '' || value[0] in [`$`, `\r`] { u8(`\t`) } else { value[0] }
+}
+
+// inline_recipe returns the command of a `target: deps; command` rule line. As in
+// make, the `;` is outside variable references and before any comment.
 fn inline_recipe(command string) ?string {
 	if _ := build_recipe_target(command) {
-		end := next_build_shell_break(command, 0)
-		if end < command.len && command[end] == `;` {
-			return unsafe { command.substr_unsafe(end + 1, command.len) }
+		mut depth := 0
+		for i := 0; i < command.len; i++ {
+			c := command[i]
+			next := if i + 1 < command.len { command[i + 1] } else { u8(0) }
+			if c == `\\` || (c == `$` && next == `$`) {
+				i++
+			} else if c == `$` && next in [`(`, `{`] {
+				depth++
+				i++
+			} else if depth > 0 {
+				if c in [`(`, `{`] {
+					depth++
+				} else if c in [`)`, `}`] {
+					depth--
+				}
+			} else if c == `#` {
+				break
+			} else if c == `;` {
+				return unsafe { command.substr_unsafe(i + 1, command.len) }
+			}
 		}
 	}
 	return none
@@ -596,7 +633,8 @@ fn scan_recipe_scripts(path string, content string, command string, mut limits [
 			}
 			i++
 			start = i
-		} else if c == `#` && quote == 0 && is_make_prefix(command, start, i) {
+		} else if c == `#` && quote == 0
+			&& ((i == start && (i == 0 || command[i - 1] != `,`)) || is_make_prefix(command, i)) {
 			for i < command.len && command[i] != `\n` {
 				i++
 			}
@@ -619,20 +657,21 @@ fn scan_recipe_scripts(path string, content string, command string, mut limits [
 	}
 }
 
-// is_make_prefix reports whether only recipe prefixes stand between start and end.
-fn is_make_prefix(command string, start int, end int) bool {
-	for i in start .. end {
-		if command[i] !in [`@`, `-`, `+`] {
+// is_make_prefix reports whether only blanks and recipe prefixes precede end.
+fn is_make_prefix(command string, end int) bool {
+	for i in 0 .. end {
+		if command[i] !in [` `, `\t`, `@`, `-`, `+`] {
 			return false
 		}
 	}
 	return true
 }
 
-// is_script_word ignores the quotes and make or shell punctuation that close a word.
+// is_script_word ignores the quotes and the make, shell or sentence punctuation that
+// close a word.
 fn is_script_word(word string) bool {
 	mut end := word.len
-	for end > 0 && word[end - 1] in [`'`, `"`, `\``, `\\`, `{`, `}`, `]`, `:`] {
+	for end > 0 && word[end - 1] in [`'`, `"`, `\``, `\\`, `{`, `}`, `]`, `:`, `.`, `!`, `?`] {
 		end--
 	}
 	name := unsafe { word.substr_unsafe(0, end) }
