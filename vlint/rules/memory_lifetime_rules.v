@@ -287,7 +287,9 @@ fn (mut c LifetimeChecker) statement(stmt &MemFlatNode, mut facts map[uint]u16, 
 			if stmt.kind == .for_in_stmt && !stmt.is_range
 				&& facts[lifetime_binding(stmt.cond)] & lifetime_slice != 0 {
 				set_lifetime_fact(mut body, uint(stmt.left), lifetime_iteration_value)
-				c.trace_forget(uint(stmt.left))
+				if !isnil(c.trace) {
+					c.trace_forget(uint(stmt.left))
+				}
 			}
 			c.loops << LifetimeLoop{ stmt: stmt, defer_mark: c.defers.len }
 			c.trace_enter_loop()
@@ -429,7 +431,9 @@ fn (mut c LifetimeChecker) branches(expr &MemFlatNode, mut facts map[uint]u16, m
 		if expr.kind == .if_expr && branch.cond.kind == .if_guard_expr && branch.cond.vars.len == 1 {
 			state := c.slice_init_state(branch.cond.expr, path, mc.pol)
 			set_lifetime_fact(mut path, uint(branch.cond.vars[0]), state)
-			c.trace_forget(uint(branch.cond.vars[0]))
+			if !isnil(c.trace) {
+				c.trace_forget(uint(branch.cond.vars[0]))
+			}
 		}
 		falls_through := if branch.kind == .block && branch.branches.len != 0 {
 			c.branches(branch, mut path, mut mc)
@@ -483,8 +487,14 @@ fn (c &LifetimeChecker) append_type(expr &MemFlatNode, facts map[uint]u16) strin
 }
 
 fn (mut c LifetimeChecker) assignment(stmt &MemFlatNode, mut facts map[uint]u16, pol config.Policy) {
-	sources := c.trace_sources(stmt)
-	defer { unsafe { sources.free() } }
+	tracing := !isnil(c.trace)
+	// The snapshot is taken before the first destination changes.
+	sources := if tracing { c.trace_sources(stmt) } else { []u32{} }
+	defer {
+		if tracing {
+			unsafe { sources.free() }
+		}
+	}
 	for i, lhs in stmt.lefts {
 		rhs := if stmt.lefts.len == stmt.rights.len { stmt.rights[i] } else { c.tree.empty }
 		if lhs.kind == .index_expr {
@@ -527,7 +537,11 @@ fn (mut c LifetimeChecker) assignment(stmt &MemFlatNode, mut facts map[uint]u16,
 				}
 			}
 		}
-		c.trace_assign(stmt, lhs, rhs, key, state, facts, sources[i] or { lifetime_unknown_origin })
+		if tracing {
+			c.trace_assign(stmt, lhs, rhs, key, state, facts, sources[i] or {
+				lifetime_unknown_origin
+			})
+		}
 		set_lifetime_fact(mut facts, key, state)
 	}
 }
