@@ -1,0 +1,162 @@
+module engine
+
+import os
+import vlint.config
+
+fn release_traced_report(rep RunReport) {
+	rep.free_trace()
+	unsafe {
+		for f in rep.findings {
+			f.file.free()
+			f.message.free()
+			f.fingerprint.free()
+		}
+		rep.findings.free()
+	}
+}
+
+fn traced_lifetime_policy() config.Policy {
+	return config.Policy{
+		version:   2
+		gc_none:   true
+		v_version: '0.5.3'
+		v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
+		rules:     {
+			'build-prod-assert-hazard': config.Severity.warn
+			'mem-push-free-uaf':        config.Severity.error
+			'ffi-tos-c-call-hazard':    config.Severity.error
+			'ffi-float-cast-unchecked': config.Severity.error // Forces cross-file preparation.
+		}
+	}
+}
+
+const traced_assert_source = 'module demo\nfn check(n int) {\n\tassert n > 0\n}\n'
+
+const traced_suppressed_source = 'module demo\nfn check(n int) {\n\t// vlint:allow(build-prod-assert-hazard): startup only\n\tassert n > 0\n}\n'
+
+const traced_push_free_source = 'module demo\nfn collect(src string) []string {\n\tmut items := []string{}\n\titem := src.clone()\n\titems << item\n\tunsafe { item.free() }\n\treturn items\n}\n'
+
+// The += continuation, the target variable and both limits exercise every origin path.
+const traced_makefile = 'FLAGS = -gc none\nFLAGS += \\\n\t-prod\nMODE = $(if $(R),-prod)\nrel: EXTRA := -cg\nrel: EXTRA += -prod\nbuild:\n\tv $(FLAGS) $(MODE) -o app . && ./pack.sh\nrel:\n\tv $(EXTRA) -o rel .\n'
+
+fn test_traced_runs_are_reclaimed_serial_and_parallel() {
+	previous_jobs := os.getenv('VJOBS')
+	// vlint:allow(build-test-global-hazard): runtime.nr_jobs reads only the process environment
+	os.setenv('VJOBS', '4', true)
+	defer {
+		// vlint:allow(build-test-global-hazard): restores the caller's VJOBS value
+		os.setenv('VJOBS', previous_jobs, true)
+		unsafe { previous_jobs.free() }
+	}
+	policy := traced_lifetime_policy()
+	mut sources := {
+		'alpha/a.v': traced_assert_source
+		'alpha/b.v': traced_suppressed_source
+		'alpha/c.v': traced_push_free_source
+		'beta/a.v':  traced_assert_source
+		'beta/b.v':  traced_assert_source
+		'beta/c.v':  traced_assert_source
+		'delta/a.v': traced_assert_source
+		'delta/b.v': traced_assert_source
+		'delta/c.v': traced_assert_source
+		'gamma/a.v': traced_assert_source
+		'gamma/b.v': traced_assert_source
+		'gamma/c.v': traced_assert_source
+	}
+	build := {
+		'Makefile': traced_makefile
+	}
+	fingerprint := config.make_fingerprint('beta/a.v', 'build-prod-assert-hazard', 'assert n > 0')
+	baseline := '{"file":"beta/a.v","rule_id":"build-prod-assert-hazard","fingerprint":"' + fingerprint +
+		'"}\n'
+	defer {
+		unsafe {
+			policy.rules.free()
+			sources.free()
+			build.free()
+			baseline.free()
+			fingerprint.free()
+		}
+	}
+	for jobs in [1, 4, 1, 4] {
+		rep := run_on_memory_with_options(policy, sources, build, baseline, RunOptions{
+			max_jobs: jobs
+			trace:    true
+		})
+		assert rep.suppressed_count == 1
+		assert rep.baseline_suppressed_count == 1
+		assert rep.findings.len == 10
+		assert rep.trace_limits.len == 2
+		for f in rep.findings {
+			if f.rule_id == 'build-prod-assert-hazard' {
+				assert f.reason == 'build-file'
+				assert f.related.len == 4
+			} else {
+				assert f.reason == ''
+				assert f.related.len == 0
+			}
+		}
+		text := format_text(rep)
+		json := format_json(rep)
+		sarif := format_sarif(rep)
+		github := format_github(rep)
+		recorded := format_baseline_jsonl(rep.findings)
+		checked := check_baseline_report(rep, recorded)
+		assert checked.exit_code == 0
+		unsafe {
+			text.free()
+			json.free()
+			sarif.free()
+			github.free()
+			recorded.free()
+		}
+		release_traced_report(checked)
+		release_traced_report(rep)
+	}
+}
+
+fn test_traced_directory_and_file_runs_are_reclaimed() {
+	// V 0.5.3 os.mkdir_all, os.rmdir_all and os.getwd leak under -gc none, so the
+	// scratch directory is made with plain libc calls below the .build directory.
+	pid := os.getpid().str()
+	root := '.build/vlint-trace-lifetime-' + pid
+	cfg := root + '/vlint.toml'
+	source := root + '/check.v'
+	makefile := root + '/Makefile'
+	assert unsafe { C.mkdir(&char(root.str), 0o755) } == 0
+	defer {
+		unsafe {
+			os.rm(cfg) or {}
+			os.rm(source) or {}
+			os.rm(makefile) or {}
+			C.rmdir(&char(root.str))
+			pid.free()
+			root.free()
+			cfg.free()
+			source.free()
+			makefile.free()
+		}
+	}
+	os.write_file(cfg, 'version = 2\n[profile]\ngc_none = true\n[paths]\ninclude = ["**/*.v"]\nbuild_files = ["Makefile"]\n[rules.build]\nbuild-prod-assert-hazard = "warn"\n') or {
+		panic(err)
+	}
+	os.write_file(source, traced_assert_source) or { panic(err) }
+	os.write_file(makefile, traced_makefile) or { panic(err) }
+	targets := ['check.v']
+	defer { unsafe { (&array(&targets)).free() } }
+	for _ in 0 .. 4 {
+		full := run_on_dir_with_options(root, cfg, '', RunOptions{
+			trace: true
+		})
+		assert full.findings.len == 1
+		assert full.findings[0].related.len == 4
+		assert full.trace_limits.len == 2
+		release_traced_report(full)
+		selected := run_on_files_with_options(root, cfg, '', targets, RunOptions{
+			trace: true
+		})
+		assert selected.findings.len == 1
+		assert selected.findings[0].related.len == 4
+		release_traced_report(selected)
+	}
+}

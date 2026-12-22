@@ -1,0 +1,124 @@
+module rules
+
+import vlint.config
+
+fn origin_summary(makefile string) []string {
+	analysis := analyze_build_prod({
+		'Makefile': makefile
+	})
+	return analysis.origins.map('${it.role}:${it.line}:${it.col}')
+}
+
+fn limit_summary(path string, content string) []string {
+	analysis := analyze_build_prod({
+		path: content
+	})
+	return analysis.limits.map('${it.code}:${it.line}')
+}
+
+fn recipe_limits(recipe string) []string {
+	return limit_summary('Makefile', 'build:\n\t${recipe}\n')
+}
+
+fn test_origins_follow_variables_to_the_physical_line() {
+	assert origin_summary('build:\n\tv -prod .\n') == ['flag:2:4']
+	// A continued recipe points at the continuation line.
+	assert origin_summary('build:\n\tv \\\n\t\t-prod .\n') == ['flag:3:3']
+	assert origin_summary('A = -prod\nB = $(A)\nbuild:\n\tv $(B) .\n') == ['flag:1:5', 'recipe:4:4']
+	// The joined value of += is mapped back to the line that added -prod.
+	assert origin_summary('F = -cg\nF += \\\n\t-prod\nbuild:\n\tv $(F) .\n') == [
+		'flag:3:2',
+		'recipe:5:4',
+	]
+	assert origin_summary('F = -prod\nF += -cg\nbuild:\n\tv $(F) .\n') == ['flag:1:5', 'recipe:4:4']
+	assert origin_summary('F = -cg\nrel: F += -prod\nrel:\n\tv $(F) .\n') == [
+		'flag:2:11',
+		'recipe:4:4',
+	]
+	assert origin_summary('rel: F += -prod\nrel:\n\tv $(F) .\n') == ['flag:1:11', 'recipe:3:4']
+	// VFLAGS applies without a reference.
+	assert origin_summary('VFLAGS = -prod\nbuild:\n\tv -o app .\n') == ['flag:1:10', 'recipe:3:2']
+	// An overwritten value is not an origin.
+	assert origin_summary('F = -prod\nF = -cg\nbuild:\n\tv $(F) .\n') == []
+}
+
+fn test_origins_of_several_recipes_are_sorted_and_unique() {
+	assert origin_summary('F = -prod\na:\n\tv $(F) .\n\tv -prod . && v -prod .\nb:\n\tv $(F) .\n') == [
+		'flag:1:5',
+		'recipe:3:4',
+		'flag:4:4',
+		'recipe:6:4',
+	]
+}
+
+fn test_make_function_limits_cover_used_variables_and_v_recipes() {
+	assert limit_summary('Makefile', 'F = $(if $(R),-prod,)\nbuild:\n\tv $(F) .\n') == [
+		'make-function:1',
+	]
+	assert limit_summary('Makefile', 'M = $(if $(R),-prod)\nF = $(M)\nbuild:\n\tv $(F) .\n') == [
+		'make-function:1',
+	]
+	assert limit_summary('Makefile', 'build:\n\tv $(if $(R),-prod) .\n') == ['make-function:2']
+	assert limit_summary('Makefile', 'VFLAGS := \${if $(R),-prod}\nbuild:\n\tv .\n') == [
+		'make-function:1',
+	]
+	// Not used by a v recipe, not -prod, a shell substitution, or a comment.
+	assert limit_summary('Makefile', 'DOC = $(info use -prod)\nbuild:\n\tv .\n') == []
+	assert limit_summary('Makefile', 'F = $(if $(R),-no-prod-options)\nbuild:\n\tv $(F) .\n') == []
+	assert limit_summary('Makefile', 'build:\n\tv $$(if x,-prod) .\n') == []
+	assert limit_summary('Makefile', 'build:\n\tv . # $(if $(R),-prod)\n') == []
+}
+
+fn test_external_script_limits_name_only_scripts_that_run() {
+	for recipe in ['./build.sh', '@sh build.sh', '-bash -e scripts/build.sh --fast',
+		'FOO=1 env ./build.sh', 'cd app && ./build.sh', '(cd app; ./build.sh)', 'v run build.vsh',
+		'$(V) -gc none run tools/build.vsh', 'v $(FLAGS) build.vsh', 'if true; then ./b.sh; fi'] {
+		assert recipe_limits(recipe) == ['external-script:2'], recipe
+	}
+	for recipe in ['cp build.sh out/', 'chmod +x build.sh', 'shellcheck build.sh', 'sh -n build.sh',
+		"echo './build.sh'", 'v -o build.sh .', 'v fmt build.vsh', '# ./build.sh'] {
+		assert recipe_limits(recipe) == [], recipe
+	}
+	// Outside recipes a makefile runs nothing; other build files are command lists.
+	assert limit_summary('Makefile', 'X = ./build.sh\nbuild: gen.sh\n\ttrue\n') == []
+	assert limit_summary('Makefile', 'build: ; ./build.sh\n') == ['external-script:1']
+	assert limit_summary('ci.yml', 'steps:\n  - run: ./build.sh\n') == ['external-script:2']
+}
+
+fn test_traced_search_keeps_the_boolean_result() {
+	for content in ['', 'build:\n\tv .\n', 'build:\n\tv -prod .\n', 'build:\n\tv run x.v -prod\n',
+		'F = -prod\nbuild:\n\tv -cflags "$(F)" .\n', 'F = $(if $(R),-prod,)\nbuild:\n\tv $(F) .\n'] {
+		sources := {
+			'Makefile': content
+		}
+		assert analyze_build_prod(sources).uses_prod == build_sources_use_prod(sources), content
+	}
+}
+
+fn emit_one_traced(trace bool) config.Finding {
+	related := [
+		config.RelatedLocation{
+			role: 'origin'
+			file: 'a.v'
+			line: 1
+		},
+	]
+	mut mc := MemoryChecker{
+		tree:              unsafe { nil }
+		file_path:         'a.v'
+		src:               'x\n'
+		trace:             trace
+		no_cap_decl_depth: map[string]int{}
+	}
+	mc.emit_traced('mem-push-free-uaf', .error, 0, 0, 'm', 'owned-copy', related, true)
+	return mc.findings[0]
+}
+
+fn test_emit_helpers_keep_trace_data_only_when_tracing() {
+	for trace in [false, true] {
+		f := emit_one_traced(trace)
+		assert f.reason == if trace { 'owned-copy' } else { '' }
+		assert f.related.len == if trace { 1 } else { 0 }
+		assert f.related_ordered == trace
+	}
+}

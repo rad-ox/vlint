@@ -241,17 +241,75 @@ pub fn (p Policy) v_caps() CompilerCaps {
 	}
 }
 
+// RelatedLocation is one supporting source location of a traced finding.
+pub struct RelatedLocation {
+pub:
+	role     string
+	file     string
+	line     int
+	col      int
+	end_line int
+	end_col  int
+	message  string
+}
+
+// TraceLimit marks a build input that the trace analysis cannot resolve.
+pub struct TraceLimit {
+pub:
+	code    string
+	file    string
+	line    int
+	message string
+}
+
 pub struct Finding {
 pub:
-	file        string
-	line        int
-	col         int
-	rule_id     string
-	severity    Severity
-	message     string
-	fingerprint string
-	end_line    int
-	end_col     int
+	file            string
+	line            int
+	col             int
+	rule_id         string
+	severity        Severity
+	message         string
+	fingerprint     string
+	end_line        int
+	end_col         int
+	reason          string
+	related         []RelatedLocation
+	related_ordered bool // Formatters treat related as an ordered sequence of steps.
+}
+
+// clone_related returns an independent copy that owns the array and every string.
+pub fn clone_related(src []RelatedLocation) []RelatedLocation {
+	if src.len == 0 {
+		return []RelatedLocation{}
+	}
+	mut out := []RelatedLocation{cap: src.len}
+	for loc in src {
+		out << owned_location(loc)
+	}
+	return out
+}
+
+fn owned_location(loc RelatedLocation) RelatedLocation {
+	return RelatedLocation{
+		...loc
+		role:    loc.role.clone()
+		file:    loc.file.clone()
+		message: loc.message.clone()
+	}
+}
+
+// free_trace releases the reason and related locations that a finding owns.
+pub fn (f &Finding) free_trace() {
+	unsafe {
+		f.reason.free()
+		for loc in f.related {
+			loc.role.free()
+			loc.file.free()
+			loc.message.free()
+		}
+		f.related.free()
+	}
 }
 
 // effective_end_line returns the explicit span end line, or the start line for a point.

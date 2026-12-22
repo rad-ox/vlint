@@ -12,6 +12,9 @@ pub:
 	layouts       &StructLayouts = unsafe { nil }
 	aliases       &TypeAliases   = unsafe { nil }
 	shadowed_vlib map[string]bool
+	trace         bool                     // Explain findings; never changes which are reported.
+	prod_reason   string                   // Why -prod rules are active, when tracing.
+	prod_origins  []config.RelatedLocation // Build lines that carry -prod, when tracing.
 }
 
 // check_parsed_file runs every applicable AST and source rule on a single parsed V file.
@@ -19,10 +22,11 @@ pub fn check_parsed_file(root string, path string, src string, ast &flat.FlatAst
 	mut out := []config.Finding{cap: 8}
 	unsafe { out.flags.set(.noslices) }
 	if pol.any_rule_requires_lowering(path) {
-		append_owned_findings(mut out, check_file_memory_with_tree(path, src, ast, cached_tree,
-			pol, mut storage, ctx.layouts))
+		append_owned_findings(mut out, check_file_memory_traced(path, src, ast, cached_tree, pol, mut
+			storage, ctx.layouts, ctx.trace))
 	}
-	append_owned_findings(mut out, check_ffi_rules_with_guards(path, src, ast, pol, ctx.float_guards))
+	append_owned_findings(mut out, check_ffi_rules_traced(path, src, ast, pol, ctx.float_guards,
+		ctx.trace))
 	if pol.effective_severity('ffi-local-header-hazard', path) != .off {
 		append_owned_findings(mut out, check_local_c_headers(root, path, src, ast, pol))
 	}
@@ -38,7 +42,11 @@ pub fn check_parsed_file(root string, path string, src string, ast &flat.FlatAst
 		append_owned_findings(mut out, check_os_suffix_with_sources(path, src, v_sources, pol))
 	}
 	if ctx.prod_mode && pol.effective_severity('build-prod-assert-hazard', path) != .off {
-		append_owned_findings(mut out, check_prod_asserts(path, src, ast, pol, ctx.prod_mode))
+		mut prod := check_prod_asserts(path, src, ast, pol, ctx.prod_mode)
+		if ctx.trace {
+			attach_prod_trace(mut prod, ctx.prod_reason, ctx.prod_origins)
+		}
+		append_owned_findings(mut out, prod)
 	}
 	if pol.effective_severity('build-sum-alias-hazard', path) != .off {
 		append_owned_findings(mut out, check_sum_type_aliases(path, src, ast, pol, ctx.aliases))

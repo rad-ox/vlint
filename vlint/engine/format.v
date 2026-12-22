@@ -31,6 +31,7 @@ pub fn format_github(rep RunReport) string {
 		write_github_escaped(mut out, f.rule_id, true)
 		out.write_string('::')
 		write_github_escaped(mut out, f.message, false)
+		write_github_related(mut out, f)
 		out.write_u8(`\n`)
 	}
 	return copy_builder(mut out)
@@ -149,18 +150,28 @@ fn write_sarif_result(mut out strings.Builder, f config.Finding) {
 	out.write_string(',"level":')
 	write_json_str(mut out, if f.severity == .warn { 'warning' } else { 'error' })
 	out.write_string(',"message":{"text":')
-	write_json_str(mut out, f.message)
-	out.write_string('},"locations":[{"physicalLocation":{"artifactLocation":{"uri":')
-	write_sarif_uri(mut out, f.file)
+	write_sarif_message(mut out, f)
+	out.write_string('},"locations":[{')
+	write_sarif_physical_location(mut out, f.file, f.line, f.col, f.effective_end_line(),
+		f.effective_end_col())
+	out.write_string('}]')
+	write_sarif_trace(mut out, f)
+	out.write_u8(`}`)
+}
+
+// write_sarif_physical_location writes the physicalLocation member of a location object.
+fn write_sarif_physical_location(mut out strings.Builder, file string, line int, col int, end_line int, end_col int) {
+	out.write_string('"physicalLocation":{"artifactLocation":{"uri":')
+	write_sarif_uri(mut out, file)
 	out.write_string('},"region":{"startLine":')
-	write_sarif_position(mut out, f.line)
+	write_sarif_position(mut out, line)
 	out.write_string(',"startColumn":')
-	write_sarif_position(mut out, f.col)
+	write_sarif_position(mut out, col)
 	out.write_string(',"endLine":')
-	write_sarif_position(mut out, f.effective_end_line())
+	write_sarif_position(mut out, end_line)
 	out.write_string(',"endColumn":')
-	write_sarif_position(mut out, f.effective_end_col())
-	out.write_string('}}}]}')
+	write_sarif_position(mut out, end_col)
+	out.write_string('}}')
 }
 
 fn write_sarif_position(mut out strings.Builder, position int) {
@@ -211,7 +222,9 @@ pub fn format_text(rep RunReport) string {
 		out.write_string('] ')
 		out.write_string(f.message)
 		out.write_u8(`\n`)
+		write_text_related(mut out, f)
 	}
+	write_text_limits(mut out, rep.trace_limits)
 	return copy_builder(mut out)
 }
 
@@ -268,9 +281,16 @@ pub fn format_json(rep RunReport) string {
 		buf.write_decimal(i64(f.effective_end_line()))
 		buf.write_string(',"end_col":')
 		buf.write_decimal(i64(f.effective_end_col()))
+		if rep.traced {
+			write_json_finding_trace(mut buf, f)
+		}
 		buf.write_u8(`}`)
 	}
-	buf.write_string('],"schema_version":1}')
+	buf.write_u8(`]`)
+	if rep.traced {
+		write_json_limits(mut buf, rep.trace_limits)
+	}
+	buf.write_string(',"schema_version":1}')
 	return copy_builder(mut buf)
 }
 

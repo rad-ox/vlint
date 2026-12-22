@@ -12,6 +12,7 @@ struct MemoryChecker {
 	libc_v_free_sev   config.Severity // Set only by the FFI pass.
 	local_free        bool
 	local_vcalloc     bool
+	trace             bool // Keep reasons and related locations on findings.
 mut:
 	loop_depth        int
 	guard_depth       int
@@ -46,7 +47,12 @@ pub fn check_memory_rules_with_layouts(file_path string, src string, ast_file &f
 }
 
 fn check_memory_tree_with_layouts(file_path string, src string, tree &MemFlatTree, pol config.Policy, layouts &StructLayouts) []config.Finding {
+	return check_memory_tree_traced(file_path, src, tree, pol, layouts, false)
+}
+
+fn check_memory_tree_traced(file_path string, src string, tree &MemFlatTree, pol config.Policy, layouts &StructLayouts, trace bool) []config.Finding {
 	mut mc := MemoryChecker{
+		trace:             trace
 		tree:              tree
 		file_path:         file_path
 		src:               src
@@ -87,6 +93,12 @@ fn mem_flat_line_at(src string, line int) string {
 }
 
 fn (mut mc MemoryChecker) emit(rule_id string, sev config.Severity, line0 int, col0 int, msg string) {
+	mc.emit_traced(rule_id, sev, line0, col0, msg, '', []config.RelatedLocation{}, false)
+}
+
+// emit_traced also records why the rule fired. The finding takes ownership of related;
+// all trace data is dropped unless the run asked for it.
+fn (mut mc MemoryChecker) emit_traced(rule_id string, sev config.Severity, line0 int, col0 int, msg string, reason string, related []config.RelatedLocation, ordered bool) {
 	if sev == .off {
 		return
 	}
@@ -94,13 +106,16 @@ fn (mut mc MemoryChecker) emit(rule_id string, sev config.Severity, line0 int, c
 	col := col0 + 1
 	line_txt := mem_flat_line_at(mc.src, line)
 	mc.findings << config.Finding{
-		file:        mc.file_path
-		line:        line
-		col:         col
-		rule_id:     rule_id
-		severity:    sev
-		message:     msg
-		fingerprint: config.make_fingerprint(mc.file_path, rule_id, line_txt)
+		file:            mc.file_path
+		line:            line
+		col:             col
+		rule_id:         rule_id
+		severity:        sev
+		message:         msg
+		fingerprint:     config.make_fingerprint(mc.file_path, rule_id, line_txt)
+		reason:          if mc.trace { reason } else { '' }
+		related:         if mc.trace { related } else { []config.RelatedLocation{} }
+		related_ordered: mc.trace && ordered
 	}
 }
 

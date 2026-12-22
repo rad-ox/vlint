@@ -77,6 +77,7 @@ test-unit: pin $(FLAT_DIR)/ready
 		cmd/vlint/main_test.v \
 		vlint/config/anticollision_invariants_test.v \
 		vlint/engine/lifetime_test.v \
+		vlint/engine/trace_lifetime_test.v \
 		vlint/rules/build_source_rules_test.v \
 		vlint/rules/ffi_io_rules_test.v \
 		vlint/rules/memory_alloc_rules_test.v
@@ -113,10 +114,13 @@ sanitize: pin $(FLAT_DIR)/ready
 		test vlint cmd
 
 lsan: pin $(FLAT_DIR)/ready
-	'$(V)' $(V_PATH) -nocache -skip-running -gc none -cc gcc -cflags -O0 -cflags -fsanitize=address,leak,undefined \
-		-o .build/vlint-lifetime vlint/engine/lifetime_test.v
-	VJOBS=4 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 LSAN_OPTIONS=exitcode=23:suppressions=scripts/v053-lsan.supp \
-		UBSAN_OPTIONS=halt_on_error=1 .build/vlint-lifetime
+	for test in vlint/engine/*lifetime_test.v; do \
+		bin=".build/vlint-$$(basename "$$test" _test.v)"; \
+		'$(V)' $(V_PATH) -nocache -skip-running -gc none -cc gcc -cflags -O0 -cflags -fsanitize=address,leak,undefined \
+			-o "$$bin" "$$test"; \
+		VJOBS=4 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 LSAN_OPTIONS=exitcode=23:suppressions=scripts/v053-lsan.supp \
+			UBSAN_OPTIONS=halt_on_error=1 "$$bin"; \
+	done
 
 drift-check:
 	'$(DRIFT)' check .drift/contracts

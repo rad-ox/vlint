@@ -4,8 +4,20 @@ import v.flat
 import v.token
 import vlint.config
 
+// ProdHit records the address of one -prod word and, when a variable carried it,
+// the address of the recipe text that uses the variable.
+struct ProdHit {
+	flag       u64
+	recipe     u64
+	recipe_len int
+}
+
 struct ProdScanFlags {
+	collect bool // Record hits for --trace.
 mut:
+	recipe          u64 // Recipe text using the variable being scanned; 0 in recipe text.
+	recipe_len      int
+	hits            []ProdHit
 	prod            bool
 	expect_cflags   bool
 	expansions_left int = 512
@@ -43,7 +55,15 @@ fn (mut flags ProdScanFlags) scan_v_args(text string, global map[string]BuildFla
 				if quoted && flags.expect_cflags {
 					flags.expect_cflags = false
 				} else {
+					outer := flags.recipe == 0
+					if outer {
+						flags.recipe = u64(word.str)
+						flags.recipe_len = word.len
+					}
 					flags.scan_v_args(val.text, global, local, depth + 1)
+					if outer {
+						flags.recipe = 0
+					}
 				}
 			}
 		} else if flags.expect_cflags {
@@ -52,71 +72,13 @@ fn (mut flags ProdScanFlags) scan_v_args(text string, global map[string]BuildFla
 			flags.expect_cflags = true
 		} else if word == '-prod' {
 			flags.prod = true
+			if flags.collect {
+				flags.hits << ProdHit{u64(word.str), flags.recipe, flags.recipe_len}
+			}
 		} else if word in ['run', 'test'] {
 			break
 		}
 	}
-}
-
-fn recipe_uses_prod(command string, global map[string]BuildFlagValue, local map[string]BuildFlagValue) bool {
-	mut start := 0
-	for start < command.len {
-		end := next_build_shell_break(command, start)
-		part := unsafe { command.substr_unsafe(start, end) }
-		if args := build_compiler_args(part, true) {
-			mut flags := ProdScanFlags{}
-			vflags := local['VFLAGS'] or { global['VFLAGS'] }
-			flags.scan_v_args(vflags.text, global, local, 0)
-			flags.scan_v_args(args, global, local, 0)
-			if flags.prod {
-				return true
-			}
-		}
-		if end < command.len && command[end] == `#` {
-			break
-		}
-		start = end + 1
-	}
-	return false
-}
-
-// build_sources_use_prod reports whether any policy build file contains a V -prod build command.
-pub fn build_sources_use_prod(build_sources map[string]string) bool {
-	for _, content in build_sources {
-		mut vars := build_flag_variables(content)
-		defer { vars.free() }
-		mut target := ''
-		mut pos := 0
-		mut command_end := -1
-		for pos < content.len {
-			mut end := pos
-			for end < content.len && content[end] != `\n` {
-				end++
-			}
-			mut line_end := end
-			if line_end > pos && content[line_end - 1] == `\r` {
-				line_end--
-			}
-			raw_line := unsafe { content.substr_unsafe(pos, line_end) }
-			if pos > command_end {
-				command_end = build_command_end(content, pos)
-				command := trim_ascii_spaces(unsafe { content.substr_unsafe(pos, command_end) })
-				if command.len > 0 && command[0] != `#` {
-					if raw_line.len > 0 && raw_line[0] != `\t` && vars.scoped.len > 0 {
-						target = build_recipe_target(command) or { target }
-					}
-					mut local := scoped_build_flags(target, vars)
-					matched := recipe_uses_prod(command, vars.global, local)
-					free_build_flag_values(mut local)
-					if matched {
-						return true
-					}
-				}
-			}
-			pos = if end < content.len { end + 1 } else { content.len }
-		}
-	}
-	return false
 }
 
 fn is_test_source_path(file_path string) bool {
