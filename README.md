@@ -98,6 +98,8 @@ vlint explain-path [--config <vlint.toml>] <rel_path> [root_dir]
 vlint explain <rule-id>
 vlint init --template <name> [--out <vlint.toml>]
 vlint v-diff [--config <vlint.toml>] [--format text|json] <from> <to> [root_dir]
+vlint fix (--diff|--apply) [--config <vlint.toml>] [--format text|json] [--jobs <N>] [root_dir]
+vlint fix --diff --stdin-path <file> [root_dir]
 vlint --list-rules [--verbose|-v|--markdown]
 vlint --version|-V
 vlint --help|-h
@@ -118,6 +120,8 @@ The default root is the current directory. Value-taking flags accept both
 | `--jobs <N>` | Cap lint workers at a positive integer; omit for automatic sizing. |
 | `--check-suppressions` | Report applicable inline suppressions that no longer match a diagnostic. |
 | `--fail-on-warn` | Opt-in CLI switch: exit `1` when residual warnings remain after baseline and inline suppressions, without altering diagnostic severities in `text`, `json`, `github`, or `sarif` reports. |
+| `--diff` | With [`fix`](#fixing-findings) only: preview fixes without writing. |
+| `--apply` | With [`fix`](#fixing-findings) only: write the automatic fixes. |
 | `--matrix` | Lint every [`[[matrix]]` entry](#matrix-lint) of the policy and report each finding once. Works with `--trace`, `--jobs`, and `--config`; cannot be combined with `--summary`, `--files`, `--files-from`, `--stdin-path`, `--compare-to`, `--check-suppressions`, `--baseline`, or baseline maintenance. |
 | `--trace` | Explain findings and list build recipes the analysis cannot resolve; see [tracing findings](#tracing-findings). Cannot be combined with `--summary` or baseline maintenance. |
 | `--compare-to <base_dir>` | Lint `base_dir` too and report only what `root_dir` introduces; see [comparing with a base](#comparing-with-a-base). Cannot be combined with `--files`, `--files-from`, `--stdin-path`, `--summary`, `--baseline`, baseline maintenance, or `--check-suppressions`. |
@@ -305,7 +309,7 @@ Then set `[profile].v_version` to the new release and lint again.
 | --- | --- |
 | `0` | Clean lint (or warn-only lint without `--fail-on-warn`), or successful inspection/maintenance. |
 | `1` | Error diagnostics, residual warnings under `--fail-on-warn`, stale baseline entries, or zero `check-config` matches. |
-| `2` | Operational or integrity failure: `VL-E001` policy unavailable, `VL-E002` unknown rule, `VL-E003` invalid arguments/policy/input, `VL-E004` unreadable lint input, `VL-E005` baseline integrity or maintenance failure, or `VL-E006` a `VL000` diagnostic stopped a `--compare-to` run. |
+| `2` | Operational or integrity failure: `VL-E001` policy unavailable, `VL-E002` unknown rule, `VL-E003` invalid arguments/policy/input, `VL-E004` unreadable lint input, `VL-E005` baseline integrity or maintenance failure, `VL-E006` a `VL000` diagnostic stopped a `--compare-to` run, or `VL-E007` [`vlint fix`](#fixing-findings) stopped on a `VL000` diagnostic, an unreadable or changed input, a file it will not replace, or a result it rejected. |
 
 An ordinary V parse or invalid suppression diagnostic is `VL000`. Baseline
 maintenance refuses to trust a scan containing `VL000` and exits `2`.
@@ -441,6 +445,61 @@ Here `gc` omits `prod`, so it takes a `-prod` recipe from the build files.
   any single entry, not a sum or a count of distinct findings.
 - The exit code is `1` when any entry has an error, or also a warning with
   `--fail-on-warn`; `2` on operational failure; otherwise `0`.
+
+### Fixing findings
+
+```sh
+vlint fix --diff .            # preview, never writes
+vlint fix --apply .           # write the automatic fixes
+vlint fix --diff --stdin-path src/main.v --format json . < buffer.v
+```
+
+Exactly one of `--diff` and `--apply` is required. The other options are
+`--config`, `--format text|json`, `--jobs`, and, with `--diff` only,
+`--stdin-path`; anything else is `VL-E003`. `fix` ignores the baseline.
+
+`root_dir` is trusted as given: if it is a symlink, `--apply` follows it and
+writes into the directory it points to. Symlinks below the root are never
+replaced.
+
+There is one **automatic** fix: deleting a line that holds nothing but one stale
+`// vlint:allow(<rule>): <reason>` directive. The directive must be stale in
+`[profile]` and in every [`[[matrix]]` entry](#matrix-lint); an entry in which
+the rule is off or does not apply does not object, but at least one has to check
+it. Unknown rules, directives after code or with other text in the comment, and
+V files outside the policy paths are left alone. So is a directive that shares a
+line with one that is not stale, or whose removal would let the directive above
+it silence a finding. In a file without a final newline, removing the last line
+also removes the newline before it; a last directive after an empty line stays,
+because it cannot be removed that way. With `--stdin-path`, a parse or directive
+error in a sibling file of the buffer fails the run too.
+
+A **suggestion** is never written, because it changes behaviour. For
+[`mem-copy-zero-len-bug`](#rule-catalogue) it replaces the key `cap` with `len`
+in the destination initializer.
+
+With `--format text`, `--diff` prints a unified diff of the automatic fixes
+that `patch -p1` accepts, followed by one `file:line: suggestion ...` line per
+suggestion. `--apply` prints one line per removed directive and suggestion.
+JSON has `exit_code`, `ok`, `error_code`, `fix_count`, `suggestion_count`,
+`applied_files`, and `fixes`, sorted by file and position:
+
+| `fixes[]` field | Meaning |
+| --- | --- |
+| `mode` | `automatic` or `suggestion`. |
+| `file`, `line`, `col`, `end_line`, `end_col` | The range to replace: 1-based, columns in bytes, end excluded. Automatic fixes use the lines of the linted file; after `--apply`, suggestions use the new lines. |
+| `rule_id`, `reason` | The rule of the directive or finding, and why the fix is offered. |
+| `expected`, `replacement` | The text in that range and what replaces it. |
+| `profiles` | The `[[matrix]]` entries that checked the directive or reported the finding. |
+
+The exit code is `0` on success, also when fixes are pending; use
+`--check-suppressions` to fail CI on stale directives. Before writing, the result
+is linted in memory and nothing is written if it would not parse or would have a
+new finding. A `VL000` diagnostic in any file or entry, an unreadable input, or a
+file that changed since it was linted is `VL-E007` with exit `2`. Each file is
+replaced atomically and keeps its permissions, line endings and a missing final
+newline; symlinks and files that are not regular are refused. If a later file
+cannot be replaced, `applied_files` lists the ones already written.
 
 ### Baseline ratchet
 

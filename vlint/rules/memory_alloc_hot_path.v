@@ -1,5 +1,9 @@
 module rules
 
+import arena
+import v.pref
+import v.scanner
+import v.token
 import vlint.config
 
 fn check_hot_path_rules(file string, src string, tree &MemFlatTree, pol config.Policy) []config.Finding {
@@ -65,6 +69,9 @@ fn check_hot_path_rules(file string, src string, tree &MemFlatTree, pol config.P
 		}
 	}
 	c.visit_stmts(tree.root.stmts, 0, false)
+	// One scan of an initializer serves all copies into its slice.
+	mut keys := map[int]int{}
+	defer { unsafe { keys.free() } }
 	for copy in c.hot.copies {
 		mut changed := false
 		for at in c.writes[copy.declaration] {
@@ -76,6 +83,14 @@ fn check_hot_path_rules(file string, src string, tree &MemFlatTree, pol config.P
 		if !changed {
 			c.report_finding('mem-copy-zero-len-bug', sev[2], copy.pos,
 				'arrays.copy() into []T{cap: ...} with len == 0 copies zero elements; allocate with len: or populate with <<')
+			start := int(copy.pos.pos)
+			if start !in keys {
+				keys[start] = hot_cap_key(c.src, start, int(copy.pos.len))
+			}
+			c.findings[c.findings.len - 1] = config.Finding{
+				...c.findings.last()
+				fix_offset: keys[start]
+			}
 		}
 	}
 	for pos in c.hot.runes {
@@ -275,6 +290,76 @@ fn hot_cap_only(raw &MemFlatNode) bool {
 		&& !expr.has_update_expr && expr.exprs.len == 0
 }
 
+// hot_cap_key returns the 1-based offset of the `cap` key in the initializer that
+// spans src[start..end], or 0 when it is not known exactly or a `len` key is there.
+fn hot_cap_key(src string, start int, end int) int {
+	if start < 0 || end > src.len || end - start < 2 || src[start] != `[` || src[end - 1] != `}` {
+		return 0
+	}
+	code := unsafe { src.substr_unsafe(start, end) }
+	// The preferences and the scanner do not free what they allocate.
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	mut prefs := pref.new_preferences()
+	mut s := scanner.new_scanner(prefs, .skip_interpolation)
+	mut file := token.File.unindexed('', code.len)
+	// The first pass finds the brace that the last one closes.
+	mut open := []int{cap: 4}
+	s.init(file, code)
+	mut body := -1
+	for {
+		match s.scan() {
+			.eof { break }
+			.lcbr { open << s.pos }
+			.rcbr {
+				if open.len == 0 {
+					return 0
+				}
+				last := open.pop()
+				if s.pos == code.len - 1 {
+					body = last
+				}
+			}
+			else {}
+		}
+	}
+	if body < 0 {
+		return 0
+	}
+	s.init(file, code)
+	mut depth := 0
+	mut found := 0
+	mut key := ''
+	mut key_at := 0
+	for {
+		tok := s.scan()
+		if tok == .eof {
+			break
+		}
+		if s.pos <= body {
+			continue
+		}
+		if tok == .colon && depth == 0 {
+			if key == 'len' || (key == 'cap' && found != 0) {
+				return 0
+			}
+			if key == 'cap' {
+				found = start + key_at + 1
+			}
+		}
+		if tok in [.lcbr, .lpar, .lsbr] {
+			depth++
+		} else if tok in [.rcbr, .rpar, .rsbr] {
+			depth--
+		}
+		key = if tok == .name { s.lit } else { '' }
+		key_at = s.pos
+	}
+	return found
+}
+
 fn hot_arrays_copy(call &MemFlatNode) bool {
 	if call.args.len != 2 || !call.args[0].is_mut {
 		return false
@@ -302,7 +387,14 @@ fn (mut c ScopedAllocChecker) hot_copy(call &MemFlatNode, root int) {
 					break
 				}
 			}
-			c.hot.copies << CapOnlyCopy{call.pos, binding.pos.pos, until}
+			// Only the line and column of this position are reported, so its offset
+			// and length carry the span of the initializer, from start to end.
+			init := unwrap_par_expr(binding.expr)
+			c.hot.copies << CapOnlyCopy{MemFlatPos{
+				...call.pos
+				pos: init.pos.pos
+				len: i32(init.end_pos)
+			}, binding.pos.pos, until}
 		}
 	}
 }

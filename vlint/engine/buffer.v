@@ -45,38 +45,53 @@ fn run_buffer_input(root string, policy_path string, baseline_override string, p
 	if report := check_root(root) {
 		return report
 	}
-	root_abs := os.real_path(root)
-	rel, failure := resolve_buffer_path(root, root_abs, path)
+	mut input := BufferInput{}
+	if report := load_buffer_input(root, pol, path, content, mut input) {
+		return report
+	}
+	return lint_targets(root, input.root_abs, pol, baseline_override, input.target_dirs,
+		input.target_set, mut input.v_sources, mut input.build_sources, RunOptions{
+			...opts
+			unsaved_vlib: input.unsaved_vlib
+		})
+}
+
+// BufferInput is the buffer as a lint target, before its context is read from disk.
+struct BufferInput {
+mut:
+	root_abs      string
+	rel           string
+	v_sources     map[string]string
+	build_sources map[string]string
+	target_set    map[string]bool
+	target_dirs   map[string]bool
+	unsaved_vlib  []string
+}
+
+fn load_buffer_input(root string, pol config.Policy, path string, content string, mut input BufferInput) ?RunReport {
+	input.root_abs = os.real_path(root)
+	rel, failure := resolve_buffer_path(root, input.root_abs, path)
 	if failure.error_code != '' {
 		return failure
 	}
-
-	mut v_sources := map[string]string{}
-	mut build_sources := map[string]string{}
-	mut target_set := map[string]bool{}
-	mut target_dirs := map[string]bool{}
-	mut unsaved_vlib := []string{}
+	input.rel = rel
 	// The content is copied into the input arena, like a file read from disk, so that the
 	// report never refers to the caller's buffer.
 	if is_policy_build_file(pol, rel) {
-		build_sources[rel] = content.clone()
-		target_set[rel] = true
+		input.build_sources[rel] = content.clone()
+		input.target_set[rel] = true
 	} else if rel.ends_with('.v') && pol.should_lint_path(rel) {
-		v_sources[rel] = content.clone()
-		target_set[rel] = true
-		target_dirs[dirname_posix(rel)] = true
-		if report := add_buffer_aliases(root, root_abs, pol, rel, mut v_sources) {
+		input.v_sources[rel] = content.clone()
+		input.target_set[rel] = true
+		input.target_dirs[dirname_posix(rel)] = true
+		if report := add_buffer_aliases(root, input.root_abs, pol, rel, mut input.v_sources) {
 			return report
 		}
 		if pol.any_rule_needs_vlib_shadowing() && !rel.ends_with('_test.v') {
-			unsaved_vlib = vlib_names_of_dir(root_abs, dirname_posix(rel))
+			input.unsaved_vlib = vlib_names_of_dir(input.root_abs, dirname_posix(rel))
 		}
 	}
-	return lint_targets(root, root_abs, pol, baseline_override, target_dirs, target_set, mut
-		v_sources, mut build_sources, RunOptions{
-			...opts
-			unsaved_vlib: unsaved_vlib
-		})
+	return none
 }
 
 // add_buffer_aliases gives the buffer to the sibling symlinks that resolve to rel, so that the

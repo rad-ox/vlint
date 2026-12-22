@@ -303,6 +303,8 @@ pub:
 	baselined       bool     // Silenced by the baseline, not by an inline suppression.
 	profiles        []string // Matrix entries that report the finding.
 	not_checked     []string // Matrix entries where gc_none or the version rules it out.
+	// 1-based byte offset in the file of the text a suggested fix replaces; 0 when unknown.
+	fix_offset int
 }
 
 // clone_related returns an independent copy that owns the array and every string.
