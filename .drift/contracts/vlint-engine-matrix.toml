@@ -1,0 +1,116 @@
+drift = "0.3"
+id = "vlint-engine-matrix"
+intent = "With --matrix, lint every declared [[matrix]] entry (gc_none, v_version, prod) and report each finding once with the entries that show it and the entries where its rule was not checked; without --matrix only [profile] applies."
+
+[use]
+profile = "vlint-workflow@1"
+
+[scope]
+surface = "vlint.engine.matrix"
+writes = ["LINT_REPORT#matrix"]
+reads = ["POLICY_MODEL", "POLICY_TOML", "V_SOURCE", "BUILD_SOURCE", "BASELINE_FILE"]
+indirect = "none"
+out = ["LINT_REPORT#matrix"]
+
+[bind]
+code = ["vlint/engine/matrix.v", "vlint/config/matrix.v"]
+
+[cases.finding-in-every-entry-is-reported-once]
+at = ["unit"]
+when.operation = "lint-matrix"
+when.source = "gc-independent-error-with-gc-and-manual"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.diagnostic_count = 1
+then.profiles = ["gc", "manual"]
+then.not_checked = []
+then.matrix = { len = { min = 2, max = 2 } }
+
+[cases.manual-memory-rule-names-the-unchecked-gc-entry]
+at = ["unit"]
+when.operation = "lint-matrix"
+when.source = "gc-none-only-error-with-gc-and-manual"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.diagnostic_count = 1
+then.profiles = ["manual"]
+then.not_checked = ["gc"]
+
+[cases.version-gated-rule-names-the-unchecked-version]
+at = ["unit"]
+when.operation = "lint-matrix"
+when.source = "v053-only-error-with-v053-and-v054"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.diagnostic_count = 1
+then.profiles = ["v053"]
+then.not_checked = ["v054"]
+
+[cases.prod-finding-is-clean-not-unchecked-in-dev]
+at = ["unit"]
+when.operation = "lint-matrix"
+when.source = "assert-with-dev-and-release"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 1
+then.profiles = ["release"]
+then.not_checked = []
+
+[cases.parse-error-is-reported-once]
+at = ["unit"]
+when.operation = "lint-matrix"
+when.source = "broken-file-with-gc-and-manual"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = ["VL000"]
+then.diagnostic_count = 1
+
+[cases.matrix-without-entries-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "lint-matrix"
+when.source = "policy-without-matrix-entries"
+when.format = "json"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E003"
+
+[cases.duplicate-entry-name-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "lint-matrix"
+when.source = "policy-with-duplicate-entry-name"
+when.format = "json"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E003"
+
+[cases.ordinary-lint-ignores-matrix-entries]
+at = ["unit"]
+when.operation = "lint"
+when.source = "assert-with-dev-and-release-and-clean-profile"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = ["mem-loop-alloc"]
+then.diagnostic_count = 1
+then.first_diagnostic = { keys = { forbid = ["profiles", "not_checked"] } }
+
+[cases.matrix-sarif-lists-entries-in-properties]
+at = ["unit"]
+when.operation = "lint-matrix"
+when.source = "gc-independent-error-with-gc-and-manual"
+when.format = "sarif"
+then.sarif_results = { len = { min = 1, max = 1 } }
+then.sarif_profiles = ["gc", "manual"]
+
+[approval]
+behavior_ref = "dr2b:d9d21d7a0edb"
+assurance_ref = "dr2a:fd7b90f5c73a"
+by = "Lukasz Radkiewicz"
+at = 2026-12-22T18:12:10Z

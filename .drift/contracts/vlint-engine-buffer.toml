@@ -1,0 +1,62 @@
+drift = "0.3"
+id = "vlint-engine-buffer"
+intent = "With --stdin-path <file>, lint the source read from stdin in place of that file, with same-directory context from disk, so an editor can check an unsaved buffer without writing it."
+
+[use]
+profile = "vlint-workflow@1"
+
+[scope]
+surface = "vlint.engine.buffer"
+writes = ["LINT_REPORT#buffer"]
+reads = ["POLICY_MODEL", "V_SOURCE", "STDIN_SOURCE", "BUILD_SOURCE", "BASELINE_FILE"]
+indirect = "none"
+out = ["LINT_REPORT#buffer"]
+
+[bind]
+code = ["vlint/engine/buffer.v"]
+
+[cases.buffer-finding-is-reported-while-disk-is-clean]
+at = ["unit"]
+when.operation = "lint-stdin"
+when.source = "error-only-in-buffer"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.diagnostic_count = 1
+then.primary_file = "a.v"
+then.primary_line = 2
+
+[cases.disk-finding-is-ignored-when-buffer-is-clean]
+at = ["unit"]
+when.operation = "lint-stdin"
+when.source = "error-only-on-disk"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.unsaved-new-file-is-linted]
+at = ["unit"]
+when.operation = "lint-stdin"
+when.source = "error-in-buffer-of-new-file"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.diagnostic_count = 1
+then.primary_file = "new.v"
+
+[cases.buffer-path-outside-root-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "lint-stdin"
+when.source = "path-outside-root"
+when.format = "json"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E003"
+
+[approval]
+behavior_ref = "dr2b:8e22e2654f1c"
+assurance_ref = "dr2a:baab21a77154"
+by = "Lukasz Radkiewicz"
+at = 2026-12-22T18:12:10Z

@@ -1,0 +1,64 @@
+drift = "0.3"
+id = "vlint-config-v-diff"
+intent = "vlint v-diff <from> <to> lists the policy-enabled rules that stop or start applying between two exact V versions, with their upstream issues, and never claims that a defect is fixed."
+
+[use]
+profile = "vlint-workflow@1"
+
+[scope]
+surface = "vlint.config.v_diff"
+writes = ["V_DIFF_REPORT"]
+reads = ["POLICY_MODEL", "POLICY_TOML"]
+indirect = "none"
+out = ["V_DIFF_REPORT"]
+
+[bind]
+code = ["vlint/config/v_diff.v"]
+
+[cases.rule-pinned-to-old-version-stops-applying]
+at = ["unit"]
+when.operation = "v-diff"
+when.source = "map-delete-exit-enabled-from-053-to-054"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.stops = { len = { min = 1, max = 1 } }
+then.starts = []
+then.first_stop_rule = "mem-map-delete-exit-leak"
+then.first_stop_issue = "https://github.com/vlang/v/issues/35687"
+
+[cases.disabled-rule-is-not-listed]
+at = ["unit"]
+when.operation = "v-diff"
+when.source = "map-delete-exit-off-from-053-to-054"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.stops = []
+then.starts = []
+
+[cases.reverse-direction-starts-applying]
+at = ["unit"]
+when.operation = "v-diff"
+when.source = "map-delete-exit-enabled-from-054-to-053"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.stops = []
+then.starts = { len = { min = 1, max = 1 } }
+
+[cases.version-range-argument-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "v-diff"
+when.source = "range-instead-of-exact-version"
+when.format = "json"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E003"
+
+[approval]
+behavior_ref = "dr2b:310ebb6552aa"
+assurance_ref = "dr2a:89b73af28e03"
+by = "Lukasz Radkiewicz"
+at = 2026-12-22T18:12:10Z

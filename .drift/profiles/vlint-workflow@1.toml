@@ -1,0 +1,36 @@
+drift = "0.3"
+profile = "vlint-workflow@1"
+
+[schema.when]
+operation = { type = "string" }
+source = { type = "string" }
+format = { type = "string" }
+
+[schema.then]
+exit_code = { type = "int", ptr = "/exit_code" }
+ok = { type = "bool", ptr = "/ok" }
+error_code = { type = "string", ptr = "/error_code" }
+rule_ids = { type = "array", ptr = "/rule_ids" }
+diagnostic_count = { type = "int", ptr = "/diagnostic_count" }
+first_diagnostic = { type = "map", ptr = "/diagnostics/0" }
+primary_file = { type = "string", ptr = "/diagnostics/0/file" }
+primary_line = { type = "int", ptr = "/diagnostics/0/line" }
+profiles = { type = "array", ptr = "/diagnostics/0/profiles" }
+not_checked = { type = "array", ptr = "/diagnostics/0/not_checked" }
+matrix = { type = "array", ptr = "/matrix" }
+sarif_results = { type = "array", ptr = "/runs/0/results" }
+sarif_profiles = { type = "array", ptr = "/runs/0/results/0/properties/profiles" }
+fix_count = { type = "int", ptr = "/fix_count" }
+suggestion_count = { type = "int", ptr = "/suggestion_count" }
+applied_files = { type = "array", ptr = "/applied_files" }
+first_mode = { type = "string", ptr = "/fixes/0/mode" }
+first_line = { type = "int", ptr = "/fixes/0/line" }
+first_rule = { type = "string", ptr = "/fixes/0/rule_id" }
+first_expected = { type = "string", ptr = "/fixes/0/expected" }
+first_replacement = { type = "string", ptr = "/fixes/0/replacement" }
+file_after = { type = "string", ptr = "/observed/file_after" }
+mode_after = { type = "string", ptr = "/observed/mode_after" }
+stops = { type = "array", ptr = "/stops_applying" }
+starts = { type = "array", ptr = "/starts_applying" }
+first_stop_rule = { type = "string", ptr = "/stops_applying/0/rule_id" }
+first_stop_issue = { type = "string", ptr = "/stops_applying/0/upstream_issue" }

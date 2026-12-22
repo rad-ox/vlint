@@ -1,0 +1,154 @@
+drift = "0.3"
+id = "vlint-engine-fix"
+intent = "Preview or explicitly apply source fixes: only standalone suppression directives that are stale in [profile] and every [[matrix]] entry are automatic, behaviour-changing edits stay suggestions, and nothing is written unless --apply is given and the file is unchanged."
+
+[use]
+profile = "vlint-workflow@1"
+
+[scope]
+surface = "vlint.engine.fix"
+writes = ["V_SOURCE"]
+reads = ["POLICY_MODEL", "V_SOURCE", "BUILD_SOURCE", "BASELINE_FILE", "LINT_REPORT#matrix"]
+indirect = "none"
+out = ["FIX_REPORT"]
+
+[bind]
+code = ["vlint/engine/fix.v"]
+
+[cases.diff-previews-stale-directive-without-writing]
+at = ["unit"]
+writes = []
+when.operation = "fix-diff"
+when.source = "stale-standalone-directive"
+then.exit_code = 0
+then.ok = true
+then.fix_count = 1
+then.first_mode = "automatic"
+then.first_line = 2
+then.first_expected = "// vlint:allow(mem-loop-alloc): old reason\n"
+then.first_replacement = ""
+then.applied_files = []
+then.file_after = "module demo\n// vlint:allow(mem-loop-alloc): old reason\nfn a() int {\n\treturn 1\n}\n"
+
+[cases.apply-removes-stale-directive-line]
+at = ["unit"]
+when.operation = "fix-apply"
+when.source = "stale-standalone-directive"
+then.exit_code = 0
+then.ok = true
+then.fix_count = 1
+then.applied_files = ["a.v"]
+then.file_after = "module demo\nfn a() int {\n\treturn 1\n}\n"
+
+[cases.apply-twice-changes-nothing]
+at = ["unit"]
+writes = []
+when.operation = "fix-apply-again"
+when.source = "stale-standalone-directive"
+then.exit_code = 0
+then.ok = true
+then.fix_count = 0
+then.applied_files = []
+
+[cases.apply-keeps-crlf-and-permissions]
+at = ["unit"]
+when.operation = "fix-apply"
+when.source = "stale-directive-crlf-mode-0640"
+then.exit_code = 0
+then.fix_count = 1
+then.file_after = "module demo\r\nfn a() int {\r\n\treturn 1\r\n}\r\n"
+then.mode_after = "0640"
+
+[cases.directive-mixed-with-text-is-not-fixed]
+at = ["unit"]
+writes = []
+when.operation = "fix-apply"
+when.source = "stale-directive-after-other-comment-text"
+then.exit_code = 0
+then.ok = true
+then.fix_count = 0
+then.applied_files = []
+
+[cases.directive-for-disabled-rule-is-not-fixed]
+at = ["unit"]
+writes = []
+when.operation = "fix-apply"
+when.source = "directive-for-rule-that-is-off"
+then.exit_code = 0
+then.ok = true
+then.fix_count = 0
+then.applied_files = []
+
+[cases.zero-length-copy-is-only-suggested]
+at = ["unit"]
+writes = []
+when.operation = "fix-apply"
+when.source = "arrays-copy-into-cap-only-slice"
+then.exit_code = 0
+then.ok = true
+then.fix_count = 0
+then.suggestion_count = 1
+then.first_mode = "suggestion"
+then.first_rule = "mem-copy-zero-len-bug"
+then.first_expected = "cap"
+then.first_replacement = "len"
+then.applied_files = []
+
+[cases.changed-file-is-refused]
+at = ["unit"]
+writes = []
+when.operation = "fix-apply-after-external-edit"
+when.source = "stale-standalone-directive"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E007"
+then.applied_files = []
+
+[cases.parse-error-stops-every-write]
+at = ["unit"]
+writes = []
+when.operation = "fix-apply"
+when.source = "stale-directive-beside-unparseable-file"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E007"
+then.applied_files = []
+
+[cases.directive-used-by-another-matrix-entry-is-kept]
+at = ["unit"]
+writes = []
+when.operation = "fix-apply"
+when.source = "directive-stale-in-dev-but-used-in-release-entry"
+then.exit_code = 0
+then.ok = true
+then.fix_count = 0
+then.applied_files = []
+
+[cases.diff-reads-the-editor-buffer]
+at = ["unit"]
+writes = []
+when.operation = "fix-diff-stdin"
+when.source = "stale-directive-only-in-buffer"
+then.exit_code = 0
+then.ok = true
+then.fix_count = 1
+then.first_line = 2
+then.applied_files = []
+then.file_after = "module demo\nfn a() int {\n\treturn 1\n}\n"
+
+[decisions.fix-diff-exit]
+kind = "choice"
+ask = "What exit code does vlint fix --diff return when automatic fixes are pending?"
+pick = "always-zero"
+cases = ["diff-previews-stale-directive-without-writing"]
+evidence = "inferred"
+why = "Choose always-zero because a preview is not a failure and --check-suppressions already fails CI on stale directives; trade-off is that --diff alone cannot gate CI."
+revisit_if = "users run vlint fix --diff as a CI check"
+options.always-zero = { does = "Return 0 for a successful preview, with or without pending fixes.", complexity = "1/4", effort_h = 0.1, risk = "1/4", undo = "easy" }
+options.one-when-pending = { does = "Return 1 when automatic fixes are pending, like a format check.", complexity = "1/4", effort_h = 0.1, risk = "2/4", undo = "easy" }
+
+[approval]
+behavior_ref = "dr2b:4966e0f058a4"
+assurance_ref = "dr2a:e44869d350d4"
+by = "Lukasz Radkiewicz"
+at = 2026-12-22T18:12:10Z
