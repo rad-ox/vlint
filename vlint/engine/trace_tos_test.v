@@ -103,6 +103,13 @@ fn observe_tos_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	}, true)
 	payload := if format == 'sarif' { format_sarif(rep) } else { format_json(rep) }
 	ctx.check_projection(case_id, payload)!
+	// An empty contains list would match any report.
+	if raw := ctx.then_any(case_id, 'rule_ids') {
+		contains := raw.as_map()['contains'] or { return error('rule_ids must use contains') }
+		if contains.as_array().len == 0 {
+			return error('empty contains predicate for rule_ids')
+		}
+	}
 	if !ctx.in_mutation {
 		// DRIFT observations reserve "$" keys, so the SARIF schema key is escaped.
 		observed := payload.replace(r'"$schema":', r'"$$schema":')
