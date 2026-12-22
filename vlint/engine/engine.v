@@ -273,6 +273,19 @@ fn check_root(root string) ?RunReport {
 // lint_targets completes the selected targets with same-directory sources, configured build
 // files and the baseline from disk, then reports the targets only.
 fn lint_targets(root string, root_abs string, pol config.Policy, baseline_override string, target_dirs map[string]bool, target_set map[string]bool, mut v_sources map[string]string, mut build_sources map[string]string, opts RunOptions) RunReport {
+	if report := load_target_context(root, root_abs, pol, target_dirs, mut v_sources, mut
+		build_sources)
+	{
+		return report
+	}
+
+	baseline_jsonl := load_baseline_text(root, pol, baseline_override)
+	return run_on_root_filtered(root_abs, pol, v_sources, build_sources, baseline_jsonl, true,
+		target_set, opts)
+}
+
+// load_target_context adds the same-directory sources and the configured build files to the targets.
+fn load_target_context(root string, root_abs string, pol config.Policy, target_dirs map[string]bool, mut v_sources map[string]string, mut build_sources map[string]string) ?RunReport {
 	for rel_dir, _ in target_dirs {
 		dir_disk := if rel_dir == '' { root } else { os.join_path(root, rel_dir) }
 		entries := os.ls(dir_disk) or { return unreadable_os_input(dir_disk, err) }
@@ -296,10 +309,7 @@ fn lint_targets(root string, root_abs string, pol config.Policy, baseline_overri
 	if report := load_build_sources(root_abs, pol, mut build_sources) {
 		return report
 	}
-
-	baseline_jsonl := load_baseline_text(root, pol, baseline_override)
-	return run_on_root_filtered(root_abs, pol, v_sources, build_sources, baseline_jsonl, true,
-		target_set, opts)
+	return none
 }
 
 // run_on_memory executes all configured rules against in-memory V and build sources with suppression and baseline ratchet support.

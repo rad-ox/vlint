@@ -381,3 +381,75 @@ fn test_run_cli_matrix_exit_codes() {
 	}
 	assert run_cli(['check-config', root]) == 0
 }
+
+fn test_fix_rejects_conflicting_modes() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+
+	cli := parse_cli(['fix', '--diff', '--stdin-path=a.v', '--format', 'json', '--jobs', '2', '--config',
+		'p.toml', 'root']) or { panic(err) }
+	assert cli.command == .fix
+	assert cli.fix_diff && !cli.fix_apply
+	assert cli.stdin_path == 'a.v'
+	assert cli.root == 'root'
+	assert cli.cfg == 'p.toml'
+	applying := parse_cli(['fix', 'root', '--apply']) or { panic(err) }
+	assert applying.fix_apply && applying.root == 'root'
+
+	mut bad := [['fix'], ['fix', '--diff', '--apply'], ['fix', '--apply', '--stdin-path', 'a.v'],
+		['fix', '--diff', 'root', 'extra'], ['--diff'], ['--apply', '.'], ['check-config', '--diff'],
+		['v-diff', '--apply', '0.5.3', '0.5.4']]
+	for options in [['--summary'], ['--fail-on-warn'], ['--trace'], ['--check-suppressions'],
+		['--matrix'], ['--baseline', 'b.jsonl'], ['--write-baseline', 'b.jsonl'],
+		['--check-baseline', 'b.jsonl'], ['--prune-baseline', 'b.jsonl'], ['--files', 'a.v'],
+		['--files-from', 'list'], ['--null'], ['--compare-to', 'base'], ['--verbose'], ['--markdown'],
+		['--template', 'minimal'], ['--out', 'o.toml'], ['--list-rules'], ['--unknown'],
+		['--format', 'sarif'], ['--format', 'github']] {
+		mut args := []string{cap: 2 + options.len}
+		args << ['fix', '--diff']
+		args << options
+		bad << args
+	}
+	for args in bad {
+		if _ := parse_cli(args) {
+			assert false, args.str()
+		} else {
+			assert err.msg().starts_with('VL-E003:'), args.str()
+			unsafe { err.free() }
+		}
+		assert run_cli(args) == 2, args.str()
+	}
+}
+
+fn test_run_cli_fix_exit_codes() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+
+	root := os.join_path(os.getwd(), '.build', 'vlint-cli-fix-${os.getpid()}')
+	os.mkdir_all(root) or { panic(err) }
+	defer { os.rmdir_all(root) or { panic(err) } }
+	os.write_file(os.join_path(root, 'vlint.toml'),
+		'version = 2\n[profile]\ngc_none = true\n[paths]\ninclude = ["**/*.v"]\n[rules.memory]\nmem-loop-alloc = "error"\n') or {
+		panic(err)
+	}
+	source := os.join_path(root, 'a.v')
+	stale := 'module demo\n// vlint:allow(mem-loop-alloc): old\nfn a() {}\n'
+	os.write_file(source, stale) or { panic(err) }
+	input := os.join_path(root, 'stdin.txt')
+
+	for format in ['text', 'json']! {
+		assert run_cli(['fix', '--diff', '--format', format, '--jobs', '2', root]) == 0
+		feed_stdin(input, stale)
+		assert run_cli(['fix', '--diff', '--format', format, '--stdin-path', 'a.v', root]) == 0
+		feed_stdin(input, stale)
+		assert run_cli(['fix', '--diff', '--format', format, '--stdin-path', '../a.v', root]) == 2
+		assert run_cli(['fix', '--diff', '--format', format, os.join_path(root, 'none')]) == 2
+	}
+	assert os.read_file(source) or { panic(err) } == stale
+	assert run_cli(['fix', '--apply', '--config', os.join_path(root, 'vlint.toml'), root]) == 0
+	assert os.read_file(source) or { panic(err) } == 'module demo\nfn a() {}\n'
+}

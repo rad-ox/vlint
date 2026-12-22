@@ -24,6 +24,7 @@ enum Command {
 	explain_path
 	init
 	v_diff
+	fix
 }
 
 // Options that take a value, as --flag=value or --flag value.
@@ -59,6 +60,8 @@ mut:
 	out                string
 	v_from             string
 	v_to               string
+	fix_diff           bool
+	fix_apply          bool
 }
 
 fn print_usage() {
@@ -68,6 +71,8 @@ fn print_usage() {
        vlint explain <rule-id>  (alias: --explain)
        vlint init --template <name> [--out <vlint.toml>]
        vlint v-diff [--config <vlint.toml>] [--format text|json] <from> <to> [root_dir]
+       vlint fix (--diff|--apply) [--config <vlint.toml>] [--format text|json] [--jobs <N>] [root_dir]
+       vlint fix --diff --stdin-path <file> [root_dir]
        vlint --list-rules [--verbose|-v|--markdown]
        vlint --version|-V
 
@@ -84,6 +89,8 @@ Options (values accept --flag=value or --flag value):
   --fail-on-warn          Exit 1 if any residual warnings remain
   --trace                 Explain findings (not with --summary or baseline maintenance)
   --matrix                Lint every [[matrix]] entry of the policy and merge the findings
+  --diff                  With fix: preview the automatic fixes and suggestions
+  --apply                 With fix: write the automatic fixes
   --compare-to <base_dir>  Lint base_dir too and report what root_dir introduces
   --baseline <path>        Override the lint baseline
   --write-baseline <path>  Atomically record current findings
@@ -161,6 +168,7 @@ fn (mut cli CliArgs) add_positional(arg string) ! {
 			'explain-path' { Command.explain_path }
 			'init' { Command.init }
 			'v-diff' { Command.v_diff }
+			'fix' { Command.fix }
 			else { Command.lint }
 		}
 		if command != .lint {
@@ -185,7 +193,8 @@ fn (mut cli CliArgs) add_positional(arg string) ! {
 			return
 		}
 	}
-	if cli.command in [.lint, .check_config, .explain_path, .v_diff] && cli.root == '' && arg != '' {
+	if cli.command in [.lint, .check_config, .explain_path, .v_diff, .fix] && cli.root == ''
+		&& arg != '' {
 		cli.root = arg
 		return
 	}
@@ -205,6 +214,8 @@ fn (mut cli CliArgs) set_switch(name string) !bool {
 		'--fail-on-warn' { cli.fail_on_warn = true }
 		'--trace' { cli.trace = true }
 		'--matrix' { cli.matrix = true }
+		'--diff' { cli.fix_diff = true }
+		'--apply' { cli.fix_apply = true }
 		else { return false }
 	}
 	return true
@@ -317,14 +328,29 @@ fn (cli CliArgs) validate() ! {
 			return error('VL-E003: v-diff supports --format text or json')
 		}
 	}
+	if cli.command == .fix {
+		if cli.fix_diff == cli.fix_apply {
+			return error('VL-E003: fix requires exactly one of --diff and --apply')
+		}
+		if cli.format !in ['text', 'json']! {
+			return error('VL-E003: fix supports --format text or json')
+		}
+		if cli.stdin_path != '' && cli.fix_apply {
+			return error('VL-E003: --stdin-path cannot be combined with --apply')
+		}
+	} else if cli.command != .help && (cli.fix_diff || cli.fix_apply) {
+		return error('VL-E003: --diff and --apply require fix')
+	}
 	if cli.command !in [.lint, .help] && (baseline_modes != 0 || cli.baseline != ''
 		|| cli.files.len > 0 || cli.manifest != '' || cli.summary
-		|| (cli.format != 'text' && cli.command != .v_diff)
-		|| cli.max_jobs != 0 || cli.check_suppressions || cli.fail_on_warn || cli.trace
-		|| cli.compare_to != '' || cli.matrix || cli.stdin_path != '') {
+		|| (cli.format != 'text' && cli.command !in [.v_diff, .fix])
+		|| (cli.max_jobs != 0 && cli.command != .fix) || cli.check_suppressions
+		|| cli.fail_on_warn || cli.trace || cli.compare_to != '' || cli.matrix
+		|| (cli.stdin_path != '' && cli.command != .fix)) {
 		return error('VL-E003: lint options cannot be combined with this command')
 	}
-	if cli.cfg != '' && cli.command !in [.lint, .help, .check_config, .explain_path, .v_diff] {
+	if cli.cfg != ''
+		&& cli.command !in [.lint, .help, .check_config, .explain_path, .v_diff, .fix] {
 		return error('VL-E003: --config is not applicable to this command')
 	}
 }
@@ -651,6 +677,33 @@ fn run_lint(cli CliArgs, root string, cfg string) int {
 	return render_report(rep, cli)
 }
 
+fn run_fix(cli CliArgs, root string, cfg string) int {
+	opts := engine.FixOptions{
+		apply:    cli.fix_apply
+		max_jobs: cli.max_jobs
+	}
+	rep := if cli.stdin_path == '' {
+		engine.run_fix(root, cfg, opts)
+	} else if content := load_stdin() {
+		engine.run_fix_on_buffer(root, cfg, cli.stdin_path, content, opts)
+	} else {
+		failed := engine.fix_input_failure('stdin: ${err.msg()}')
+		unsafe { err.free() }
+		failed
+	}
+	if cli.format == 'json' {
+		if rep.error_code != '' {
+			eprintln(rep.error_message)
+		}
+		println(engine.format_fix_json(rep))
+	} else if rep.error_code != '' {
+		eprint(engine.format_fix_text(rep))
+	} else {
+		print(engine.format_fix_text(rep))
+	}
+	return rep.exit_code
+}
+
 fn run_cli(args []string) int {
 	cli := parse_cli(args) or {
 		rejected := rejected_v_diff(args)
@@ -703,6 +756,9 @@ fn run_cli(args []string) int {
 			out := if cli.out == '' { 'vlint.toml' } else { cli.out }
 			config.write_init_template(cli.template, out) or { return cli_error(err) }
 			println('wrote ${out} (template: ${cli.template})')
+		}
+		.fix {
+			return run_fix(cli, root, cfg)
 		}
 		.v_diff {
 			return render_v_diff(config.run_v_diff(cfg, cli.v_from, cli.v_to), cli.format == 'json')
