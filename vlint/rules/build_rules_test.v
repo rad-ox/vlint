@@ -818,3 +818,18 @@ fn test_makefile_parser_adversarial_inputs_terminate_safely() {
 		})
 	}
 }
+
+fn test_build_rules_accept_blank_lines_in_crlf_makefiles() {
+	for rule in ['build-fast-math-fp-conflict', 'build-prod-lto-perf'] {
+		pol := config.Policy{
+			version: 2
+			rules:   {
+				rule: config.Severity.warn
+			}
+		}
+		content := 'app: FLAGS := -prod -cflags -ffast-math\r\n\r\napp:\r\n\tv $(FLAGS) -o app .\r\n\r\n'
+		findings := check_build_file('Makefile', content, pol)
+		assert findings.map(it.line) == [4], rule
+		assert findings[0].rule_id == rule
+	}
+}

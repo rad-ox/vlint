@@ -723,7 +723,7 @@ pub fn check_build_file(file_path string, content string, pol config.Policy) []c
 				}
 			}
 			if (sev_fast_math != .off || sev_prod_lto != .off) && command.len > 0 && command[0] != `#` {
-				if raw_line[0] != `\t` && vars.scoped.len > 0 {
+				if raw_line.len > 0 && raw_line[0] != `\t` && vars.scoped.len > 0 {
 					target = build_recipe_target(command) or { target }
 				}
 				mut local := scoped_build_flags(target, vars)
