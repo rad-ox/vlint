@@ -32,7 +32,11 @@ pub fn run_matrix(root string, policy_path string, opts RunOptions) RunReport {
 	inputs.push()
 	report := run_matrix_inputs(root, policy_path, opts)
 	inputs.pop()
-	return retain_report(inputs, report)
+	// Early failures carry no flag, and a traced report always has trace_limits.
+	return retain_report(inputs, RunReport{
+		...report
+		traced: opts.trace
+	})
 }
 
 // run_matrix_on_memory lints in-memory sources once for every [[matrix]] entry.
@@ -42,7 +46,10 @@ pub fn run_matrix_on_memory(pol config.Policy, v_sources map[string]string, buil
 	scratch.push()
 	report := run_matrix_entries('', pol, v_sources, build_sources, baseline_jsonl, opts)
 	scratch.pop()
-	return retain_report(scratch, report)
+	return retain_report(scratch, RunReport{
+		...report
+		traced: opts.trace
+	})
 }
 
 fn run_matrix_inputs(root string, policy_path string, opts RunOptions) RunReport {
@@ -74,14 +81,18 @@ fn check_matrix_run(pol config.Policy, opts RunOptions) ?RunReport {
 }
 
 // matrix_trace_context keeps the build files of a development entry from
-// activating -prod rules.
+// activating -prod rules. A traced run still lists what they leave unresolved.
 fn matrix_trace_context(pol config.Policy, build_sources map[string]string, trace bool) TraceContext {
-	if pol.development {
-		return TraceContext{
-			enabled: trace
-		}
+	if !pol.development {
+		return new_trace_context(pol, build_sources, trace)
 	}
-	return new_trace_context(pol, build_sources, trace)
+	if !trace {
+		return TraceContext{}
+	}
+	return TraceContext{
+		enabled: true
+		limits:  rules.analyze_build_prod(build_sources).limits
+	}
 }
 
 fn run_matrix_entries(root string, pol config.Policy, v_sources map[string]string, build_sources map[string]string, baseline_jsonl string, opts RunOptions) RunReport {

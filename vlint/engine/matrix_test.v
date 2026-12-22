@@ -419,7 +419,56 @@ fn test_matrix_trace_explains_findings_and_keeps_their_marks() {
 		trace: true
 	})
 	assert dev_only.findings.len == 0
-	assert dev_only.trace_limits.len == 0
+	// Only prod activation is off: the build analysis limits are still listed.
+	assert dev_only.trace_limits.map(it.code) == ['external-script']
+	assert format_json(dev_only).contains('"trace_limits":[{"code":"external-script"')
+}
+
+fn test_early_matrix_failures_keep_trace_limits_in_json() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	root := matrix_temp_root('traced-failure', matrix_fixture('policy-without-matrix-entries') or {
+		panic(err)
+	}) or { panic(err) }
+	defer { os.rmdir_all(root) or { panic(err) } }
+	policy_path := os.join_path(root, 'vlint.toml')
+	traced := RunOptions{
+		trace: true
+	}
+	no_entries := matrix_memory_policy(matrix_all_rules, '')
+	failures := [
+		run_matrix(root, policy_path, traced),
+		run_matrix(root, os.join_path(root, 'absent.toml'), traced),
+		run_matrix_on_memory(no_entries, {}, {}, '', traced),
+	]
+	assert failures.map(it.error_code) == ['VL-E003', 'VL-E001', 'VL-E003']
+	for rep in failures {
+		assert rep.exit_code == 2
+		assert format_json(rep).contains(',"trace_limits":[]')
+	}
+	assert !format_json(run_matrix(root, policy_path, RunOptions{})).contains('trace_limits')
+}
+
+fn test_dev_entry_turns_off_only_the_assert_rule() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	pol := matrix_memory_policy('[rules.build]\nbuild-prod-assert-hazard = "warn"\nbuild-prod-fp-contract-hazard = "warn"\nbuild-prod-lto-perf = "warn"\n',
+		matrix_prod_entries)
+	rep := run_matrix_on_memory(pol, {
+		'a.v': matrix_assert_source
+	}, {
+		'Makefile': 'build:\n\tv -prod -o app .\n'
+	}, '', RunOptions{})
+	// The other two judge the recipe itself, whatever the entry declares.
+	assert rep.findings.map(matrix_marks(it)) == [
+		'Makefile:2 build-prod-fp-contract-hazard dev,release|',
+		'Makefile:2 build-prod-lto-perf dev,release|',
+		'a.v:3 build-prod-assert-hazard release|',
+	]
 }
 
 fn test_matrix_output_is_identical_with_one_and_four_jobs() {
