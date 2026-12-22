@@ -90,9 +90,9 @@ fn scan_build_prod(build_sources map[string]string, trace bool) BuildProdAnalysi
 					if trace {
 						scan_recipe_functions(path, content, command, mut referenced, mut limits)
 						if !makefile || raw_line.starts_with('\t') {
-							scan_recipe_scripts(path, content, command, mut limits)
+							scan_recipe_scripts(path, content, command, mut referenced, mut limits)
 						} else if inline := inline_recipe(command) {
-							scan_recipe_scripts(path, content, inline, mut limits)
+							scan_recipe_scripts(path, content, inline, mut referenced, mut limits)
 						}
 					}
 				}
@@ -132,7 +132,7 @@ fn recipe_uses_prod(command string, global map[string]BuildFlagValue, local map[
 			vflags := local['VFLAGS'] or { global['VFLAGS'] }
 			if collect {
 				// VFLAGS applies without a reference: the command itself uses it.
-				word := first_recipe_word(part)
+				word := compiler_word(part, args)
 				flags.recipe = u64(word.str)
 				flags.recipe_len = word.len
 			}
@@ -156,14 +156,18 @@ fn recipe_uses_prod(command string, global map[string]BuildFlagValue, local map[
 	return found
 }
 
-fn first_recipe_word(part string) string {
-	mut start := 0
-	for start < part.len && (build_word_break(part[start]) || part[start] in [`@`, `-`, `+`]) {
-		start++
+// compiler_word returns the V executable that build_compiler_args found before args.
+fn compiler_word(part string, args string) string {
+	mut end := int(u64(args.str) - u64(part.str))
+	for end > 0 && build_word_break(part[end - 1]) {
+		end--
 	}
-	mut end := start
-	for end < part.len && !build_word_break(part[end]) {
-		end++
+	mut start := end
+	for start > 0 && !build_word_break(part[start - 1]) {
+		start--
+	}
+	for start < end && part[start] in [`@`, `-`, `+`] {
+		start++
 	}
 	return unsafe { part.substr_unsafe(start, end) }
 }
@@ -459,14 +463,44 @@ fn skip_shell_control_words(part string) string {
 	return unsafe { part.substr_unsafe(start, part.len) }
 }
 
+// mask_make_functions returns a copy of command, of the same length, in which the
+// blanks, quotes and operators inside a make function cannot split the command.
+fn mask_make_functions(command string) string {
+	mut bytes := command.bytes()
+	defer { unsafe { bytes.free() } }
+	mut i := 0
+	for i < command.len {
+		close := make_function_end(command, i)
+		if close < 0 {
+			i++
+			continue
+		}
+		for j in i + 2 .. close {
+			bytes[j] = `_`
+		}
+		i = close + 1
+	}
+	return bytes.bytestr()
+}
+
 // scan_recipe_functions reports make functions written in a v recipe and records
 // which variables such recipes use.
 fn scan_recipe_functions(path string, content string, command string, mut referenced map[string]bool, mut limits []config.TraceLimit) {
+	masked := mask_make_functions(command)
+	defer { unsafe { masked.free() } }
+	// The command as written still shows a v command inside `$(shell ...)`.
+	scan_v_commands(path, content, command, command, mut referenced, mut limits)
+	scan_v_commands(path, content, command, masked, mut referenced, mut limits)
+}
+
+// scan_v_commands finds the v commands in split and reads them at the same place in command.
+fn scan_v_commands(path string, content string, command string, split string, mut referenced map[string]bool, mut limits []config.TraceLimit) {
 	mut start := 0
-	for start < command.len {
-		end := next_build_shell_break(command, start)
-		part := unsafe { command.substr_unsafe(start, end) }
-		if _ := build_compiler_args(skip_shell_control_words(part), true) {
+	for start < split.len {
+		end := next_build_shell_break(split, start)
+		words := unsafe { split.substr_unsafe(start, end) }
+		if _ := build_compiler_args(skip_shell_control_words(words), true) {
+			part := unsafe { command.substr_unsafe(start, end) }
 			referenced['VFLAGS'] = true
 			add_variable_references(part, mut referenced)
 			for i in start .. end {
@@ -477,7 +511,7 @@ fn scan_recipe_functions(path string, content string, command string, mut refere
 				}
 			}
 		}
-		if end < command.len && command[end] == `#` {
+		if end < split.len && split[end] == `#` {
 			break
 		}
 		start = end + 1
@@ -548,11 +582,16 @@ fn inline_recipe(command string) ?string {
 }
 
 // scan_recipe_scripts reports each .sh or .vsh script that a recipe command runs.
-fn scan_recipe_scripts(path string, content string, command string, mut limits []config.TraceLimit) {
+fn scan_recipe_scripts(path string, content string, command string, mut referenced map[string]bool, mut limits []config.TraceLimit) {
 	mut start := 0
 	for start < command.len {
 		end := next_build_shell_break(command, start)
-		script := run_script(unsafe { command.substr_unsafe(start, end) })
+		script, list := run_script(unsafe { command.substr_unsafe(start, end) })
+		if list.len > 0 {
+			// The operand of `-c` is a command list: check each of its commands.
+			scan_recipe_functions(path, content, list, mut referenced, mut limits)
+			scan_recipe_scripts(path, content, list, mut referenced, mut limits)
+		}
 		if script.len > 0 {
 			add_limit('external-script', path, content, content_offset(content, u64(script.str)),
 				trace_external_script_message, mut limits)
@@ -617,14 +656,29 @@ fn trim_shell_quotes(word string) string {
 	return unsafe { word.substr_unsafe(left, right) }
 }
 
-// run_script returns the script word that this simple command runs, or an empty view.
-fn run_script(part string) string {
+// env_option_takes_value reports whether the next word belongs to this env option.
+fn env_option_takes_value(option string) bool {
+	if option.starts_with('--') {
+		return option in ['--argv0', '--chdir', '--unset']
+	}
+	for i in 1 .. option.len {
+		if option[i] in [`a`, `C`, `u`] {
+			return i == option.len - 1
+		}
+	}
+	return false
+}
+
+// run_script returns the script word that this simple command runs and the command
+// list that it hands to `-c`; either may be an empty view.
+fn run_script(part string) (string, string) {
 	mut runner := ScriptRunner.direct
 	mut skip_value := false
 	mut value_sets_option := false // The skipped value follows `-o`.
 	mut command_string := false // `-c`: the next operand is a command line.
 	mut stdin_mode := false // `-s`: the shell reads its commands from stdin.
 	mut options_done := false // `--` ended the shell options.
+	mut env_options := false // The words after `env` may still be its options.
 	mut start := 0
 	for start < part.len {
 		if is_shell_blank(part, start) {
@@ -635,7 +689,7 @@ fn run_script(part string) string {
 		mut left := start
 		mut right := end
 		start = end
-		if runner == .direct {
+		if runner == .direct && !env_options {
 			for left < right && part[left] in [`@`, `+`, `-`, `(`] {
 				left++
 			}
@@ -657,13 +711,26 @@ fn run_script(part string) string {
 			continue
 		}
 		if runner == .direct {
-			if word.index_u8(`=`) > 0 || word in ['!', '{', '[[', 'command', 'do', 'else', 'env',
-				'exec', 'if', 'nice', 'nohup', 'run:', 'sudo', 'then', 'time', 'while'] {
+			if env_options && word[0] == `-` {
+				if word == '--' {
+					env_options = false
+				} else {
+					skip_value = env_option_takes_value(word)
+				}
+				continue
+			}
+			if word.index_u8(`=`) > 0 {
 				continue
 			}
 			slash := word.last_index_u8(`/`)
 			name := unsafe { word.substr_unsafe(slash + 1, word.len) }
-			if name in ['.', 'bash', 'dash', 'ksh', 'sh', 'source', 'zsh', '$(BASH)', '$(SHELL)'] {
+			env_options = name == 'env'
+			if env_options || word in ['!', '{', '[[', 'command', 'do', 'else', 'exec', 'if', 'nice',
+				'nohup', 'run:', 'sudo', 'then', 'time', 'while'] {
+				continue
+			}
+			if name in ['.', 'bash', 'dash', 'ksh', 'sh', 'source', 'zsh', '$(BASH)', '$(SHELL)',
+				'\${BASH}', '\${SHELL}'] {
 				runner = .shell
 				continue
 			}
@@ -686,7 +753,7 @@ fn run_script(part string) string {
 					match word[i] {
 						`n` {
 							if enables {
-								return '' // Syntax check only.
+								return '', '' // Syntax check only.
 							}
 						}
 						`c` {
@@ -706,22 +773,19 @@ fn run_script(part string) string {
 			continue
 		} else if command_string {
 			quoted := raw.len > 1 && raw[0] in [`'`, `"`] && raw[raw.len - 1] == raw[0]
-			return run_script(if quoted {
-				unsafe { raw.substr_unsafe(1, raw.len - 1) }
-			} else {
-				raw
-			})
+			list := if quoted { unsafe { raw.substr_unsafe(1, raw.len - 1) } } else { raw }
+			return '', list
 		} else if stdin_mode {
 			break // Operands are positional parameters, not a script.
 		} else if (runner == .v && word in ['crun', 'run']) || is_variable_word(word) {
 			continue // Flags in a variable may precede the script.
 		}
 		if word.ends_with('.vsh') || (runner != .v && word.ends_with('.sh')) {
-			return word
+			return word, ''
 		}
 		break
 	}
-	return ''
+	return '', ''
 }
 
 fn is_variable_word(word string) bool {

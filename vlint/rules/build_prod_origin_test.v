@@ -126,6 +126,60 @@ fn test_external_script_limits_read_quoted_words_and_interpreter_options() {
 	}
 }
 
+fn test_make_function_limits_skip_make_expressions_before_the_compiler() {
+	for recipe in ['VFLAGS=$(if $(RELEASE),-prod,) v -o app .',
+		'VFLAGS="$(if $(RELEASE),-prod,)" v -o app .', r'VFLAGS=${if $(R),-prod} v -o app .',
+		"A=$(if x,';|&#') env v $(if $(R),-prod) .", 'X=$(shell pwd) v $(if $(R),-prod) .',
+		'echo $(shell cd a && v $(if $(R),-prod) .)'] {
+		sources := {
+			'Makefile': 'build:\n\t${recipe}\n'
+		}
+		assert recipe_limits(recipe) == ['make-function:2'], recipe
+		assert !build_sources_use_prod(sources), recipe
+		assert !analyze_build_prod(sources).uses_prod, recipe
+	}
+	assert recipe_limits('VFLAGS=$(if $(R),-prod,) echo v .') == []
+}
+
+fn test_limits_read_every_command_of_a_dash_c_operand() {
+	for recipe in ["sh -c 'cd tools && ./build.sh'", "sh -c 'cd tools && v run build.vsh'",
+		'bash -ec "cd tools; sh build.sh"', "(sh -c 'true || ./build.sh')",
+		'sh -c "sh -c \'cd a && ./b.sh\'"'] {
+		assert recipe_limits(recipe) == ['external-script:2'], recipe
+	}
+	assert recipe_limits("sh -c 'cd app && v $(if $(R),-prod,) .'") == ['make-function:2']
+	assert limit_summary('Makefile', "F = $(if $(R),-prod,)\nbuild:\n\tsh -c 'cd a && v $(F) .'\n") == [
+		'make-function:1',
+	]
+	for recipe in ['sh -c \'echo "cd tools && ./build.sh"\'', "sh -c 'cd tools && echo ./build.sh'",
+		"sh -c 'true # && ./build.sh'", "sh -nc 'cd tools && ./build.sh'"] {
+		assert recipe_limits(recipe) == [], recipe
+	}
+}
+
+fn test_external_script_limits_read_brace_shells_and_env_options() {
+	for recipe in [r'${SHELL} ./build.sh', r'${BASH} build.sh', 'env -i ./build.sh',
+		'@env -i FOO=1 sh build.sh', 'env - ./build.sh', 'env -u HOME ./build.sh',
+		'env -iC tools ./build.sh', 'env --chdir tools ./build.sh', 'env --unset=A -- ./build.sh',
+		'/usr/bin/env -i ./build.sh'] {
+		assert recipe_limits(recipe) == ['external-script:2'], recipe
+	}
+	for recipe in ['env -i echo ./build.sh', 'env -u build.sh true', r'echo ${SHELL} ./build.sh'] {
+		assert recipe_limits(recipe) == [], recipe
+	}
+}
+
+fn test_implicit_vflags_point_at_the_compiler_behind_a_wrapper() {
+	assert origin_summary('VFLAGS = -prod\nbuild:\n\tenv \\\n\tv -o app .\n') == [
+		'flag:1:10',
+		'recipe:4:2',
+	]
+	assert origin_summary('VFLAGS = -prod\nbuild:\n\t@ccache v -o app .\n') == [
+		'flag:1:10',
+		'recipe:3:10',
+	]
+}
+
 fn test_traced_search_keeps_the_boolean_result() {
 	for content in ['', 'build:\n\tv .\n', 'build:\n\tv -prod .\n', 'build:\n\tv run x.v -prod\n',
 		'F = -prod\nbuild:\n\tv -cflags "$(F)" .\n', 'F = $(if $(R),-prod,)\nbuild:\n\tv $(F) .\n'] {
