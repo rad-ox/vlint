@@ -492,6 +492,87 @@ fn good() {
 }
 '
 		}
+		'mem-map-delete-exit-leak_bad.v' {
+			'module demo
+fn step() ! {}
+fn return_after_delete(mut m map[int]int) bool {
+	for k, _ in m {
+		m.delete(k)
+		if k > 0 {
+			return true
+		}
+	}
+	return false
+}
+fn return_before_delete(mut m map[int]int) bool {
+	for k, v in m {
+		if v == 0 {
+			return true
+		}
+		m.delete(k)
+	}
+	return false
+}
+fn propagate(mut m map[int]int) ! {
+	for k, _ in m {
+		step()!
+		m.delete(k)
+	}
+}
+fn continue_outer(mut m map[int]int, rounds int) {
+	outer: for _ in 0 .. rounds {
+		for k, v in m {
+			if v > 0 {
+				m.delete(k)
+				continue outer
+			}
+		}
+	}
+}
+'
+		}
+		'mem-map-delete-exit-leak_good.v' {
+			'module demo
+fn break_after_delete(mut m map[int]int) {
+	for k, _ in m {
+		m.delete(k)
+		break
+	}
+}
+fn full_pass(mut m map[int]int) {
+	for k, v in m {
+		if v == 0 {
+			m.delete(k)
+			continue
+		}
+	}
+}
+fn delete_on_other_map(m map[int]int, mut seen map[int]int) bool {
+	for k, _ in m {
+		seen.delete(k)
+		if k > 0 {
+			return true
+		}
+	}
+	return false
+}
+fn return_after_loop(mut m map[int]int) bool {
+	mut found := false
+	for k, _ in m {
+		m.delete(k)
+		found = true
+		break
+	}
+	return found
+}
+fn return_without_delete(m map[int]int) int {
+	for k, _ in m {
+		return k
+	}
+	return 0
+}
+'
+		}
 		else {
 			error('unknown memory collections fixture: ${name}')
 		}
@@ -538,6 +619,7 @@ fn run_memory_collections_case(case_id string, test_name string, check_contains 
 				'mem-struct-reset-map-leak':        config.Severity.error
 				'mem-conditional-map-destroy-leak': config.Severity.error
 				'mem-nonowning-container-leak':     config.Severity.error
+				'mem-map-delete-exit-leak':         config.Severity.error
 			}
 			v_version:            version
 			v_range:              range
@@ -1457,4 +1539,543 @@ fn test_narrow_result_leak_prefix_expr_negated_propagate() {
 	assert findings[0].line == 13
 	run_memory_collections_case('mem-narrow-result-leak-flags-negated-prefix-propagate-unwrap',
 		'test_narrow_result_leak_prefix_expr_negated_propagate', true)
+}
+
+fn test_map_delete_exit_leak_flags_every_early_exit_from_snapshot_loop() {
+	run_memory_collections_case('mem-map-delete-exit-leak-flags-every-early-exit-from-snapshot-loop',
+		'test_map_delete_exit_leak_flags_every_early_exit_from_snapshot_loop', true)
+}
+
+fn test_map_delete_exit_leak_allows_break_full_pass_and_other_map() {
+	run_memory_collections_case('mem-map-delete-exit-leak-allows-break-full-pass-and-other-map',
+		'test_map_delete_exit_leak_allows_break_full_pass_and_other_map', false)
+}
+
+fn test_map_delete_exit_leak_respects_gc_default() {
+	run_memory_collections_case('mem-map-delete-exit-leak-respects-gc-default',
+		'test_map_delete_exit_leak_respects_gc_default', false)
+}
+
+fn test_map_delete_exit_leak_excludes_v054() {
+	run_memory_collections_case('mem-map-delete-exit-leak-excludes-v054',
+		'test_map_delete_exit_leak_excludes_v054', false)
+}
+
+// assert_map_delete_exits lints src and compares the lines marked `// exit` with the findings.
+fn assert_map_delete_exits(src string) {
+	mut scratch := arena.new(chunk_size: 4 * 1024 * 1024)
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	payload := flat.begin_payload_scope()
+	defer { flat.end_payload_scope(payload) }
+	mut p := parser.Parser.new(&pref.Preferences{
+		is_fmt:                         true
+		preserve_comptime_conditionals: true
+	})
+	file := p.parse_text('demo.v', src)
+	assert p.diagnostics.len == 0, '${p.diagnostics}'
+	policy := config.Policy{
+		version:   2
+		gc_none:   true
+		v_version: '0.5.3'
+		v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
+		rules:     {
+			'mem-map-delete-exit-leak': config.Severity.error
+		}
+	}
+	findings := check_memory_rules('demo.v', src, file, policy)
+	mut want := []int{cap: 64}
+	for i, line in src.split_into_lines() {
+		if line.ends_with('// exit') {
+			want << i + 1
+		}
+	}
+	mut got := []int{cap: 64}
+	for f in findings {
+		assert f.rule_id == 'mem-map-delete-exit-leak'
+		got << f.line
+	}
+	got.sort()
+	assert got == want, 'got ${got} want ${want}\n${src}'
+}
+
+fn test_map_delete_exit_leak_flags_option_propagation() {
+	assert_map_delete_exits('module demo
+fn find(k int) ?int { return k }
+fn run(mut m map[int]int, last ?int) ? {
+	for k, _ in m {
+		m.delete(k)
+		x := find(k)? // exit
+		y := last? // exit
+		_ = x + y
+	}
+}
+')
+}
+
+fn test_map_delete_exit_leak_reports_one_finding_per_statement() {
+	assert_map_delete_exits('module demo
+fn find(k int) !int { return k }
+fn run(mut m map[int]int) !int {
+	for k, _ in m {
+		m.delete(k)
+		x := find(k)! + find(find(k)!)! // exit
+		return find(x)! // exit
+	}
+	return 0
+}
+')
+}
+
+fn test_map_delete_exit_leak_flags_return_inside_or_block() {
+	assert_map_delete_exits('module demo
+fn find(k int) !int { return k }
+fn run(mut m map[int]int) int {
+	for k, _ in m {
+		m.delete(k)
+		x := find(k) or { 0 }
+		y := find(x) or { continue }
+		z := find(y) or { break }
+		_ := find(z) or {
+			return -1 // exit
+		}
+	}
+	return find(0) or { 0 }
+}
+')
+}
+
+// Without a result type a propagation panics, so nothing outlives the loop.
+fn test_map_delete_exit_leak_allows_panicking_propagation() {
+	assert_map_delete_exits('module main
+fn find(k int) !int { return k }
+fn main() {
+	mut m := map[int]int{}
+	for k, _ in m {
+		m.delete(k)
+		_ := find(k)!
+	}
+}
+')
+}
+
+fn test_map_delete_exit_leak_flags_exits_inside_nested_array_loop() {
+	assert_map_delete_exits('module demo
+fn run(mut m map[int]int, xs []int) !bool {
+	for k, _ in m {
+		for x in xs {
+			if x == 0 {
+				break
+			}
+			if x == 1 {
+				continue
+			}
+			if x == 2 {
+				return true // exit
+			}
+		}
+		inner: for x in xs {
+			for y in xs {
+				if x == y {
+					continue inner
+				}
+				break inner
+			}
+		}
+		m.delete(k)
+	}
+	return false
+}
+')
+}
+
+// V puts the target of a labelled break after the release, even for the loop itself.
+fn test_map_delete_exit_leak_follows_labelled_jump_targets() {
+	assert_map_delete_exits('module demo
+fn run(mut m map[int]int, xs []int) {
+	top: for _ in xs {
+		mid: for k, _ in m {
+			m.delete(k)
+			for x in xs {
+				if x == 0 {
+					continue mid
+				}
+				if x == 1 {
+					break mid // exit
+				}
+				if x == 2 {
+					continue top // exit
+				}
+				break top // exit
+			}
+		}
+	}
+	other: for x in xs {
+		if x == 0 {
+			break other
+		}
+	}
+}
+')
+}
+
+fn test_map_delete_exit_leak_reports_nested_map_loops_once() {
+	assert_map_delete_exits('module demo
+fn run(mut a map[int]int, mut b map[int]int) int {
+	for k, _ in a {
+		for j, _ in b {
+			a.delete(k)
+			b.delete(j)
+			return j // exit
+		}
+	}
+	for k, _ in a {
+		for j, _ in b {
+			if j == k {
+				return j // exit
+			}
+		}
+		a.delete(k)
+	}
+	for k, _ in a {
+		for j, _ in a {
+			a.delete(j)
+		}
+		if k == 0 {
+			return k // exit
+		}
+	}
+	outer: for k, _ in a {
+		for j, _ in b {
+			b.delete(j)
+			if j == k {
+				continue outer // exit
+			}
+		}
+	}
+	for k, _ in a {
+		for j, _ in b {
+			a.delete(k)
+			if j == 0 {
+				break
+			}
+		}
+	}
+	return 0
+}
+')
+}
+
+fn test_map_delete_exit_leak_keeps_function_literals_apart() {
+	assert_map_delete_exits('module demo
+fn run(mut m map[int]int) int {
+	for k, _ in m {
+		drop := fn [mut m] (key int) {
+			m.delete(key)
+		}
+		drop(k)
+		return k
+	}
+	for k, _ in m {
+		m.delete(k)
+		same := fn (x int) bool {
+			return x == 0
+		}
+		_ = same(k)
+	}
+	walk := fn (mut inner map[int]int) int {
+		for k, _ in inner {
+			inner.delete(k)
+			return k // exit
+		}
+		return 0
+	}
+	return walk(mut m)
+}
+')
+}
+
+fn test_map_delete_exit_leak_reads_field_parameter_and_local_map_types() {
+	assert_map_delete_exits('module demo
+type Names = map[string]int
+struct Store {
+mut:
+	items map[int]int
+	list  []int
+}
+struct Box[T] {
+mut:
+	items map[int]T
+}
+fn (mut s Store) drain() int {
+	for k, _ in s.items {
+		s.items.delete(k)
+		return k // exit
+	}
+	for i, _ in s.list {
+		s.list.delete(i)
+		return i
+	}
+	return 0
+}
+fn (mut b Box[T]) drain() int {
+	for k, _ in b.items {
+		b.items.delete(k)
+		return k // exit
+	}
+	return 0
+}
+fn by_pointer(m &map[int]int, mut names Names) int {
+	for k, _ in *m {
+		m.delete(k)
+		return k // exit
+	}
+	for k, _ in names {
+		(names).delete(k)
+		return k.len // exit
+	}
+	return 0
+}
+fn locals() int {
+	mut typed := map[int]int{}
+	for k, _ in typed {
+		typed.delete(k)
+		return k // exit
+	}
+	mut literal := {
+		1: 2
+	}
+	alias := literal
+	for k, _ in literal {
+		literal.delete(k)
+		return k // exit
+	}
+	for k, _ in alias {
+		return k
+	}
+	mut many := []map[int]int{}
+	for _, mut each in many {
+		for k, _ in each {
+			each.delete(k)
+			return k // exit
+		}
+	}
+	for k, _ in many[0] {
+		many[0].delete(k)
+		return k
+	}
+	return 0
+}
+')
+}
+
+fn test_map_delete_exit_leak_stays_silent_on_other_delete_methods() {
+	assert_map_delete_exits('module demo
+struct Bag {
+mut:
+	list []int
+}
+fn (mut b Bag) delete(i int) {
+	b.list.delete(i)
+}
+fn run(mut bag Bag, mut list []int, mut unknown Elsewhere) int {
+	for i, x in list {
+		list.delete(i)
+		return x
+	}
+	for i, x in bag.list {
+		bag.delete(i)
+		return x
+	}
+	for k, _ in unknown.items {
+		unknown.items.delete(k)
+		return k
+	}
+	for i in 0 .. 3 {
+		bag.delete(i)
+		return i
+	}
+	return 0
+}
+')
+}
+
+// V reaches a `mut` pointer through a temporary and then iterates the map itself.
+fn test_map_delete_exit_leak_allows_maps_iterated_without_a_copy() {
+	assert_map_delete_exits('module demo
+struct Store {
+mut:
+	items map[int]int
+}
+fn by_mut_pointer(mut m &map[int]int, mut s &Store) int {
+	for k, _ in m {
+		m.delete(k)
+		return k
+	}
+	for k, _ in s.items {
+		s.items.delete(k)
+		return k
+	}
+	return 0
+}
+fn by_mut_loop_variable(mut list []&Store) int {
+	for _, mut st in list {
+		for k, _ in st.items {
+			st.items.delete(k)
+			return k
+		}
+	}
+	for mut st in list {
+		for k, _ in st.items {
+			st.items.delete(k)
+			return k
+		}
+	}
+	return 0
+}
+fn parenthesised_chain(mut s Store) int {
+	for k, _ in (s).items {
+		s.items.delete(k)
+		return k
+	}
+	return 0
+}
+')
+}
+
+fn test_map_delete_exit_leak_flags_copies_behind_pointers_and_loop_values() {
+	assert_map_delete_exits('module demo
+struct Store {
+mut:
+	items map[int]int
+}
+struct Holder {
+mut:
+	st &Store = unsafe { nil }
+}
+fn run(mut s Store, mut list []Store, mut h Holder) int {
+	for k, _ in s.items {
+		s.items.delete(k)
+		return k // exit
+	}
+	for _, mut st in list {
+		for k, _ in st.items {
+			st.items.delete(k)
+			return k // exit
+		}
+	}
+	for k, _ in h.st.items {
+		h.st.items.delete(k)
+		return k // exit
+	}
+	mut p := h.st
+	for k, mut v in p.items {
+		v++
+		p.items.delete(k)
+		return k // exit
+	}
+	for _, v in s.items {
+		unsafe { s.items.delete(v) }
+		defer {
+			println(v)
+		}
+		match v {
+			0 { return 1 } // exit
+			else {}
+		}
+	}
+	return 0
+}
+')
+}
+
+fn test_map_delete_exit_leak_reads_map_fields_declared_in_another_file() {
+	mut scratch := arena.new(chunk_size: 4 * 1024 * 1024)
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	payload := flat.begin_payload_scope()
+	defer { flat.end_payload_scope(payload) }
+	types := 'module demo
+struct Store {
+mut:
+	items map[int]int
+	list  []int
+}
+struct Box[T] {
+mut:
+	items map[int]T
+}
+struct Outer {
+mut:
+	inner Store
+}
+'
+	use := 'module demo
+fn (mut s Store) drain() int {
+	for k, _ in s.items {
+		s.items.delete(k)
+		return k // exit
+	}
+	for i, _ in s.list {
+		s.list.delete(i)
+		return i
+	}
+	return 0
+}
+fn (mut b Box[T]) drain() int {
+	for k, _ in b.items {
+		b.items.delete(k)
+		return k // exit
+	}
+	return 0
+}
+fn drain_nested(mut o Outer, mut other Elsewhere) int {
+	for k, _ in o.inner.items {
+		o.inner.items.delete(k)
+		return k // exit
+	}
+	for k, _ in other.items {
+		other.items.delete(k)
+		return k
+	}
+	return 0
+}
+'
+	prefs := &pref.Preferences{
+		is_fmt:                         true
+		preserve_comptime_conditionals: true
+	}
+	mut types_parser := parser.Parser.new(prefs)
+	types_ast := types_parser.parse_text('types.v', types)
+	mut use_parser := parser.Parser.new(prefs)
+	use_ast := use_parser.parse_text('use.v', use)
+	assert types_parser.diagnostics.len == 0 && use_parser.diagnostics.len == 0
+	mut layouts := StructLayouts{}
+	defer { layouts.free() }
+	layouts.collect('types.v', types_ast)
+	layouts.collect('use.v', use_ast)
+	policy := config.Policy{
+		version:   2
+		gc_none:   true
+		v_version: '0.5.3'
+		v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
+		rules:     {
+			'mem-map-delete-exit-leak': config.Severity.error
+		}
+	}
+	findings := check_memory_rules_with_layouts('use.v', use, use_ast, policy, &layouts)
+	mut want := []int{cap: 64}
+	for i, line in use.split_into_lines() {
+		if line.ends_with('// exit') {
+			want << i + 1
+		}
+	}
+	mut got := []int{cap: 64}
+	for f in findings {
+		got << f.line
+	}
+	got.sort()
+	assert got == want, 'got ${got} want ${want}'
 }

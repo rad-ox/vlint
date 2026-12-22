@@ -79,9 +79,20 @@ fn test_collections_rule_state_is_reclaimed_between_runs() {
 			'mem-or-discard-codegen-bug':   config.Severity.error
 			'mem-vcalloc-unchecked':        config.Severity.error
 			'mem-unsigned-add-overflow':    config.Severity.error
+			'mem-map-delete-exit-leak':     config.Severity.error
 		}
 	}
 	sources := {
+		'collections_types.v': 'module demo
+struct Jobs[T] {
+mut:
+	items map[int]T
+}
+struct Queue {
+mut:
+	jobs Jobs[int]
+}
+'
 		'collections_probe.v': 'module demo
 struct SmallBox[T] {
 mut:
@@ -109,6 +120,35 @@ fn probe(cur u64, delta u64, max u64, n int) !&u8 {
 	p := unsafe { vcalloc(n * 8) }
 	return p
 }
+fn (mut j Jobs[T]) drain(mut extra []map[int]int) !int {
+	outer: for _ in 0 .. 2 {
+		for k, _ in j.items {
+			j.items.delete(k)
+			for _, mut each in extra {
+				for key, _ in each {
+					each.delete(key)
+					continue outer
+				}
+			}
+			try_flag()!
+		}
+	}
+	mut literal := {
+		1: 2
+	}
+	for k, _ in literal {
+		literal.delete(k)
+		return k
+	}
+	return 0
+}
+fn (mut q Queue) flush() int {
+	for k, _ in q.jobs.items {
+		q.jobs.items.delete(k)
+		return k
+	}
+	return 0
+}
 '
 	}
 	build := map[string]string{}
@@ -122,7 +162,7 @@ fn probe(cur u64, delta u64, max u64, n int) !&u8 {
 	for _ in 0 .. 6 {
 		report := run_on_memory(policy, sources, build, '')
 		defer { release_lifetime_findings(report.findings) }
-		assert report.findings.len == 6
+		assert report.findings.len == 10
 	}
 }
 
