@@ -11,7 +11,9 @@
 #
 # --runs <N> times each side N times (positive integer, default 1), alternating
 # A and B. Diagnostics come from the first run; a later run of the same side
-# whose JSON report or exit code differs fails the comparison (exit 1).
+# whose JSON report or exit code differs fails the comparison (exit 1). With
+# N > 1, hit totals and per-rule deltas also come from the first run, and a
+# --summary report whose per-rule counts disagree with it fails the comparison.
 # Elapsed time is measured with a monotonic clock, peak RSS with GNU time.
 # Percentiles use the nearest-rank method: the P-th percentile of N sorted
 # samples is the sample at 1-based rank ceil(P * N / 100). The main table shows
@@ -39,13 +41,19 @@ while [ $# -gt 0 ]; do
     --config-b) CFG_B="$2"; shift 2 ;;
     --work-dir) WORK_DIR="$2"; shift 2 ;;
     --runs)
-      if [ $# -lt 2 ] || ! [[ "$2" =~ ^[1-9][0-9]{0,5}$ ]]; then
-        echo "ab_corpus.sh: --runs requires a positive integer (1-999999)" >&2
+      RUNS=""
+      if [ $# -ge 2 ] && [[ "$2" =~ ^[0-9]+$ ]]; then
+        RUNS="${2#"${2%%[!0]*}"}" # drop leading zeros; zero becomes empty
+      fi
+      # The run loop counts one past RUNS, which must still fit in int64.
+      if [ -z "$RUNS" ] || (( ${#RUNS} > 19 )) ||
+        { (( ${#RUNS} == 19 )) && [[ "$RUNS" > 9223372036854775806 ]]; }; then
+        echo "ab_corpus.sh: --runs requires a positive integer (at most 9223372036854775806)" >&2
         exit 2
       fi
-      RUNS="$2"; shift 2 ;;
+      shift 2 ;;
     -h|--help)
-      sed -n '2,22p' "$0"
+      sed -n '2,24p' "$0"
       exit 0
       ;;
     *)
@@ -191,12 +199,23 @@ def load(side, slug):
         key = (it["file"], it["rule_id"], it["fingerprint"])
         findings.setdefault(key, []).append(
             {k: it[k] for k in ("line", "col", "severity", "message")})
+    rules = {it["rule_id"]: it["count"] for it in sdata.get("rules", [])}
+    if runs > 1:
+        # Count run 1 itself: summary.json comes from a further, untimed run.
+        rules, summary = {}, {}
+        for (_, rid, _), occurrences in findings.items():
+            rules[rid] = rules.get(rid, 0) + len(occurrences)
+        for it in sdata.get("rules", []):
+            summary[it["rule_id"]] = summary.get(it["rule_id"], 0) + it["count"]
+        if summary != rules:
+            sys.exit(f"ab_corpus.sh: diagnostics differ between repeated runs of side {side} for {slug}: "
+                     f"per-rule counts of {d}/summary.json disagree with run 1 ({d}/full.json)")
     return {
         "rc": rc,
         "p50": percentile(elapsed, 50),
         "p95": percentile(elapsed, 95),
         "rss": max(int(kb) for _, kb in samples) // 1024,
-        "rules": {it["rule_id"]: it["count"] for it in sdata.get("rules", [])},
+        "rules": rules,
         "findings": findings,
         "error_code": full.get("error_code", ""),
     }

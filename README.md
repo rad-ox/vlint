@@ -331,7 +331,8 @@ alternating A and B, and reports p50 and p95 elapsed time and peak RSS per
 repository and side. Percentiles use the nearest-rank method (rank
 `ceil(P * N / 100)`), so p95 is the slowest run when `N` is below 20. The
 comparison fails if repeated runs of one side report different diagnostics or
-exit codes.
+exit codes. With `N` above 1, totals and per-rule deltas come from the first
+run, and the comparison also fails if the summary JSON counts disagree with it.
 
 The harness uses Git, GNU `time`, and Python 3. It saves full and summary JSON
 under the work directory, prints per-repository totals and per-rule deltas, and
