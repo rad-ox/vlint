@@ -97,6 +97,7 @@ vlint check-config [--config <vlint.toml>] [root_dir]
 vlint explain-path [--config <vlint.toml>] <rel_path> [root_dir]
 vlint explain <rule-id>
 vlint init --template <name> [--out <vlint.toml>]
+vlint v-diff [--config <vlint.toml>] [--format text|json] <from> <to> [root_dir]
 vlint --list-rules [--verbose|-v|--markdown]
 vlint --version|-V
 vlint --help|-h
@@ -235,7 +236,40 @@ between a removed file and an added one, such as a rename.
   `gc-none-v053`, `gc-default-v053`, and `minimal`; there is no default
   template. `--out <path>` overrides `./vlint.toml`; an existing file is
   never overwritten.
+- `v-diff <from> <to> [root_dir]` lists the policy's rules that stop or start
+  applying between two V versions; see [updating V](#updating-v).
 - `--version` (`-V`) prints both the vlint and pinned parser versions.
+
+### Updating V
+
+Before you move a project to another V release, compare the rules that its
+policy applies to the two versions:
+
+```sh
+vlint v-diff 0.5.3 0.5.4
+```
+
+```text
+V 0.5.3 -> 0.5.4
+change  rule                      severity  origin          V versions        upstream issue
+stops   mem-map-delete-exit-leak  error     compiler_bug    0.5.3             https://github.com/vlang/v/issues/35687
+A rule that stops applying does not prove that the defect is fixed; check the linked issue before removing workarounds.
+```
+
+- A rule is compared when its severity is not `off` in the base tables or in any
+  `[[override]]`, and it applies to the policy's `gc_none`. The listed severity
+  is the highest one configured. `[profile].v_version` is replaced by each of
+  the two versions.
+- Both versions must be exact (`major.minor.patch`); ranges and malformed
+  versions fail with `VL-E003`.
+- `--format json` reports `exit_code`, `ok`, `error_code`, `from`, `to`,
+  `stops_applying`, and `starts_applying`, also when the command fails. Each
+  listed rule has `rule_id`, `severity`, `origin`, `version_spec`, and
+  `upstream_issue`, which may be empty.
+- The exit code is `0` whether or not rules differ. Other lint options do not
+  apply.
+
+Then set `[profile].v_version` to the new release and lint again.
 
 ### Exit codes
 

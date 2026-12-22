@@ -225,3 +225,75 @@ fn test_run_cli_matrix_exit_codes() {
 	}
 	assert run_cli(['check-config', root]) == 0
 }
+
+fn test_v_diff_argument_errors() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+
+	cli := parse_cli(['v-diff', '--config=p.toml', '--format', 'json', '0.5.3', '0.5.4', 'root']) or {
+		panic(err)
+	}
+	assert cli.command == .v_diff
+	assert cli.v_from == '0.5.3'
+	assert cli.v_to == '0.5.4'
+	assert cli.root == 'root'
+	assert cli.cfg == 'p.toml'
+
+	mut bad := [['v-diff'], ['v-diff', '0.5.3'], ['v-diff', '', '0.5.4'],
+		['v-diff', '0.5.3', '0.5.4', 'root', 'extra'], ['check-config', 'v-diff', '0.5.3', '0.5.4']]
+	for options in [['--summary'], ['--fail-on-warn'], ['--trace'], ['--check-suppressions'],
+		['--jobs', '2'], ['--baseline', 'b.jsonl'], ['--write-baseline', 'b.jsonl'],
+		['--check-baseline', 'b.jsonl'], ['--prune-baseline', 'b.jsonl'], ['--files', 'a.v'],
+		['--files-from', 'list'], ['--null'], ['--compare-to', 'base'], ['--verbose'], ['--markdown'],
+		['--template', 'minimal'], ['--out', 'o.toml'], ['--list-rules'], ['--unknown'],
+		['--format', 'sarif'], ['--format', 'github']] {
+		mut args := []string{cap: 3 + options.len}
+		args << ['v-diff', '0.5.3', '0.5.4']
+		args << options
+		bad << args
+	}
+	for args in bad {
+		if _ := parse_cli(args) {
+			assert false, args.str()
+		} else {
+			assert err.msg().starts_with('VL-E003:'), args.str()
+			unsafe { err.free() }
+		}
+		assert run_cli(args) == 2, args.str()
+	}
+
+	// Refused arguments still ask for a JSON report, wherever --format stands.
+	rejected := rejected_v_diff(['--config', 'p.toml', 'v-diff', '0.5.3', '--unknown', '--format=json'])
+	assert rejected.json
+	assert rejected.from == '0.5.3'
+	assert rejected.to == ''
+	empty := rejected_v_diff(['v-diff', '--format', 'json', '', '0.5.4'])
+	assert empty.from == ''
+	assert empty.to == '0.5.4'
+	assert !rejected_v_diff(['v-diff', '--format', 'json', '--format', 'text']).json
+	assert !rejected_v_diff(['--format', 'json', 'root', 'v-diff']).json
+}
+
+fn test_run_cli_v_diff_exit_codes() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+
+	root := os.join_path(os.getwd(), '.build', 'vlint-cli-v-diff-${os.getpid()}')
+	os.mkdir_all(root) or { panic(err) }
+	defer { os.rmdir_all(root) or { panic(err) } }
+	os.write_file(os.join_path(root, 'vlint.toml'),
+		'version = 2\n[profile]\ngc_none = true\n[paths]\ninclude = ["**/*.v"]\n[rules.memory]\nmem-map-delete-exit-leak = "error"\n') or {
+		panic(err)
+	}
+	for format in ['text', 'json']! {
+		assert run_cli(['v-diff', '--format', format, '0.5.3', '0.5.4', root]) == 0
+		assert run_cli(['v-diff', '--config', os.join_path(root, 'vlint.toml'), '--format', format,
+			'0.5.3', '0.5.4']) == 0
+		assert run_cli(['v-diff', '--format', format, '0.5.3..0.5.4', '0.5.4', root]) == 2
+		assert run_cli(['v-diff', '--format', format, '0.5.3', '0.5.4', os.join_path(root, 'none')]) == 2
+	}
+}
