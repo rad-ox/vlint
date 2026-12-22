@@ -1700,7 +1700,7 @@ fn (mut ac AllocChecker) check_map_keys_for_in(stmt &MemFlatNode) {
 			if recv.kind == .ident && recv.name in ac.map_vars {
 				if !for_body_disallows_direct_map_iteration(stmt.stmts, recv.name) {
 					ac.emit('mem-map-keys-alloc', ac.sev_map_keys, stmt.pos.line_nr, stmt.pos.col,
-						'for-in iterates over map.keys() allocating a temporary slice; iterate map directly')
+						'for-in iterates over map.keys() allocating a temporary slice; iterate map directly, and without GC release each string key with `unsafe { k.free() }` unless an arena owns it')
 				}
 			}
 		}

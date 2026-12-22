@@ -60,6 +60,17 @@ fn work(s string, mut seen map[string]bool) []string {
 }
 '
 		}
+		'mem-push-free-uaf_bool_str_good.v' {
+			'module demo
+fn work(flag bool) []string {
+	item := flag.str()
+	mut out := []string{cap: 1}
+	out << item
+	unsafe { item.free() }
+	return out
+}
+'
+		}
 		'mem-borrowed-slice-uaf_bad.v' {
 			'module demo
 fn work(xs []string) {
@@ -265,6 +276,11 @@ fn test_push_free_uaf_flags_push_then_free_uaf() {
 fn test_push_free_uaf_allows_exclusive_branch_free() {
 	run_memory_lifetime_case('mem-push-free-uaf-allows-exclusive-branch-free',
 		'test_push_free_uaf_allows_exclusive_branch_free', false)
+}
+
+fn test_push_free_uaf_allows_literal_bool_str() {
+	run_memory_lifetime_case('mem-push-free-uaf-allows-literal-bool-str',
+		'test_push_free_uaf_allows_literal_bool_str', false)
 }
 
 fn test_borrowed_slice_uaf_flags_borrowed_string_slice_free() {
@@ -543,4 +559,166 @@ fn clean(s string, layout Layout) {
 	unsafe { b.free() }
 }
 ', 'mem-borrowed-slice-uaf', [14])
+}
+
+fn test_push_free_uaf_allows_bool_str_from_every_known_bool() {
+	assert_lifetime_precision('module demo
+struct Item {
+	ok bool
+}
+fn ready() bool { return true }
+fn work(flag bool, item Item, flags []bool, seen map[string]bool, n int, mut out []string, mut m map[int]string) {
+	a := flag.str()
+	out << a
+	unsafe { a.free() }
+	b := item.ok.str()
+	out << b
+	unsafe { b.free() }
+	c := ready().str()
+	m[1] = c
+	unsafe { c.free() }
+	d := (n == 0).str()
+	out << d
+	unsafe { d.free() }
+	e := (!flag).str()
+	out << e
+	unsafe { e.free() }
+	local := true
+	f := local.str()
+	out << f
+	unsafe { f.free() }
+	g := (flag && n > 0).str()
+	out << g
+	unsafe { g.free() }
+	h := (n in [1] || flag).str()
+	out << h
+	unsafe { h.free() }
+	i := unsafe { flags[0].str() }
+	out << i
+	unsafe { i.free() }
+	j := seen["k"].str()
+	out << j
+	unsafe { j.free() }
+	for one in flags {
+		k := one.str()
+		out << k
+		unsafe { k.free() }
+	}
+	mut local_out := []string{cap: 1}
+	l := flag.str()
+	local_out << l
+	unsafe { l.free() }
+	unsafe { local_out.free() }
+}
+', 'mem-push-free-uaf', []int{})
+}
+
+fn test_push_free_uaf_tracks_bool_str_through_reassignment_and_branches() {
+	assert_lifetime_precision('module demo
+fn reassigned(s string, flag bool, mut out []string) {
+	mut x := flag.str()
+	x = s.clone()
+	out << x
+	unsafe { x.free() }
+}
+fn one_branch(s string, flag bool, mut out []string) {
+	mut x := s.clone()
+	if flag {
+		x = flag.str()
+	}
+	out << x
+	unsafe { x.free() }
+}
+fn one_arm(s string, flag bool, mut out []string) {
+	mut x := ""
+	if flag {
+		x = flag.str()
+	} else {
+		x = s.clone()
+	}
+	out << x
+	unsafe { x.free() }
+}
+fn concatenated(flag bool, mut out []string) {
+	mut x := flag.str()
+	x += flag.str()
+	out << x
+	unsafe { x.free() }
+}
+fn both_arms(flag bool, mut out []string, mut m map[int]string) {
+	mut x := ""
+	if flag {
+		x = flag.str()
+	} else {
+		x = (!flag).str()
+	}
+	out << x
+	m[1] = x
+	unsafe { x.free() }
+}
+fn pushed_before_reassignment(s string, flag bool, mut out []string) {
+	mut first, mut x := s.clone(), flag.str()
+	out << x
+	unsafe { x.free() }
+	x = s.clone()
+	unsafe { x.free() }
+	out << first
+}
+fn next_iteration(words []string, flag bool, mut out []string) {
+	mut x := flag.str()
+	for word in words {
+		out << x
+		unsafe { x.free() }
+		x = word.clone()
+	}
+}
+fn declared_in_loop(flags []bool, mut out []string) {
+	item := flags[0].str()
+	for flag in flags {
+		mut x := flag.str()
+		out << x
+		out << item
+		unsafe { x.free() }
+		unsafe { item.free() }
+	}
+}
+fn loop_variable(flag bool, mut names []string, mut out []string) {
+	for mut name in names {
+		if flag {
+			name = flag.str()
+		}
+		out << name
+		unsafe { name.free() }
+	}
+}
+', 'mem-push-free-uaf', [6, 14, 24, 30, 55, 75])
+}
+
+fn test_push_free_uaf_reports_str_on_unknown_or_non_builtin_bool() {
+	assert_lifetime_precision('module demo
+import other
+type Flag = bool
+fn (f Flag) str() string { return "flag".clone() }
+type Plain = bool
+fn work(flag Flag, plain Plain, ref &bool, mut out []string) {
+	a := flag.str()
+	out << a
+	unsafe { a.free() }
+	b := (!flag).str()
+	out << b
+	unsafe { b.free() }
+	c := plain.str()
+	out << c
+	unsafe { c.free() }
+	d := ref.str()
+	out << d
+	unsafe { d.free() }
+	e := other.ready().str()
+	out << e
+	unsafe { e.free() }
+	f := (flag && true).str()
+	out << f
+	unsafe { f.free() }
+}
+', 'mem-push-free-uaf', [9, 12, 15, 18, 21, 24])
 }

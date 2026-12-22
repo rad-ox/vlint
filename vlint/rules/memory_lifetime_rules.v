@@ -15,6 +15,9 @@ const lifetime_true = u16(256)
 const lifetime_false = u16(512)
 const lifetime_local_store = u16(1024)
 const lifetime_not_cleared = u16(2048)
+const lifetime_bool_str = u16(4096) // May hold the literal that bool.str() returns.
+const lifetime_other_value = u16(8192) // May hold anything else.
+const lifetime_rebindable = u16(16384) // A tracked `mut` binding.
 
 struct LifetimeLoop {
 	stmt       &MemFlatNode
@@ -28,6 +31,7 @@ struct LifetimeChecker {
 	push_free_sev      config.Severity
 	borrowed_slice_sev config.Severity
 	elem_deep_free_sev config.Severity
+	tracks_bool_str    bool
 mut:
 	defers        []&MemFlatNode
 	loops         []LifetimeLoop
@@ -50,6 +54,7 @@ fn check_lifetime_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 		push_free_sev:      mc.severity('mem-push-free-uaf')
 		borrowed_slice_sev: mc.severity('mem-borrowed-slice-uaf')
 		elem_deep_free_sev: mc.severity('mem-elem-deep-free-uaf')
+		tracks_bool_str:    mc.src.contains('.str()')
 	}
 	if c.push_free_sev == .off && c.borrowed_slice_sev == .off && c.elem_deep_free_sev == .off {
 		return
@@ -283,6 +288,12 @@ fn (mut c LifetimeChecker) statement(stmt &MemFlatNode, mut facts map[uint]u16, 
 			c.expression(stmt.cond, mut facts, mut mc)
 			mut body := facts.clone()
 			defer { unsafe { body.free() } }
+			// The body is walked once: a later iteration may see any value in a `mut` binding.
+			for key, value in facts {
+				if value & lifetime_rebindable != 0 {
+					body[key] = value | lifetime_other_value
+				}
+			}
 			before := c.trace_fork()
 			if stmt.kind == .for_in_stmt && !stmt.is_range
 				&& facts[lifetime_binding(stmt.cond)] & lifetime_slice != 0 {
@@ -327,7 +338,7 @@ fn (mut c LifetimeChecker) expression(raw &MemFlatNode, mut facts map[uint]u16, 
 		.infix_expr {
 			if expr.op == .left_shift {
 				if c.push_free_sev != .off && lifetime_binding(expr.right) != 0
-					&& !c.is_slice_concat(expr, facts) {
+					&& !lifetime_holds_bool_str(expr.right, facts) && !c.is_slice_concat(expr, facts) {
 					if lifetime_is_local_slice(expr.left) {
 						// Keep the destination so its earlier deferred cleanup can discharge this store.
 						facts[uint(expr)] = lifetime_local_store
@@ -463,6 +474,55 @@ fn lifetime_rollback_flag(raw &MemFlatNode, facts map[uint]u16) u16 {
 	return 0
 }
 
+// lifetime_holds_bool_str reports whether every path leaves a bool.str() literal in
+// the binding: retaining and freeing it is harmless.
+fn lifetime_holds_bool_str(raw &MemFlatNode, facts map[uint]u16) bool {
+	return facts[lifetime_binding(raw)] & (lifetime_bool_str | lifetime_other_value) == lifetime_bool_str
+}
+
+// is_bool_str accepts only the builtin method: an alias may define its own str().
+fn (c &LifetimeChecker) is_bool_str(raw &MemFlatNode) bool {
+	expr := unwrap_lifetime_value(raw)
+	return expr.kind == .call_expr && expr.is_method && expr.name == 'str' && expr.args.len == 0
+		&& c.is_builtin_bool(expr.left, 12)
+}
+
+fn (c &LifetimeChecker) is_builtin_bool(raw &MemFlatNode, fuel int) bool {
+	if fuel == 0 {
+		return false
+	}
+	expr := unwrap_par_expr(raw)
+	match expr.kind {
+		.bool_literal {
+			return true
+		}
+		.prefix_expr {
+			// Negation keeps an alias type.
+			if expr.op == .not {
+				return c.is_builtin_bool(expr.right, fuel - 1)
+			}
+		}
+		.infix_expr {
+			if expr.op in [.eq, .ne, .lt, .le, .gt, .ge, .key_in, .not_in] {
+				return true
+			}
+			if expr.op in [.and, .logical_or] {
+				return c.is_builtin_bool(expr.left, fuel - 1)
+					&& c.is_builtin_bool(expr.right, fuel - 1)
+			}
+		}
+		.ident {
+			if binding := expr.bound_var() {
+				if c.is_builtin_bool(binding.expr, fuel - 1) {
+					return true
+				}
+			}
+		}
+		else {}
+	}
+	return c.tree.memory_expr_type(expr, 12) == MemFlatType('bool')
+}
+
 fn mark_lifetime_store(rhs &MemFlatNode, mut facts map[uint]u16) {
 	key := lifetime_binding(rhs)
 	if key != 0 {
@@ -498,7 +558,8 @@ fn (mut c LifetimeChecker) assignment(stmt &MemFlatNode, mut facts map[uint]u16,
 	for i, lhs in stmt.lefts {
 		rhs := if stmt.lefts.len == stmt.rights.len { stmt.rights[i] } else { c.tree.empty }
 		if lhs.kind == .index_expr {
-			if c.push_free_sev != .off && c.is_lifetime_map(lhs.left, 12) {
+			if c.push_free_sev != .off && !lifetime_holds_bool_str(rhs, facts)
+				&& c.is_lifetime_map(lhs.left, 12) {
 				mark_lifetime_store(rhs, mut facts)
 				c.trace_store(rhs, lhs)
 			}
@@ -535,6 +596,24 @@ fn (mut c LifetimeChecker) assignment(stmt &MemFlatNode, mut facts map[uint]u16,
 						facts[site] = 0
 					}
 				}
+			}
+		}
+		if c.tracks_bool_str {
+			// The parser records leading `mut` on the statement and later ones on the identifiers.
+			rebindable := if stmt.op == .decl_assign {
+				lhs.is_mut || (i == 0 && stmt.is_mut)
+			} else {
+				facts[key] & lifetime_rebindable != 0
+			}
+			literal := stmt.op in [.decl_assign, .assign] && c.is_bool_str(rhs)
+			if rebindable {
+				state |= lifetime_rebindable | if literal {
+					lifetime_bool_str
+				} else {
+					lifetime_other_value
+				}
+			} else if literal && stmt.op == .decl_assign {
+				state |= lifetime_bool_str
 			}
 		}
 		if tracing {
