@@ -1083,8 +1083,9 @@ mut:
 	active     map[string]int // storage key -> innermost loop iterating it
 	labels     map[string]int // label -> innermost loop carrying it
 	current    int = -1 // innermost loop
-	base       int // first loop of the current function
-	keyed      int // enclosing loops with a key in the current function
+	captured   map[string]bool // captures of the current function literal -> `mut`
+	base       int             // first loop of the current function
+	keyed      int             // enclosing loops with a key in the current function
 	propagates bool
 	recorded   bool // the current statement already has an exit
 }
@@ -1101,46 +1102,6 @@ fn map_storage_expr(raw &MemFlatNode) &MemFlatNode {
 		}
 	}
 	return cur
-}
-
-// V 0.5.3 reaches a `mut` pointer parameter or loop variable through an implicit
-// dereference. A delete through it goes via a temporary and no map copy is made.
-fn (t &MemFlatTree) mut_pointer_binding(expr &MemFlatNode) bool {
-	binding := expr.bound_var() or { return false }
-	if !isnil(binding.decl) && binding.decl.kind == .for_in_stmt {
-		return binding.decl.val_is_mut && voidptr(binding.decl.left) == voidptr(binding)
-			&& t.memory_expr_type(binding, 8).is_any_kind_of_pointer()
-	}
-	// The parser marks an explicit `mut x &T` parameter with the `&` operator.
-	return binding.is_arg && binding.is_mut && binding.op == .amp
-}
-
-// write_map_storage_key mirrors the compiler: only names and field chains identify
-// a map, and a parenthesis or dereference inside a chain does not.
-fn (t &MemFlatTree) write_map_storage_key(expr &MemFlatNode, mut sb strings.Builder) bool {
-	if isnil(expr) || expr.or_block.kind != .absent {
-		return false
-	}
-	if expr.kind == .ident {
-		sb.write_string(expr.name)
-		return expr.name != '' && !t.mut_pointer_binding(expr)
-	}
-	if expr.kind != .selector_expr || !t.write_map_storage_key(expr.expr, mut sb) {
-		return false
-	}
-	sb.write_u8(`.`)
-	sb.write_string(expr.field_name)
-	return true
-}
-
-// map_storage_key returns an owned key, or '' when the expression does not name storage.
-fn (t &MemFlatTree) map_storage_key(raw &MemFlatNode) string {
-	mut sb := strings.new_builder(32)
-	defer { unsafe { sb.free() } }
-	if !t.write_map_storage_key(map_storage_expr(raw), mut sb) {
-		return ''
-	}
-	return copy_collections_builder(mut sb)
 }
 
 fn (t &MemFlatTree) is_map_type(typ MemFlatType) bool {
@@ -1182,6 +1143,55 @@ fn (t &MemFlatTree) iterates_map(raw &MemFlatNode, fuel int) bool {
 		}
 	}
 	return false
+}
+
+// lowers_to_temporary reports a binding that V 0.5.3 reaches through an implicit
+// dereference: a delete through it goes via a temporary and no map copy is made.
+// direct says that the binding is the map itself, not the root of a field chain.
+fn (s &MapExitScan) lowers_to_temporary(expr &MemFlatNode, direct bool) bool {
+	binding := expr.bound_var() or { return false }
+	// The parser marks an explicit `mut x &T` parameter with the `&` operator.
+	mut_pointer_param := binding.is_arg && binding.is_mut && binding.op == .amp
+	if is_mut := s.captured[expr.name] {
+		// A literal gets a plain copy of a capture by value. A `mut` capture keeps
+		// parameters and pointers as pointers, and holds any other value itself.
+		return is_mut && (mut_pointer_param
+			|| (direct && !binding.is_arg && !s.tree.memory_expr_type(binding, 8).is_any_kind_of_pointer()))
+	}
+	if !isnil(binding.decl) && binding.decl.kind == .for_in_stmt {
+		return binding.decl.val_is_mut && voidptr(binding.decl.left) == voidptr(binding)
+			&& (direct || s.tree.memory_expr_type(binding, 8).is_any_kind_of_pointer())
+	}
+	return mut_pointer_param
+}
+
+// write_map_storage_key mirrors the compiler: only names and field chains identify
+// a map, and a parenthesis or dereference inside a chain does not.
+fn (s &MapExitScan) write_map_storage_key(expr &MemFlatNode, direct bool, mut sb strings.Builder) bool {
+	if isnil(expr) || expr.or_block.kind != .absent {
+		return false
+	}
+	if expr.kind == .ident {
+		sb.write_string(expr.name)
+		return expr.name != '' && !s.lowers_to_temporary(expr, direct)
+	}
+	if expr.kind != .selector_expr || !s.write_map_storage_key(expr.expr, false, mut sb) {
+		return false
+	}
+	sb.write_u8(`.`)
+	sb.write_string(expr.field_name)
+	return true
+}
+
+// map_storage_key returns an owned key, or '' when the expression does not name a
+// map that the loop would copy.
+fn (s &MapExitScan) map_storage_key(raw &MemFlatNode) string {
+	mut sb := strings.new_builder(32)
+	defer { unsafe { sb.free() } }
+	if !s.write_map_storage_key(map_storage_expr(raw), true, mut sb) {
+		return ''
+	}
+	return copy_collections_builder(mut sb)
 }
 
 // layout_struct_key names the struct type of expr in the cross-file struct index,
@@ -1271,7 +1281,7 @@ fn (mut s MapExitScan) loop_stmt(n &MemFlatNode, label string) {
 	s.visit(n.high)
 	s.visit(n.inc)
 	key := if n.kind == .for_in_stmt && !n.is_range && n.key_var != '' {
-		s.tree.map_storage_key(n.cond)
+		s.map_storage_key(n.cond)
 	} else {
 		''
 	}
@@ -1321,7 +1331,15 @@ fn (mut s MapExitScan) function(n &MemFlatNode) {
 	s.keyed = 0
 	// Without an option or result type (main, tests) a propagation panics.
 	s.propagates = n.return_type.has_option_or_result()
+	// A literal sees only what it captures; a declaration captures nothing.
+	mut captured := s.captured.move()
+	for capture in n.inherited_vars {
+		s.captured[capture.name] = capture.is_mut
+	}
 	s.stmts(n.stmts)
+	unsafe { s.captured.free() }
+	s.captured = captured.move()
+	unsafe { captured.free() }
 	s.current = current
 	s.base = base
 	s.keyed = keyed
@@ -1346,7 +1364,7 @@ fn (mut s MapExitScan) delete_call(receiver &MemFlatNode) {
 	if s.keyed == 0 {
 		return
 	}
-	key := s.tree.map_storage_key(receiver)
+	key := s.map_storage_key(receiver)
 	if key == '' {
 		return
 	}
@@ -1419,18 +1437,70 @@ fn (mut s MapExitScan) visit(n &MemFlatNode) {
 	s.stmts(n.or_block.stmts)
 }
 
+// report emits the leaking exits. It indexes the source lines once: looking each
+// line up from the start of the file would be quadratic in the number of exits.
+fn (s &MapExitScan) report(copying []int, sev config.Severity, mut mc MemoryChecker) {
+	mut starts := []int{cap: 64}
+	mut first := map[int]int{} // line -> its first finding, to fingerprint a line once
+	unsafe { starts.flags.set(.noslices) }
+	defer {
+		unsafe {
+			starts.free()
+			first.free()
+		}
+	}
+	for exit in s.exits {
+		if copying[exit.loop] < exit.target {
+			continue
+		}
+		if starts.len == 0 {
+			starts << 0
+			for i, b in mc.src {
+				if b == `\n` {
+					starts << i + 1
+				}
+			}
+		}
+		line := exit.line + 1
+		mut fingerprint := ''
+		if at := first[line] {
+			fingerprint = mc.findings[at].fingerprint.clone()
+		} else {
+			start := starts[exit.line]
+			mut end := if line < starts.len { starts[line] - 1 } else { mc.src.len }
+			if line < starts.len && end > start && mc.src[end - 1] == `\r` {
+				end--
+			}
+			text := unsafe { mc.src.substr_unsafe(start, end) }
+			fingerprint = config.make_fingerprint(mc.file_path, 'mem-map-delete-exit-leak', text)
+			first[line] = mc.findings.len
+		}
+		mc.findings << config.Finding{
+			file:        mc.file_path
+			line:        line
+			col:         exit.col + 1
+			rule_id:     'mem-map-delete-exit-leak'
+			severity:    sev
+			message:     'this exit skips the release of the map copy V 0.5.3 makes for this loop (it deletes from the iterated map), leaking it under -gc none; record the result, break, and return after the loop, or collect the keys and delete after the loop'
+			fingerprint: fingerprint
+			related:     []config.RelatedLocation{}
+		}
+	}
+}
+
 // mem-map-delete-exit-leak: V 0.5.3 iterates over a copy of a map whose loop body deletes
 // from it, and releases the copy after the loop. Exits that jump past that point leak it.
 fn check_map_delete_exit_leaks(tree &MemFlatTree, sev config.Severity, mut mc MemoryChecker, layouts &StructLayouts) {
 	mut s := MapExitScan{
-		tree:    tree
-		layouts: unsafe { layouts }
-		dir:     struct_layout_dir(mc.file_path)
-		mod:     if isnil(tree.ast) { 'main' } else { struct_layout_module(tree.ast) }
-		loops:   []MapExitLoop{cap: 16}
-		exits:   []MapExit{cap: 16}
-		active:  map[string]int{}
-		labels:  map[string]int{}
+		tree:     tree
+		layouts:  unsafe { layouts }
+		dir:      struct_layout_dir(mc.file_path)
+		mod:      if isnil(tree.ast) { 'main' } else { struct_layout_module(tree.ast) }
+		loops:    []MapExitLoop{cap: 16}
+		exits:    []MapExit{cap: 16}
+		active:   map[string]int{}
+		labels:   map[string]int{}
+		captured: map[string]bool{}
 	}
 	unsafe {
 		s.loops.flags.set(.noslices)
@@ -1449,12 +1519,7 @@ fn check_map_delete_exit_leaks(tree &MemFlatTree, sev config.Severity, mut mc Me
 			0
 		}
 	}
-	for exit in s.exits {
-		if copying[exit.loop] >= exit.target {
-			mc.emit('mem-map-delete-exit-leak', sev, exit.line, exit.col,
-				'this exit skips the release of the map copy V 0.5.3 makes for this loop (it deletes from the iterated map), leaking it under -gc none; record the result, break, and return after the loop, or collect the keys and delete after the loop')
-		}
-	}
+	s.report(copying, sev, mut mc)
 	unsafe {
 		copying.free()
 		for loop in s.loops {
@@ -1464,5 +1529,6 @@ fn check_map_delete_exit_leaks(tree &MemFlatTree, sev config.Severity, mut mc Me
 		s.exits.free()
 		s.active.free()
 		s.labels.free()
+		s.captured.free()
 	}
 }

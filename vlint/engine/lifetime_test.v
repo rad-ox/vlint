@@ -138,9 +138,23 @@ fn (mut j Jobs[T]) drain(mut extra []map[int]int) !int {
 	}
 	for k, _ in literal {
 		literal.delete(k)
-		return k
+		if k == 0 { return k } else { return 1 }
 	}
-	return 0
+	walk := fn [mut literal] () int {
+		nested := fn [literal] () int {
+			for k, _ in literal {
+				unsafe { literal.delete(k) }
+				return k
+			}
+			return 0
+		}
+		for k, _ in literal {
+			literal.delete(k)
+			return k
+		}
+		return nested()
+	}
+	return walk()
 }
 fn (mut q Queue) flush() int {
 	for k, _ in q.jobs.items {
@@ -162,7 +176,7 @@ fn (mut q Queue) flush() int {
 	for _ in 0 .. 6 {
 		report := run_on_memory(policy, sources, build, '')
 		defer { release_lifetime_findings(report.findings) }
-		assert report.findings.len == 10
+		assert report.findings.len == 12
 	}
 }
 

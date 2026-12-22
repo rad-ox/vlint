@@ -1598,6 +1598,46 @@ fn assert_map_delete_exits(src string) {
 	}
 	got.sort()
 	assert got == want, 'got ${got} want ${want}\n${src}'
+	lines := src.split_into_lines()
+	for f in findings {
+		assert f.fingerprint == config.make_fingerprint('demo.v', f.rule_id, lines[f.line - 1])
+	}
+}
+
+// Exits on one line share its fingerprint, each owning its own copy.
+fn test_map_delete_exit_leak_fingerprints_every_exit_on_a_line() {
+	mut scratch := arena.new(chunk_size: 4 * 1024 * 1024)
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	payload := flat.begin_payload_scope()
+	defer { flat.end_payload_scope(payload) }
+	src := 'module demo\r\nfn run(mut m map[int]int) int {\r\n\tfor k, _ in m {\r\n\t\tm.delete(k)\r\n\t\tif k == 0 { return 1 } else { return 2 }\r\n\t}\r\n\treturn 0\r\n}'
+	mut p := parser.Parser.new(&pref.Preferences{
+		is_fmt:                         true
+		preserve_comptime_conditionals: true
+	})
+	file := p.parse_text('demo.v', src)
+	assert p.diagnostics.len == 0, '${p.diagnostics}'
+	policy := config.Policy{
+		version:   2
+		gc_none:   true
+		v_version: '0.5.3'
+		v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
+		rules:     {
+			'mem-map-delete-exit-leak': config.Severity.error
+		}
+	}
+	findings := check_memory_rules('demo.v', src, file, policy)
+	assert findings.len == 2
+	want := config.make_fingerprint('demo.v', 'mem-map-delete-exit-leak',
+		'if k == 0 { return 1 } else { return 2 }')
+	for f in findings {
+		assert f.line == 5
+		assert f.fingerprint == want
+	}
+	assert findings[0].col < findings[1].col
+	assert findings[0].fingerprint.str != findings[1].fingerprint.str
 }
 
 fn test_map_delete_exit_leak_flags_option_propagation() {
@@ -1796,6 +1836,102 @@ fn run(mut m map[int]int) int {
 ')
 }
 
+// A `mut` capture of a value holds the map itself, which V then iterates in place.
+fn test_map_delete_exit_leak_follows_how_a_literal_captures_the_map() {
+	assert_map_delete_exits('module demo
+struct Store {
+mut:
+	items map[int]int
+}
+fn by_value_context(mut extra []map[int]int) {
+	mut m := {
+		1: 2
+	}
+	walk := fn [mut m] () int {
+		for k, v in m {
+			m.delete(k)
+			return v
+		}
+		nested := fn [mut m] () int {
+			for k, v in m {
+				m.delete(k)
+				return v
+			}
+			return 0
+		}
+		return nested()
+	}
+	for mut each in extra {
+		drain := fn [mut each] () int {
+			for k, _ in each {
+				each.delete(k)
+				return k
+			}
+			return 0
+		}
+		copied := fn [each] () int {
+			for k, _ in each {
+				unsafe { each.delete(k) }
+				return k // exit
+			}
+			return 0
+		}
+	}
+	for k, v in m {
+		m.delete(k)
+		return // exit
+	}
+}
+fn by_pointer_context(mut m map[int]int, mut p &map[int]int, mut s Store, mut list []&map[int]int, q &map[int]int) {
+	param := fn [mut m] () int {
+		for k, _ in m {
+			m.delete(k)
+			return k // exit
+		}
+		return 0
+	}
+	mut local := q
+	pointer := fn [mut local] () int {
+		for k, _ in local {
+			local.delete(k)
+			return k // exit
+		}
+		return 0
+	}
+	through := fn [mut p] () int {
+		for k, _ in p {
+			p.delete(k)
+			return k
+		}
+		return 0
+	}
+	copied := fn [p] () int {
+		for k, _ in p {
+			unsafe { p.delete(k) }
+			return k // exit
+		}
+		return 0
+	}
+	field := fn [mut s] () int {
+		for k, _ in s.items {
+			s.items.delete(k)
+			return k // exit
+		}
+		return 0
+	}
+	for mut each in list {
+		looped := fn [mut each] () int {
+			for k, _ in each {
+				each.delete(k)
+				return k // exit
+			}
+			return 0
+		}
+	}
+}
+')
+}
+
 fn test_map_delete_exit_leak_reads_field_parameter_and_local_map_types() {
 	assert_map_delete_exits('module demo
 type Names = map[string]int
@@ -1858,7 +1994,7 @@ fn locals() int {
 	for _, mut each in many {
 		for k, _ in each {
 			each.delete(k)
-			return k // exit
+			return k
 		}
 	}
 	for k, _ in many[0] {
@@ -1934,6 +2070,27 @@ fn by_mut_loop_variable(mut list []&Store) int {
 	}
 	return 0
 }
+fn by_mut_loop_value(mut list []map[int]int, mut table map[int]map[int]int) int {
+	for _, mut each in list {
+		for key, _ in each {
+			each.delete(key)
+			return key
+		}
+	}
+	for mut each in list {
+		for key, _ in (each) {
+			(each).delete(key)
+			return key
+		}
+	}
+	for _, mut each in table {
+		for key, _ in each {
+			each.delete(key)
+			return key
+		}
+	}
+	return 0
+}
 fn parenthesised_chain(mut s Store) int {
 	for k, _ in (s).items {
 		s.items.delete(k)
@@ -1954,7 +2111,22 @@ struct Holder {
 mut:
 	st &Store = unsafe { nil }
 }
-fn run(mut s Store, mut list []Store, mut h Holder) int {
+fn run(mut s Store, mut list []Store, mut h Holder, mut maps []map[int]int) int {
+	for k, _ in s.items {
+		s.items.delete(k)
+		for _, mut each in maps {
+			for key, _ in each {
+				each.delete(key)
+				return key // exit
+			}
+		}
+	}
+	for _, each in maps {
+		for key, _ in each {
+			unsafe { each.delete(key) }
+			return key // exit
+		}
+	}
 	for k, _ in s.items {
 		s.items.delete(k)
 		return k // exit
