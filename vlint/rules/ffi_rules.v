@@ -34,6 +34,7 @@ struct FfiChecker {
 	pol                config.Policy
 	local_memdup_align bool
 	float_guards       FloatGuardScope
+	trace              bool // Keep reasons and related locations on findings.
 mut:
 	arrays       []AbiBinding
 	arrays_start int
@@ -130,12 +131,18 @@ pub fn check_ffi_rules(file_path string, src string, ast &flat.FlatAst, pol conf
 
 // check_ffi_rules_with_guards includes the supplied cross-file float-guard helpers.
 pub fn check_ffi_rules_with_guards(file_path string, src string, ast &flat.FlatAst, pol config.Policy, extra_float_guards map[string]bool) []config.Finding {
+	return check_ffi_rules_traced(file_path, src, ast, pol, extra_float_guards, false)
+}
+
+// check_ffi_rules_traced is check_ffi_rules_with_guards with optional finding traces.
+pub fn check_ffi_rules_traced(file_path string, src string, ast &flat.FlatAst, pol config.Policy, extra_float_guards map[string]bool, trace bool) []config.Finding {
 	mut helpers := extra_float_guards.clone()
 	defer { unsafe { helpers.free() } }
 	collect_file_float_guard_helpers(ast, mut helpers)
 	import_aliases := ffi_import_aliases(ast)
 	defer { unsafe { import_aliases.free() } }
 	mut fc := FfiChecker{
+		trace:              trace
 		file_path:          file_path
 		src:                src
 		ast:                ast
@@ -185,6 +192,15 @@ fn (fc &FfiChecker) severity(rule_id string) config.Severity {
 }
 
 fn (mut fc FfiChecker) emit(rule_id string, sev config.Severity, pos token.Pos, msg string) {
+	fc.emit_traced(rule_id, sev, pos, msg, '', []config.RelatedLocation{}, false)
+}
+
+// emit_traced also records why the rule fired. It takes ownership of related: the
+// finding keeps it in a traced run, and otherwise it is released here.
+fn (mut fc FfiChecker) emit_traced(rule_id string, sev config.Severity, pos token.Pos, msg string, reason string, related []config.RelatedLocation, ordered bool) {
+	if sev == .off || !fc.trace {
+		config.free_related(related)
+	}
 	if sev == .off {
 		return
 	}
@@ -192,13 +208,16 @@ fn (mut fc FfiChecker) emit(rule_id string, sev config.Severity, pos token.Pos, 
 	line_text := config.line_at(fc.src, line0 + 1)
 	defer { unsafe { line_text.free() } }
 	fc.findings << config.Finding{
-		file:        fc.file_path
-		line:        line0 + 1
-		col:         col0 + 1
-		rule_id:     rule_id
-		severity:    sev
-		message:     msg
-		fingerprint: config.make_fingerprint(fc.file_path, rule_id, line_text)
+		file:            fc.file_path
+		line:            line0 + 1
+		col:             col0 + 1
+		rule_id:         rule_id
+		severity:        sev
+		message:         msg
+		fingerprint:     config.make_fingerprint(fc.file_path, rule_id, line_text)
+		reason:          if fc.trace { reason } else { '' }
+		related:         if fc.trace { related } else { []config.RelatedLocation{} }
+		related_ordered: fc.trace && ordered
 	}
 }
 

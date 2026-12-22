@@ -116,6 +116,7 @@ The default root is the current directory. Value-taking flags accept both
 | `--jobs <N>` | Cap lint workers at a positive integer; omit for automatic sizing. |
 | `--check-suppressions` | Report applicable inline suppressions that no longer match a diagnostic. |
 | `--fail-on-warn` | Opt-in CLI switch: exit `1` when residual warnings remain after baseline and inline suppressions, without altering diagnostic severities in `text`, `json`, `github`, or `sarif` reports. |
+| `--trace` | Explain findings and list build recipes the analysis cannot resolve; see [tracing findings](#tracing-findings). Cannot be combined with `--summary` or baseline maintenance. |
 | `--baseline <file.jsonl>` | Override the policy's lint baseline. |
 | `--write-baseline <file.jsonl>` | Atomically record current findings, ignoring any existing baseline. Does not replace the file if any `VL000` diagnostic is present. |
 | `--check-baseline <file.jsonl>` | Report stale baseline entries in the selected output format without writing. Returns `1` for stale entries; check for new debt separately with ordinary lint. |
@@ -134,6 +135,46 @@ git diff --cached --name-only -z --diff-filter=ACM -- '*.v' |
 This command fails with `VL-E003` if there are no selected paths. It reads the
 files on disk, not their staged bytes; use the [pre-commit hook](#pre-commit-hook)
 to lint the index.
+
+### Tracing findings
+
+`--trace` adds the reason a rule is active and the related source locations to
+each finding. It does not change which findings are reported, their
+fingerprints, or the exit code. Only `build-prod-assert-hazard` is explained so
+far; other findings carry an empty reason and no related locations.
+
+Given an `assert` on line 3 of `check.v`, this `Makefile`, and a policy that
+lists it in `build_files`:
+
+```make
+FLAGS = -prod
+build:
+	v $(FLAGS) -o app .
+	./package.sh
+```
+
+`vlint --trace .` prints:
+
+```text
+check.v:3:2: warn [build-prod-assert-hazard] assert is stripped in V -prod builds; replace with an explicit error return or panic check
+    Makefile:1: -prod is set here
+    Makefile:3: this v recipe takes -prod from a variable
+Makefile:4: trace-limit [external-script] the recipe names a script that is not read and may run v -prod
+```
+
+- The reason is `build-file` when a build file passes `-prod`, or `profile-prod`
+  when only `[profile].prod` activates the rule.
+- A `trace-limit` marks something the analysis does not resolve: `make-function`
+  is an unexpanded make function that mentions `-prod`, and `external-script`
+  is a recipe line that names a `.sh` or `.vsh` script, whether or not it runs
+  it. Build files are only read, never expanded or executed.
+- JSON adds `reason` and `related` (`role`, `file`, `line`, `col`, `end_line`,
+  `end_col`, `message`) to each diagnostic and `trace_limits` (`code`, `file`,
+  `line`, `message`) to the report. Without `--trace` these keys are absent.
+- SARIF lists the locations in `relatedLocations`, at most 100 per result, and
+  states the total in the message when it cuts the list. GitHub annotations
+  append them to the annotation message. Trace limits appear only in text and
+  JSON.
 
 ### Rule and policy inspection
 
@@ -318,13 +359,15 @@ commit SHA for repeatable results; to use your own corpus, start from the
 
 ```sh
 scripts/ab_corpus.sh --bin-a ./vlint-old --bin-b .build/vlint \
-  --manifest scripts/ab_corpus_manifest.txt --config-a old.toml --config-b vlint.toml \
+  --manifest scripts/ab_corpus_manifest.txt \
+  --config-a old/corpus.toml --config-b new/corpus.toml \
   --work-dir .build/ab-corpus --runs 20
 ```
 
 The repository's `vlint.toml` includes only `cmd/` and `vlint/`, so pass
 policies whose `[paths]` match the corpus, for example one written by
-`vlint init --template gc-none-v053`.
+`vlint init --template gc-none-v053`. Give the two policies the same file name,
+here `corpus.toml`.
 
 `--runs <N>` (positive integer, default `1`) times each side `N` times,
 alternating A and B, and reports p50 and p95 elapsed time and peak RSS per

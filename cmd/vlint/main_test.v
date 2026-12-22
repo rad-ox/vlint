@@ -90,3 +90,24 @@ fn test_run_cli_fail_on_warn_uniform_across_formats_and_errors() {
 	}
 	assert run_cli(['check-config', '--config', empty_cfg, root]) == 1
 }
+
+fn test_trace_flag_parses_and_rejects_modes_without_findings() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+
+	cli := parse_cli(['--trace', '--format', 'sarif', '.']) or { panic(err) }
+	assert cli.trace
+	for bad_args in [['--trace', '--summary'], ['--trace', '--write-baseline', 'b.jsonl'],
+		['--trace', '--check-baseline', 'b.jsonl'], ['--trace', '--prune-baseline', 'b.jsonl'],
+		['check-config', '--trace'], ['--trace=true']] {
+		if _ := parse_cli(bad_args) {
+			assert false, bad_args.str()
+		} else {
+			assert err.msg().starts_with('VL-E003:'), bad_args.str()
+			unsafe { err.free() }
+		}
+		assert run_cli(bad_args) == 2
+	}
+}

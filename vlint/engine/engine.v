@@ -21,6 +21,8 @@ pub:
 	findings                  []config.Finding
 	suppressed_count          int
 	baseline_suppressed_count int
+	traced                    bool                // JSON reports carry the trace members.
+	trace_limits              []config.TraceLimit // Build inputs the trace could not resolve.
 }
 
 pub struct RunOptions {
@@ -28,6 +30,7 @@ pub:
 	max_jobs           int  // Positive values cap the automatic shard count.
 	check_suppressions bool // Report motivated inline directives that match no finding.
 	fail_on_warn       bool // Exit 1 when residual warnings remain after baseline and suppressions.
+	trace              bool // Explain findings without changing which are reported.
 }
 
 fn fail_report(code string, message string) RunReport {
@@ -99,7 +102,10 @@ fn run_on_dir_opts(root string, policy_path string, baseline_override string, ig
 	inputs.push()
 	report := run_dir_inputs(root, policy_path, baseline_override, ignore_baseline, opts)
 	inputs.pop()
-	return retain_report(inputs, report)
+	return retain_report(inputs, RunReport{
+		...report
+		traced: opts.trace
+	})
 }
 
 fn run_dir_inputs(root string, policy_path string, baseline_override string, ignore_baseline bool, opts RunOptions) RunReport {
@@ -157,7 +163,10 @@ pub fn run_on_files_with_options(root string, policy_path string, baseline_overr
 	inputs.push()
 	report := run_file_inputs(root, policy_path, baseline_override, target_files, opts)
 	inputs.pop()
-	return retain_report(inputs, report)
+	return retain_report(inputs, RunReport{
+		...report
+		traced: opts.trace
+	})
 }
 
 fn run_file_inputs(root string, policy_path string, baseline_override string, target_files []string, opts RunOptions) RunReport {
@@ -293,6 +302,7 @@ fn retain_report(scope &arena.Arena, report RunReport) RunReport {
 		...report
 		error_message: retain_lint_string(scope, report.error_message)
 		findings:      findings
+		trace_limits:  retain_trace_limits(report.trace_limits)
 	}
 }
 
@@ -310,6 +320,9 @@ fn retain_finding(scope &arena.Arena, f config.Finding) config.Finding {
 		rule_id:     retain_lint_string(scope, f.rule_id)
 		message:     retain_lint_string(scope, f.message)
 		fingerprint: retain_lint_string(scope, f.fingerprint)
+		reason:      retain_lint_string(scope, f.reason)
+		// Always copied: the result never refers to the source arena.
+		related:     config.clone_related(f.related)
 	}
 }
 
@@ -337,9 +350,9 @@ fn run_lint_batch(root string, pol config.Policy, v_sources map[string]string, b
 	prefs.is_fmt = true
 	prefs.preserve_comptime_conditionals = true
 
-	prod_mode := pol.prod || rules.build_sources_use_prod(build_sources)
+	trace := new_trace_context(pol, build_sources, opts.trace)
 	mut parse_failed_files := map[string]bool{}
-	lint_v_files(root, v_paths, v_sources, prefs, pol, prod_mode, filter_targets, target_set,
+	lint_v_files(root, v_paths, v_sources, prefs, pol, trace, filter_targets, target_set,
 		opts.max_jobs, opts.check_suppressions, mut raw_findings, mut allows_by_file, mut
 		parse_failed_files)
 
@@ -357,8 +370,13 @@ fn run_lint_batch(root string, pol config.Policy, v_sources map[string]string, b
 		unsafe { bf.free() }
 	}
 
-	return finalize_findings(raw_findings, allows_by_file, baseline_jsonl, filter_targets,
+	report := finalize_findings(raw_findings, allows_by_file, baseline_jsonl, filter_targets,
 		target_set, pol, opts.check_suppressions, opts.fail_on_warn, parse_failed_files)
+	return RunReport{
+		...report
+		traced:       opts.trace
+		trace_limits: trace.limits
+	}
 }
 
 struct CachedParse {
@@ -501,7 +519,7 @@ fn retain_inline_allows(scope &arena.Arena, allows []InlineAllow) []InlineAllow 
 	return out
 }
 
-fn lint_v_files(root string, paths []string, sources map[string]string, prefs &pref.Preferences, pol config.Policy, prod_mode bool, filter_targets bool, target_set map[string]bool, max_jobs int, track_parse_failures bool, mut out []config.Finding, mut allows_by_file map[string][]InlineAllow, mut parse_failed_files map[string]bool) {
+fn lint_v_files(root string, paths []string, sources map[string]string, prefs &pref.Preferences, pol config.Policy, trace TraceContext, filter_targets bool, target_set map[string]bool, max_jobs int, track_parse_failures bool, mut out []config.Finding, mut allows_by_file map[string][]InlineAllow, mut parse_failed_files map[string]bool) {
 	prepared := rules.needs_cross_file_prepare(pol)
 	mut lint_paths := []string{cap: paths.len}
 	mut prove_storage := false
@@ -625,7 +643,10 @@ fn lint_v_files(root string, paths []string, sources map[string]string, prefs &p
 		unsafe { monolith.free() }
 	}
 	ctx := rules.FileLintContext{
-		prod_mode:     prod_mode
+		prod_mode:     trace.prod_mode
+		trace:         trace.enabled
+		prod_reason:   trace.prod_reason
+		prod_origins:  trace.prod_origins
 		float_guards:  float_guards
 		guarded:       guarded
 		layouts:       if prove_struct_layouts {
@@ -904,11 +925,13 @@ fn finalize_findings(raw_findings []config.Finding, allows_by_file map[string][]
 	for f in raw_findings {
 		if filter_targets && f.file !in target_set {
 			unsafe { f.fingerprint.free() }
+			f.free_trace()
 			continue
 		}
 		if f.rule_id != 'VL000'
 			&& match_inline_suppressions(allows_by_file[f.file], f, check_suppressions, mut matched) {
 			unsafe { f.fingerprint.free() }
+			f.free_trace()
 			suppressed_count++
 			continue
 		}
@@ -921,6 +944,7 @@ fn finalize_findings(raw_findings []config.Finding, allows_by_file map[string][]
 			unsafe { key.free() }
 			if remaining > 0 {
 				unsafe { f.fingerprint.free() }
+				f.free_trace()
 				baseline_suppressed_count++
 				continue
 			}

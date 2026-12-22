@@ -1294,3 +1294,23 @@ fn test_toml_parser_malformed_inputs_fail_closed() {
 		}
 	}
 }
+
+fn test_clone_related_returns_an_independent_owned_copy() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	source := [
+		RelatedLocation{
+			role:    'flag'
+			file:    'Makefile'
+			line:    2
+			message: 'here'
+		},
+	]
+	copied := clone_related(source)
+	assert copied == source
+	assert copied.data != source.data
+	assert copied[0].file.str != source[0].file.str
+	assert clone_related([]RelatedLocation{}).cap == 0
+}
