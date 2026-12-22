@@ -6,6 +6,14 @@ import vlint.config
 
 #include <errno.h>
 
+// The names build-submodule-vlib-conflict treats as vlib modules; a test keeps both lists equal.
+const buffer_vlib_modules = ['archive', 'arena', 'arrays', 'benchmark', 'bitfield', 'bytes', 'cache',
+	'cell', 'cli', 'clipboard', 'cmp', 'compress', 'config', 'context', 'coroutines', 'crypto',
+	'datatypes', 'db', 'debug', 'dl', 'encoding', 'eventbus', 'flag', 'hash', 'i18n', 'io', 'json2',
+	'log', 'maps', 'math', 'metrics', 'mime', 'net', 'orm', 'os', 'path', 'pool', 'rand', 'ratelimit',
+	'readline', 'regex', 'runtime', 'semver', 'simd', 'strconv', 'strings', 'sync', 'term', 'time',
+	'toml', 'trace', 'uuid', 'wasm', 'x', 'yaml']!
+
 // run_on_buffer lints content in place of the file at path and reports what run_on_files would
 // report for that one file: same-directory V sources and configured build files come from disk.
 // path is absolute or relative to root. The file need not exist, but its directory must, and both
@@ -47,6 +55,7 @@ fn run_buffer_input(root string, policy_path string, baseline_override string, p
 	mut build_sources := map[string]string{}
 	mut target_set := map[string]bool{}
 	mut target_dirs := map[string]bool{}
+	mut unsaved_vlib := []string{}
 	// The content is copied into the input arena, like a file read from disk, so that the
 	// report never refers to the caller's buffer.
 	if is_policy_build_file(pol, rel) {
@@ -56,9 +65,55 @@ fn run_buffer_input(root string, policy_path string, baseline_override string, p
 		v_sources[rel] = content.clone()
 		target_set[rel] = true
 		target_dirs[dirname_posix(rel)] = true
+		if report := add_buffer_aliases(root, root_abs, pol, rel, mut v_sources) {
+			return report
+		}
+		if pol.any_rule_needs_vlib_shadowing() && !rel.ends_with('_test.v') {
+			unsaved_vlib = vlib_names_of_dir(root_abs, dirname_posix(rel))
+		}
 	}
 	return lint_targets(root, root_abs, pol, baseline_override, target_dirs, target_set, mut
-		v_sources, mut build_sources, opts)
+		v_sources, mut build_sources, RunOptions{
+			...opts
+			unsaved_vlib: unsaved_vlib
+		})
+}
+
+// add_buffer_aliases gives the buffer to the sibling symlinks that resolve to rel, so that the
+// context never shows the disk content of the target.
+fn add_buffer_aliases(root string, root_abs string, pol config.Policy, rel string, mut v_sources map[string]string) ?RunReport {
+	rel_dir := dirname_posix(rel)
+	dir_disk := if rel_dir == '' { root } else { os.join_path(root, rel_dir) }
+	entries := os.ls(dir_disk) or { return unreadable_os_input(dir_disk, err) }
+	for entry in entries {
+		sib_rel := join_rel_posix(rel_dir, entry)
+		if !entry.ends_with('.v') || sib_rel == rel || !pol.should_lint_path(sib_rel) {
+			continue
+		}
+		sib_full := os.join_path(dir_disk, entry)
+		typ := input_file_type(sib_full, false) or { return unreadable_os_input(sib_full, err) }
+		if typ != .symbolic_link {
+			continue
+		}
+		resolved := rel_from_root(root_abs, os.real_path(sib_full)) or { continue }
+		if resolved == rel {
+			v_sources[sib_rel] = v_sources[rel]
+		}
+	}
+	return none
+}
+
+// vlib_names_of_dir returns the top-level vlib module names that lead to rel_dir. The shadow
+// index reads the disk, where a buffer not yet saved does not make its directory a module.
+fn vlib_names_of_dir(root_abs string, rel_dir string) []string {
+	dir := os.real_path(os.join_path(root_abs, rel_dir))
+	mut names := []string{cap: buffer_vlib_modules.len}
+	for name in buffer_vlib_modules {
+		if os.real_path(os.join_path(root_abs, name)) == dir {
+			names << name
+		}
+	}
+	return names
 }
 
 // resolve_buffer_path returns path relative to root_abs after following symlinks: those of

@@ -384,3 +384,97 @@ fn test_invalid_buffer_paths_fail_closed() {
 	assert run_on_buffer(root, os.join_path(root, 'none.toml'), '', 'a.v', '').error_code == 'VL-E001'
 	assert buf_snapshot(root) == before
 }
+
+// buf_assert_save_parity lints content before and after saving it at path, requires the same
+// report from both and returns it.
+fn buf_assert_save_parity(root string, path string, content string) RunReport {
+	before := buf_snapshot(root)
+	buffer := buf_run(root, path, content, RunOptions{})
+	assert buf_snapshot(root) == before
+	os.write_file(os.join_path(root, path), content) or { panic(err) }
+	disk := run_on_files(root, os.join_path(root, 'vlint.toml'), '', [path])
+	assert format_json(buffer) == format_json(disk), path
+	return buffer
+}
+
+fn test_first_file_of_a_vlib_named_directory_matches_files_after_saving() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	root := buf_tree('vlib-shadow', {
+		'impl/README': ''
+	}) or { panic(err) }
+	defer { buf_remove(root) }
+	os.write_file(os.join_path(root, 'vlint.toml'), buf_policy +
+		'build-submodule-vlib-conflict = "error"\n') or { panic(err) }
+	for dir in ['net', 'mylib', 'net/deep'] {
+		os.mkdir(os.join_path(root, dir)) or { panic(err) }
+	}
+	source := 'module net\nimport net.http\n'
+
+	// Neither a test file, a nested one nor another directory name shadows vlib.
+	for path in ['net/client_test.v', 'net/deep/client.v', 'mylib/client.v'] {
+		assert buf_assert_save_parity(root, path, source).findings.len == 0, path
+		os.rm(os.join_path(root, path)) or { panic(err) }
+	}
+	first := buf_assert_save_parity(root, 'net/client.v', source)
+	assert first.findings.len == 1
+	assert first.findings[0].rule_id == 'build-submodule-vlib-conflict'
+	assert first.findings[0].line == 2
+
+	$if !windows {
+		// The vlib name may be a symlink to the directory of the buffer.
+		os.rm(os.join_path(root, 'net/client.v')) or { panic(err) }
+		os.symlink(os.join_path(root, 'impl'), os.join_path(root, 'os')) or { panic(err) }
+		linked := buf_assert_save_parity(root, 'os/client.v', 'module os\nimport os.cmdline\n')
+		assert linked.findings.len == 1
+		assert linked.findings[0].file == 'impl/client.v'
+	}
+}
+
+// Every name the rule treats as a vlib module has to be known to the buffer run too.
+fn test_buffer_vlib_names_are_those_of_the_shadow_rule() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	rule := os.read_file(os.join_path(@VMODROOT, 'vlint/rules/build_vlib_shadow_rules.v')) or {
+		panic(err)
+	}
+	list := rule.all_after('vlib_top_level_modules = [').all_before(']!').replace_each([
+		'\n',
+		'',
+		'\t',
+		'',
+		' ',
+		'',
+	])
+	quote := "'"
+	assert list == quote + buffer_vlib_modules[..].join("','") + quote
+}
+
+fn test_sibling_alias_of_the_target_reads_the_buffer() {
+	$if windows {
+		return
+	}
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	root := buf_tree('alias', {
+		'pkg/guard_linux.v': buf_guard.replace('#flag -ldl\n\n', '')
+	}) or { panic(err) }
+	defer { buf_remove(root) }
+	os.symlink('guard_linux.v', os.join_path(root, 'pkg/guard_freebsd.v')) or { panic(err) }
+	// The buffer drops the guard that the disk content still shows through the alias.
+	source := buf_cast.replace('fn to_int_checked', 'fn is_safe_float(x f64) bool { return x > 0 }\nfn to_int_checked')
+	for path in ['pkg/guard_freebsd.v', 'pkg/guard_linux.v'] {
+		os.write_file(os.join_path(root, 'pkg/guard_linux.v'), buf_guard.replace('#flag -ldl\n\n',
+			'')) or { panic(err) }
+		rep := buf_assert_save_parity(root, path, source)
+		assert rep.findings.len == 1, path
+		assert rep.findings[0].rule_id == 'ffi-float-cast-unchecked'
+		assert rep.findings[0].file == 'pkg/guard_linux.v'
+	}
+}
