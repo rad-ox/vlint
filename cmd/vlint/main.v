@@ -23,7 +23,13 @@ enum Command {
 	check_config
 	explain_path
 	init
+	v_diff
 }
+
+// Options that take a value, as --flag=value or --flag value.
+const value_options = ['--config', '--format', '--files', '--files-from', '--baseline',
+	'--write-baseline', '--check-baseline', '--prune-baseline', '--jobs', '--template', '--out',
+	'--explain', '--compare-to']!
 
 struct CliArgs {
 mut:
@@ -49,6 +55,8 @@ mut:
 	compare_to         string
 	template           string
 	out                string
+	v_from             string
+	v_to               string
 }
 
 fn print_usage() {
@@ -57,6 +65,7 @@ fn print_usage() {
        vlint explain-path [--config <vlint.toml>] <rel_path> [root_dir]
        vlint explain <rule-id>  (alias: --explain)
        vlint init --template <name> [--out <vlint.toml>]
+       vlint v-diff [--config <vlint.toml>] [--format text|json] <from> <to> [root_dir]
        vlint --list-rules [--verbose|-v|--markdown]
        vlint --version|-V
 
@@ -111,9 +120,7 @@ fn parse_cli(args []string) !CliArgs {
 		}
 		eq := arg.index_u8(`=`)
 		name := if eq >= 0 { unsafe { arg.substr_unsafe(0, eq) } } else { arg }
-		if name in ['--config', '--format', '--files', '--files-from', '--baseline', '--write-baseline',
-			'--check-baseline', '--prune-baseline', '--jobs', '--template', '--out', '--explain',
-			'--compare-to']! {
+		if name in value_options {
 			mut value := ''
 			if eq >= 0 {
 				value = unsafe { arg.substr_unsafe(eq + 1, arg.len) }
@@ -149,6 +156,7 @@ fn (mut cli CliArgs) add_positional(arg string) ! {
 			'check-config' { Command.check_config }
 			'explain-path' { Command.explain_path }
 			'init' { Command.init }
+			'v-diff' { Command.v_diff }
 			else { Command.lint }
 		}
 		if command != .lint {
@@ -160,7 +168,20 @@ fn (mut cli CliArgs) add_positional(arg string) ! {
 		cli.subject = arg
 		return
 	}
-	if cli.command in [.lint, .check_config, .explain_path] && cli.root == '' && arg != '' {
+	if cli.command == .v_diff {
+		if arg == '' {
+			return error('VL-E003: v-diff takes no empty arguments')
+		}
+		if cli.v_from == '' {
+			cli.v_from = arg
+			return
+		}
+		if cli.v_to == '' {
+			cli.v_to = arg
+			return
+		}
+	}
+	if cli.command in [.lint, .check_config, .explain_path, .v_diff] && cli.root == '' && arg != '' {
 		cli.root = arg
 		return
 	}
@@ -268,15 +289,88 @@ fn (cli CliArgs) validate() ! {
 		|| cli.baseline != '' || baseline_modes != 0 || cli.check_suppressions) {
 		return error('VL-E003: --compare-to cannot be combined with --files, --files-from, --summary, --baseline, baseline maintenance, or --check-suppressions')
 	}
+	if cli.command == .v_diff {
+		if cli.v_to == '' {
+			return error('VL-E003: v-diff requires <from> and <to> versions')
+		}
+		if cli.format !in ['text', 'json']! {
+			return error('VL-E003: v-diff supports --format text or json')
+		}
+	}
 	if cli.command !in [.lint, .help] && (baseline_modes != 0 || cli.baseline != ''
-		|| cli.files.len > 0 || cli.manifest != '' || cli.summary || cli.format != 'text'
+		|| cli.files.len > 0 || cli.manifest != '' || cli.summary
+		|| (cli.format != 'text' && cli.command != .v_diff)
 		|| cli.max_jobs != 0 || cli.check_suppressions || cli.fail_on_warn || cli.trace
 		|| cli.compare_to != '') {
 		return error('VL-E003: lint options cannot be combined with this command')
 	}
-	if cli.cfg != '' && cli.command !in [.lint, .help, .check_config, .explain_path] {
+	if cli.cfg != '' && cli.command !in [.lint, .help, .check_config, .explain_path, .v_diff] {
 		return error('VL-E003: --config is not applicable to this command')
 	}
+}
+
+// RejectedVDiff is what arguments that parse_cli refused still say about v-diff.
+struct RejectedVDiff {
+mut:
+	json bool
+	from string
+	to   string
+}
+
+// rejected_v_diff finds whether refused arguments asked for a JSON v-diff report.
+// parse_cli stops at the first error, so it scans every argument again.
+fn rejected_v_diff(args []string) RejectedVDiff {
+	mut found := RejectedVDiff{}
+	mut command := ''
+	mut format := ''
+	mut positionals := 0
+	mut i := 0
+	for i < args.len {
+		arg := args[i]
+		i++
+		if !arg.starts_with('-') {
+			// Count the positions, so that an empty version keeps its place.
+			match positionals {
+				0 { command = arg }
+				1 { found.from = arg }
+				2 { found.to = arg }
+				else {}
+			}
+			positionals++
+			continue
+		}
+		eq := arg.index_u8(`=`)
+		name := if eq >= 0 { unsafe { arg.substr_unsafe(0, eq) } } else { arg }
+		if name !in value_options {
+			continue
+		}
+		mut value := ''
+		if eq >= 0 {
+			value = unsafe { arg.substr_unsafe(eq + 1, arg.len) }
+		} else if i < args.len && (args[i] == '-' || !args[i].starts_with('-')) {
+			value = args[i]
+			i++
+		}
+		if name == '--format' {
+			format = value
+		}
+	}
+	found.json = command == 'v-diff' && format == 'json'
+	return found
+}
+
+fn render_v_diff(rep config.VDiffReport, json bool) int {
+	if json {
+		if !rep.ok {
+			eprintln(rep.error_message)
+		}
+		println(config.format_v_diff_json(rep))
+	} else if rep.ok {
+		print(config.format_v_diff_text(rep))
+	} else {
+		eprint(config.format_v_diff_text(rep))
+	}
+	return rep.exit_code
 }
 
 fn read_manifest(file os.File) !string {
@@ -519,7 +613,15 @@ fn run_lint(cli CliArgs, root string, cfg string) int {
 }
 
 fn run_cli(args []string) int {
-	cli := parse_cli(args) or { return cli_error(err) }
+	cli := parse_cli(args) or {
+		rejected := rejected_v_diff(args)
+		if !rejected.json {
+			return cli_error(err)
+		}
+		message := err.msg()
+		unsafe { err.free() }
+		return render_v_diff(config.v_diff_failure(rejected.from, rejected.to, message), true)
+	}
 	root := if cli.root == '' { '.' } else { cli.root }
 	cfg := if cli.cfg == '' { os.join_path(root, 'vlint.toml') } else { cli.cfg }
 	match cli.command {
@@ -562,6 +664,9 @@ fn run_cli(args []string) int {
 			out := if cli.out == '' { 'vlint.toml' } else { cli.out }
 			config.write_init_template(cli.template, out) or { return cli_error(err) }
 			println('wrote ${out} (template: ${cli.template})')
+		}
+		.v_diff {
+			return render_v_diff(config.run_v_diff(cfg, cli.v_from, cli.v_to), cli.format == 'json')
 		}
 		.lint {
 			return run_lint(cli, root, cfg)
