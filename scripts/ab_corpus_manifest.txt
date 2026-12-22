@@ -1,0 +1,10 @@
+# Pinned corpus for scripts/ab_corpus.sh (use LF line endings).
+# Format: <owner/repo> <40-hex-commit-sha>
+# Same repositories as ab_corpus_manifest.example.txt, at the revisions that
+# `git ls-remote https://github.com/<owner/repo>.git HEAD` resolved when pinned.
+vlang/coreutils a818560fbe30cbbb3c708c0b87d1b60dea2b0cd1
+vlang/sdl 375cc2e1392769fbb7da70ce156504579cbbe250
+vlang/vsl 1d318e3e4fa6ffd9a1074f249fe58712e2b0aa2e
+vlang/gui 3893fbf085a687fe57c03f493675bb53ed7399d5
+elliotchance/vsql 165a30effefb65daa88d36c3415ebabfeef9e986
+enghitalo/vanilla 4e7f820210ad91e95ebecff45221e946a1474d0a

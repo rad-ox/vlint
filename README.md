@@ -311,19 +311,34 @@ and `upstream_issue` when a verified link is available.
 ## Corpus benchmarking
 
 [`scripts/ab_corpus.sh`](scripts/ab_corpus.sh) compares diagnostics, exit status,
-elapsed time, and peak RSS for two binaries with explicit policies. Start from
-the [example manifest](scripts/ab_corpus_manifest.example.txt) and pin each
-`owner/repo` to a commit SHA for repeatable results.
+elapsed time, and peak RSS for two binaries with explicit policies. The
+[pinned manifest](scripts/ab_corpus_manifest.txt) fixes each `owner/repo` to a
+commit SHA for repeatable results; to use your own corpus, start from the
+[example manifest](scripts/ab_corpus_manifest.example.txt).
 
 ```sh
 scripts/ab_corpus.sh --bin-a ./vlint-old --bin-b .build/vlint \
-  --manifest corpus.txt --config-a old.toml --config-b vlint.toml \
-  --work-dir .build/ab-corpus
+  --manifest scripts/ab_corpus_manifest.txt --config-a old.toml --config-b vlint.toml \
+  --work-dir .build/ab-corpus --runs 20
 ```
 
+The repository's `vlint.toml` includes only `cmd/` and `vlint/`, so pass
+policies whose `[paths]` match the corpus, for example one written by
+`vlint init --template gc-none-v053`.
+
+`--runs <N>` (positive integer, default `1`) times each side `N` times,
+alternating A and B, and reports p50 and p95 elapsed time and peak RSS per
+repository and side. Percentiles use the nearest-rank method (rank
+`ceil(P * N / 100)`), so p95 is the slowest run when `N` is below 20. The
+comparison fails if repeated runs of one side report different diagnostics or
+exit codes.
+
 The harness uses Git, GNU `time`, and Python 3. It saves full and summary JSON
-under the work directory and prints per-repository totals and per-rule deltas.
-Review changed findings to judge precision; counts alone do not measure it.
+under the work directory, prints per-repository totals and per-rule deltas, and
+lists findings present on one side only, keyed by file, rule ID, and
+fingerprint with multiplicity. Those findings are also saved to
+`changed_findings.json` in the work directory. Classify them to judge precision;
+counts alone do not measure it.
 
 ## Development and DRIFT governance
 
