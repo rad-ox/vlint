@@ -170,3 +170,87 @@ fn test_run_cli_compare_to_exit_codes() {
 	os.write_file(os.join_path(base, 'work.v'), 'module demo\nfn broken( {\n') or { panic(err) }
 	assert run_cli(['--compare-to', base, head]) == 2
 }
+
+fn test_stdin_path_rejects_conflicting_modes() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+
+	cli := parse_cli(['--stdin-path', 'a.v', '--format=sarif', '--trace', '--jobs', '2', '--config',
+		'vlint.toml', '--baseline', 'b.jsonl', '--check-suppressions', '--fail-on-warn', '.']) or {
+		panic(err)
+	}
+	assert cli.stdin_path == 'a.v'
+	assert cli.root == '.'
+	equals := parse_cli(['--stdin-path=dir/b c.v', '--summary']) or { panic(err) }
+	assert equals.stdin_path == 'dir/b c.v'
+	for bad_args in [['--stdin-path', 'a.v', '--files', 'a.v'],
+		['--stdin-path', 'a.v', '--files-from', 'list'], ['--stdin-path', 'a.v', '--files-from',
+			'-'], ['--stdin-path', 'a.v', '--compare-to', 'base'],
+		['--stdin-path', 'a.v', '--write-baseline', 'b.jsonl'],
+		['--stdin-path', 'a.v', '--check-baseline', 'b.jsonl'],
+		['--stdin-path', 'a.v', '--prune-baseline', 'b.jsonl'],
+		['--stdin-path', 'a.v', '--stdin-path', 'b.v'], ['--stdin-path', 'a.v', '--null'],
+		['check-config', '--stdin-path', 'a.v'], ['--list-rules', '--stdin-path', 'a.v'],
+		['--stdin-path'], ['--stdin-path=']] {
+		if _ := parse_cli(bad_args) {
+			assert false, bad_args.str()
+		} else {
+			assert err.msg().starts_with('VL-E003:'), bad_args.str()
+			unsafe { err.free() }
+		}
+		assert run_cli(bad_args) == 2
+	}
+}
+
+// feed_stdin replaces the process stdin with the content of path.
+fn feed_stdin(path string, content string) {
+	os.write_file(path, content) or { panic(err) }
+	assert os.fd_close(0) == 0
+	// The lowest free descriptor is the one just closed.
+	assert os.open_file(path, 'r') or { panic(err) }.fd == 0
+	C.clearerr(C.stdin)
+}
+
+fn C.clearerr(&C.FILE)
+
+fn test_run_cli_stdin_path_reads_the_buffer_from_stdin() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+
+	root := os.join_path(os.getwd(), '.build', 'vlint-cli-stdin-${os.getpid()}')
+	os.mkdir_all(root) or { panic(err) }
+	defer { os.rmdir_all(root) or { panic(err) } }
+	cfg := os.join_path(root, 'vlint.toml')
+	os.write_file(cfg, 'version = 2\n[profile]\ngc_none = true\n[paths]\ninclude = ["**/*.v"]\n[rules.ffi]\nffi-c-flag-hazard = "error"\n') or {
+		panic(err)
+	}
+	source := os.join_path(root, 'a.v')
+	clean := 'module demo\n#flag linux -ldl\n'
+	os.write_file(source, clean) or { panic(err) }
+	input := os.join_path(root, 'stdin.txt')
+
+	// The reader keeps NUL bytes, CRLF and content longer than one read.
+	exact := 'module demo\r\n\x00' + '// filler\r\n'.repeat(2000)
+	feed_stdin(input, exact)
+	assert load_stdin() or { panic(err) } == exact
+	feed_stdin(input, '')
+	assert load_stdin() or { panic(err) } == ''
+
+	dirty := 'module demo\r\n#flag -ldl\r\n'
+	for format in ['text', 'json', 'github', 'sarif']! {
+		feed_stdin(input, dirty)
+		assert run_cli(['--stdin-path', 'a.v', '--format', format, root]) == 1
+		feed_stdin(input, clean)
+		assert run_cli(['--stdin-path', source, '--format', format, root]) == 0
+	}
+	assert os.read_file(source) or { panic(err) } == clean
+	feed_stdin(input, dirty)
+	assert run_cli(['--stdin-path', 'new.v', root]) == 1
+	assert !os.exists(os.join_path(root, 'new.v'))
+	feed_stdin(input, dirty)
+	assert run_cli(['--stdin-path', '../new.v', root]) == 2
+}

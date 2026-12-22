@@ -159,9 +159,12 @@ fn load_v_sources(root string, pol config.Policy, mut v_sources map[string]strin
 	return none
 }
 
-// load_build_sources reads the policy build files that exist under root.
+// load_build_sources reads the policy build files that exist under root and are not yet loaded.
 fn load_build_sources(root string, pol config.Policy, mut build_sources map[string]string) ?RunReport {
 	for bf in pol.build_files {
+		if bf in build_sources {
+			continue
+		}
 		full := os.join_path(root, bf)
 		exists := input_exists(full) or { return unreadable_os_input(full, err) }
 		if exists {
@@ -201,16 +204,8 @@ fn run_file_inputs(root string, policy_path string, baseline_override string, ta
 	}
 
 	pol := config.load_policy(policy_path) or { return policy_failure(err) }
-
-	root_type := input_file_type(root, true) or {
-		if err.code() == C.ENOENT {
-			unsafe { err.free() }
-			return fail_report_with_detail('VL-E003', 'VL-E003: root directory not found: ', root)
-		}
-		return unreadable_os_input(root, err)
-	}
-	if root_type != .directory {
-		return fail_report_with_detail('VL-E003', 'VL-E003: root directory not found: ', root)
+	if report := check_root(root) {
+		return report
 	}
 	root_abs := os.real_path(root)
 
@@ -254,6 +249,28 @@ fn run_file_inputs(root string, policy_path string, baseline_override string, ta
 		}
 	}
 
+	return lint_targets(root, root_abs, pol, baseline_override, target_dirs, target_set, mut
+		v_sources, mut build_sources, opts)
+}
+
+// check_root fails closed unless root is a directory.
+fn check_root(root string) ?RunReport {
+	root_type := input_file_type(root, true) or {
+		if err.code() == C.ENOENT {
+			unsafe { err.free() }
+			return fail_report_with_detail('VL-E003', 'VL-E003: root directory not found: ', root)
+		}
+		return unreadable_os_input(root, err)
+	}
+	if root_type != .directory {
+		return fail_report_with_detail('VL-E003', 'VL-E003: root directory not found: ', root)
+	}
+	return none
+}
+
+// lint_targets completes the selected targets with same-directory sources, configured build
+// files and the baseline from disk, then reports the targets only.
+fn lint_targets(root string, root_abs string, pol config.Policy, baseline_override string, target_dirs map[string]bool, target_set map[string]bool, mut v_sources map[string]string, mut build_sources map[string]string, opts RunOptions) RunReport {
 	for rel_dir, _ in target_dirs {
 		dir_disk := if rel_dir == '' { root } else { os.join_path(root, rel_dir) }
 		entries := os.ls(dir_disk) or { return unreadable_os_input(dir_disk, err) }
@@ -274,16 +291,8 @@ fn run_file_inputs(root string, policy_path string, baseline_override string, ta
 		}
 	}
 
-	for bf in pol.build_files {
-		if bf in build_sources {
-			continue
-		}
-		full := os.join_path(root_abs, bf)
-		exists := input_exists(full) or { return unreadable_os_input(full, err) }
-		if exists {
-			txt := read_lint_input(full) or { return unreadable_os_input(full, err) }
-			build_sources[bf] = txt
-		}
+	if report := load_build_sources(root_abs, pol, mut build_sources) {
+		return report
 	}
 
 	baseline_jsonl := load_baseline_text(root, pol, baseline_override)
