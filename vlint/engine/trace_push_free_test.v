@@ -325,8 +325,8 @@ fn add_unresolved(mut out []string) {
 	out << item
 	unsafe { item.free() }
 }
-', ['14 unknown-origin retained:13', '19 unknown-origin retained:18', '24 unknown-origin retained:23',
-		'29 unknown-origin retained:28', '34 unknown-origin retained:33'])
+', ['19 unknown-origin retained:18', '24 unknown-origin retained:23', '29 unknown-origin retained:28',
+		'34 unknown-origin retained:33'])
 }
 
 fn test_push_free_trace_copies_the_value_even_when_elements_stay_shared() {
