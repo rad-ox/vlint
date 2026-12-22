@@ -623,6 +623,8 @@ fn run_script(part string) string {
 	mut skip_value := false
 	mut value_sets_option := false // The skipped value follows `-o`.
 	mut command_string := false // `-c`: the next operand is a command line.
+	mut stdin_mode := false // `-s`: the shell reads its commands from stdin.
+	mut options_done := false // `--` ended the shell options.
 	mut start := 0
 	for start < part.len {
 		if is_shell_blank(part, start) {
@@ -669,11 +671,13 @@ fn run_script(part string) string {
 				runner = .v
 				continue
 			}
-		} else if word[0] == `-` || (runner == .shell && word[0] == `+`) {
+		} else if !options_done && (word[0] == `-` || (runner == .shell && word[0] == `+`)) {
 			value_sets_option = false
 			if runner == .v {
 				skip_value = word in ['-arch', '-b', '-cc', '-cflags', '-d', '-gc', '-ldflags',
 					'-o', '-os', '-path']
+			} else if word == '--' {
+				options_done = true
 			} else if word.starts_with('--') {
 				skip_value = word in ['--init-file', '--rcfile']
 			} else {
@@ -687,6 +691,9 @@ fn run_script(part string) string {
 						}
 						`c` {
 							command_string = true
+						}
+						`s` {
+							stdin_mode = stdin_mode || enables
 						}
 						`o`, `O` {
 							skip_value = true
@@ -704,6 +711,8 @@ fn run_script(part string) string {
 			} else {
 				raw
 			})
+		} else if stdin_mode {
+			break // Operands are positional parameters, not a script.
 		} else if (runner == .v && word in ['crun', 'run']) || is_variable_word(word) {
 			continue // Flags in a variable may precede the script.
 		}

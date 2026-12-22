@@ -115,12 +115,13 @@ fn test_external_script_limits_read_quoted_words_and_interpreter_options() {
 	for recipe in [r'sh scripts/build\ app.sh', "'./my build.sh'", 'FOO="a b" ./build.sh',
 		'bash -eo pipefail build.sh', 'bash +o noexec build.sh', 'bash +n build.sh',
 		'bash --rcfile ci.rc build.sh', "bash -c './build.sh'", 'sh -ec "sh build.sh"', '(sh "a b.sh")',
-		'v -o "my app" run build.vsh'] {
+		'v -o "my app" run build.vsh', 'bash -- -nightly.sh'] {
 		assert recipe_limits(recipe) == ['external-script:2'], recipe
 	}
 	for recipe in ['bash -en build.sh', 'sh -ne build.sh', 'bash -o noexec build.sh',
 		'bash -eo noexec build.sh', "bash -nc './build.sh'", "sh -c 'cp build.sh out'",
-		'echo "sh build.sh"', 'cp "a b.sh" out', 'bash --rcfile env.sh', 'bash -o pipefail'] {
+		'echo "sh build.sh"', 'cp "a b.sh" out', 'bash --rcfile env.sh', 'bash -o pipefail',
+		'bash -s -- build.sh', 'bash -es -- build.sh'] {
 		assert recipe_limits(recipe) == [], recipe
 	}
 }
