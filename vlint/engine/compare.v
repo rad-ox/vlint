@@ -3,6 +3,7 @@ module engine
 // Directory comparison: both trees are linted by this binary, their findings are paired,
 // and only what the head tree introduces is reported.
 import arena
+import arrays
 import os
 import v.flat
 import v.pref
@@ -140,11 +141,11 @@ fn compare_trees(base_dir string, root string, config_path string, opts RunOptio
 	if report := load_compare_side(base_dir, config_path, mut base) {
 		return report
 	}
-	head_run := lint_compare_side(head, true, opts.trace, opts)
+	head_run := lint_compare_side(head, opts.trace, opts)
 	if report := compare_parse_failure('head', head_run) {
 		return report
 	}
-	base_run := lint_compare_side(base, true, false, opts)
+	base_run := lint_compare_side(base, false, opts)
 	if report := compare_parse_failure('base', base_run) {
 		return report
 	}
@@ -171,11 +172,9 @@ fn compare_trees(base_dir string, root string, config_path string, opts RunOptio
 	mut head_old_build_items := []CompareItem{}
 	build_replayed := !head_old_build.same_inputs(head)
 	if build_replayed {
-		run := lint_compare_side(head_old_build, false, false, opts)
-		if report := compare_parse_failure('head', run) {
+		if report := replay_items('head', head_old_build, opts, mut spans, mut head_old_build_items) {
 			return report
 		}
-		head_old_build_items = compare_items(run, head_old_build, mut spans)
 	}
 
 	// base_head_policy: base code, base build files, head policy.
@@ -187,17 +186,14 @@ fn compare_trees(base_dir string, root string, config_path string, opts RunOptio
 			policy:      head.policy
 			policy_text: head.policy_text
 		}
-		if report := load_v_sources(base_dir, head.policy, mut base_head_policy.v_sources) {
+		if report := load_sources(mut base_head_policy) {
 			return report
 		}
-		if report := load_build_sources(base_dir, head.policy, mut base_head_policy.build_sources) {
+		if report := replay_items('base', base_head_policy, opts, mut spans, mut
+			base_head_policy_items)
+		{
 			return report
 		}
-		run := lint_compare_side(base_head_policy, false, false, opts)
-		if report := compare_parse_failure('base', run) {
-			return report
-		}
-		base_head_policy_items = compare_items(run, base_head_policy, mut spans)
 	}
 
 	// base_new_build: base code, head build files, head policy.
@@ -208,15 +204,11 @@ fn compare_trees(base_dir string, root string, config_path string, opts RunOptio
 		v_sources:     base_head_policy.v_sources
 		build_sources: head.build_sources
 	}
-	mut base_new_build_items := base_items.clone()
-	if base_new_build.same_inputs(base_head_policy) {
-		base_new_build_items = base_head_policy_items.clone()
-	} else if !base_new_build.same_inputs(base) {
-		run := lint_compare_side(base_new_build, false, false, opts)
-		if report := compare_parse_failure('base', run) {
+	mut base_new_build_items := base_head_policy_items.clone()
+	if !base_new_build.same_inputs(base_head_policy) {
+		if report := replay_items('base', base_new_build, opts, mut spans, mut base_new_build_items) {
 			return report
 		}
-		base_new_build_items = compare_items(run, base_new_build, mut spans)
 	}
 
 	// head_old_policy: head code, head build files, base policy.
@@ -227,17 +219,14 @@ fn compare_trees(base_dir string, root string, config_path string, opts RunOptio
 			policy:      base.policy
 			policy_text: base.policy_text
 		}
-		if report := load_v_sources(root, base.policy, mut head_old_policy.v_sources) {
+		if report := load_sources(mut head_old_policy) {
 			return report
 		}
-		if report := load_build_sources(root, base.policy, mut head_old_policy.build_sources) {
+		if report := replay_items('head', head_old_policy, opts, mut spans, mut
+			head_old_policy_items)
+		{
 			return report
 		}
-		run := lint_compare_side(head_old_policy, false, false, opts)
-		if report := compare_parse_failure('head', run) {
-			return report
-		}
-		head_old_policy_items = compare_items(run, head_old_policy, mut spans)
 	}
 
 	// Files that exist in one tree only, whether or not a policy selects them.
@@ -249,7 +238,7 @@ fn compare_trees(base_dir string, root string, config_path string, opts RunOptio
 	add_one_sided(base_head_policy_items, root, mut base_only)
 	add_one_sided(base_new_build_items, root, mut base_only)
 
-	head_order := index_order(head_items.len)
+	head_order := []int{len: head_items.len, init: index}
 	base_free := []bool{len: base_items.len}
 	sides := pair_items(head_items, head_order, base_items, base_free, .sides, head_only, base_only)
 
@@ -285,12 +274,10 @@ fn compare_trees(base_dir string, root string, config_path string, opts RunOptio
 	// Which head and base findings are already taken by a pair between the sides.
 	mut head_paired := []int{cap: head_items.len}
 	mut base_paired := []int{cap: base_items.len}
-	mut base_taken := []bool{len: base_items.len}
 	for i, j in sides.match_of {
 		if j >= 0 {
 			head_paired << i
 			base_paired << j
-			base_taken[j] = true
 		}
 	}
 
@@ -298,7 +285,7 @@ fn compare_trees(base_dir string, root string, config_path string, opts RunOptio
 	old_policy_free := unclaimed(head_items, head_paired, head_old_policy_items)
 	mut gone := []int{cap: base_items.len}
 	for j, item in base_items {
-		if !base_taken[j] && !item.silenced {
+		if !sides.used[j] && !item.silenced {
 			gone << j
 		}
 	}
@@ -425,10 +412,7 @@ fn load_compare_side(root string, config_path string, mut input CompareInput) ?R
 	input.root = root
 	input.policy = config.load_policy(cfg) or { return policy_failure(err) }
 	input.policy_text = os.read_file(cfg) or { return unreadable_os_input(cfg, err) }
-	if report := load_v_sources(root, input.policy, mut input.v_sources) {
-		return report
-	}
-	if report := load_build_sources(root, input.policy, mut input.build_sources) {
+	if report := load_sources(mut input) {
 		return report
 	}
 	baseline := resolve_baseline_path(root, input.policy, '')
@@ -438,6 +422,14 @@ fn load_compare_side(root string, config_path string, mut input CompareInput) ?R
 		}
 	}
 	return none
+}
+
+// load_sources reads what the policy of an input selects below its root.
+fn load_sources(mut input CompareInput) ?RunReport {
+	if report := load_v_sources(input.root, input.policy, mut input.v_sources) {
+		return report
+	}
+	return load_build_sources(input.root, input.policy, mut input.build_sources)
 }
 
 // read_compare_baseline fails where ordinary lint reads an unreadable baseline as
@@ -453,15 +445,24 @@ fn read_compare_baseline(path string) !string {
 	return read_lint_input(path)
 }
 
-// lint_compare_side lints one input. Only the two sides apply their baseline.
-fn lint_compare_side(input CompareInput, baselined bool, trace bool, opts RunOptions) RunReport {
-	baseline := if baselined { input.baseline } else { '' }
+// lint_compare_side lints one input, applying its baseline if it has one.
+fn lint_compare_side(input CompareInput, trace bool, opts RunOptions) RunReport {
 	return run_on_root_filtered(input.root, input.policy, input.v_sources, input.build_sources,
-		baseline, false, map[string]bool{}, RunOptions{
+		input.baseline, false, map[string]bool{}, RunOptions{
 			max_jobs:      opts.max_jobs
 			trace:         trace
 			keep_silenced: true
 		})
+}
+
+// replay_items lints one replayed input, without baseline or trace, and lists its findings.
+fn replay_items(side string, input CompareInput, opts RunOptions, mut spans SpanCache, mut items []CompareItem) ?RunReport {
+	run := lint_compare_side(input, false, opts)
+	if report := compare_parse_failure(side, run) {
+		return report
+	}
+	items = compare_items(run, input, mut spans)
+	return none
 }
 
 // compare_parse_failure fails closed: an unparsed file would hide all its findings.
@@ -589,17 +590,11 @@ fn line_of_offset(newlines []int, offset int) int {
 	return low + 1
 }
 
-// add_one_sided marks the files of items that do not exist under other_root.
+// add_one_sided records for the file of every item whether other_root lacks it.
 fn add_one_sided(items []CompareItem, other_root string, mut one_sided map[string]bool) {
-	mut seen := map[string]bool{}
 	for item in items {
-		file := item.f.file
-		if file in seen {
-			continue
-		}
-		seen[file] = true
-		if !has_counterpart(os.join_path(other_root, file)) {
-			one_sided[file] = true
+		if item.f.file !in one_sided {
+			one_sided[item.f.file] = !has_counterpart(os.join_path(other_root, item.f.file))
 		}
 	}
 }
@@ -614,14 +609,6 @@ fn has_counterpart(path string) bool {
 		return !absent
 	}
 	return kind == .regular
-}
-
-fn index_order(len int) []int {
-	mut order := []int{cap: len}
-	for i in 0 .. len {
-		order << i
-	}
-	return order
 }
 
 // replay_states gives the state each finding has in a replay. Replays apply no
@@ -657,14 +644,14 @@ fn pair_items(left []CompareItem, order []int, right []CompareItem, used []bool,
 		by_text := kind in [.text_state, .text]
 		mut queues := map[string][]int{}
 		for j, item in right {
-			if !out.used[j] && (!by_text || (item.f.file in right_only && item.text != '')) {
+			if !out.used[j] && (!by_text || (right_only[item.f.file] && item.text != '')) {
 				queues[pair_key(item, kind)] << j
 			}
 		}
 		mut next := map[string]int{}
 		for i in order {
 			item := left[i]
-			if out.match_of[i] >= 0 || (by_text && (item.f.file !in left_only || item.text == '')) {
+			if out.match_of[i] >= 0 || (by_text && (!left_only[item.f.file] || item.text == '')) {
 				continue
 			}
 			key := pair_key(item, kind)
@@ -740,22 +727,20 @@ struct FlagWord {
 	col    int
 }
 
-// flag_words lists the flags of one kind, leaving out those inside comments.
-fn (file BuildFile) flag_words(tokens []string) []FlagWord {
-	mut out := []FlagWord{cap: file.line_of.len}
-	for command in file.commands {
-		mut line := command.line
-		mut start := command.start
-		for i in command.start .. command.start + command.code.len {
-			if file.content[i] == `\n` {
-				line++
-				start = i + 1
-				continue
-			}
-			len := flag_at(file.content, i, tokens)
-			if len > 0 {
-				out << FlagWord{i, len, line, i - start + 1}
-			}
+// flag_words lists the flags of one kind in a build file without its comments.
+fn flag_words(code string, tokens []string) []FlagWord {
+	mut out := []FlagWord{cap: code.count('\n') + 1}
+	mut line := 1
+	mut start := 0
+	for i, c in code {
+		if c == `\n` {
+			line++
+			start = i + 1
+			continue
+		}
+		len := flag_at(code, i, tokens)
+		if len > 0 {
+			out << FlagWord{i, len, line, i - start + 1}
 		}
 	}
 	return out
@@ -779,25 +764,6 @@ fn flag_lines(path string, words []FlagWord) []config.RelatedLocation {
 	return out
 }
 
-// code_only blanks the text of every comment, keeping its `#`, the offsets and the
-// line breaks, so that no rule reads a flag from a comment while lines are probed.
-fn (file BuildFile) code_only() string {
-	mut bytes := file.content.bytes()
-	for index, command in file.commands {
-		next := index + 1
-		end := if next < file.commands.len { file.commands[next].start } else { bytes.len }
-		mut comment := false
-		for i in command.start + command.code.len .. end {
-			if !comment {
-				comment = bytes[i] == `#`
-			} else if bytes[i] !in [`\n`, `\r`, `\\`] {
-				bytes[i] = ` `
-			}
-		}
-	}
-	return bytes.bytestr()
-}
-
 // mask_flags disables the flags on every line but the given ones, or with keep false
 // only on those lines. Offsets, line numbers and comments do not change.
 fn mask_flags(content string, words []FlagWord, lines map[int]bool, keep bool) string {
@@ -813,18 +779,17 @@ fn mask_flags(content string, words []FlagWord, lines map[int]bool, keep bool) s
 // BuildCommand is one logical line of a build file, continuations included.
 struct BuildCommand {
 	code   string // What the build parser reads: the text up to its comment.
-	start  int    // Offset in the file.
 	line   int    // First physical line.
 	header int    // Last rule line up to this one, or -1.
-	rule   string // Target named by a rule line.
+	target string // Target that rule line names, or empty.
 }
 
 // BuildFile indexes one build file the way rules reads it, so that the flags each
 // command can expand are known without reading the whole file for every command.
 struct BuildFile {
-	content string
-	lines   []string
+	lines []string
 mut:
+	code     string // The file with the text of every comment blanked, so that no rule reads it.
 	commands []BuildCommand
 	line_of  []int            // Command of every physical line.
 	assigns  map[string][]int // Commands assigning a variable, per variable and target.
@@ -862,12 +827,13 @@ fn index_build_files(build_sources map[string]string) map[string]BuildFile {
 fn index_build_file(content string) BuildFile {
 	line_count := content.count('\n') + 1
 	mut file := BuildFile{
-		content:  content
 		lines:    content.split('\n')
 		commands: []BuildCommand{cap: line_count}
 		line_of:  []int{cap: line_count}
 	}
+	mut code := content.bytes()
 	mut header := -1
+	mut target := ''
 	mut pos := 0
 	for pos < content.len {
 		mut end := pos
@@ -883,8 +849,7 @@ fn index_build_file(content string) BuildFile {
 		text := content[pos..end]
 		index := file.commands.len
 		mut variable := ''
-		mut target := ''
-		mut rule := ''
+		mut assigned_target := ''
 		comment := text.trim_left(' \t').starts_with('#')
 		if !comment && text != '' && text[0] != `\t` {
 			line := text.trim(' \t')
@@ -895,9 +860,9 @@ fn index_build_file(content string) BuildFile {
 				if line.contains(':') && head != '' && !head.contains('=') && !head.contains('#') {
 					if name := assigned_variable(line.all_after_first(':').trim(' \t')) {
 						variable = name
-						target = head
+						assigned_target = head
 					} else {
-						rule = head
+						target = head
 						header = index
 					}
 				}
@@ -905,28 +870,37 @@ fn index_build_file(content string) BuildFile {
 		}
 		if variable != '' {
 			// vlint:allow(mem-loop-alloc): released with the comparison arena
-			file.assigns['${variable}\x00${target}'] << index
+			file.assigns['${variable}\x00${assigned_target}'] << index
 		}
 		// The comment boundaries of the build parser: values end at the first `#`.
-		code_len := if comment {
-			0
+		part := if comment {
+			''
 		} else if variable != '' {
-			text.index_u8(`#`)
+			text.all_before('#')
 		} else {
-			shell_code_len(text)
+			text[..shell_code_len(text)]
+		}
+		mut in_comment := false
+		for i in pos + part.len .. end {
+			if !in_comment {
+				in_comment = code[i] == `#`
+			} else if code[i] !in [`\n`, `\r`, `\\`] {
+				// The offsets and the line breaks stay, as does the `#`.
+				code[i] = ` `
+			}
 		}
 		file.commands << BuildCommand{
-			code:   if code_len < 0 { text } else { text[..code_len] }
-			start:  pos
+			code:   part
 			line:   file.line_of.len + 1
 			header: header
-			rule:   rule
+			target: target
 		}
 		for _ in 0 .. text.count('\n') + 1 {
 			file.line_of << index
 		}
 		pos = end + 1
 	}
+	file.code = code.bytestr()
 	return file
 }
 
@@ -969,18 +943,19 @@ fn assigned_variable(line string) ?string {
 	return text[..end]
 }
 
+// reference_end returns the closing bracket of a `$(NAME)` or `${NAME}` at i, or -1.
+fn reference_end(text string, i int) int {
+	if text.len - i <= 2 || text[i] != `$` || text[i + 1] !in [`(`, `{`] {
+		return -1
+	}
+	return text.index_after_(if text[i + 1] == `(` { ')' } else { '}' }, i + 2)
+}
+
 // add_references appends every name written as `$(NAME)` or `${NAME}` in text.
 fn add_references(text string, mut names []string) {
-	for i := 0; text.len - i > 2; i++ {
-		if text[i] != `$` || text[i + 1] !in [`(`, `{`] {
-			continue
-		}
-		close := if text[i + 1] == `(` { `)` } else { `}` }
-		mut end := i + 2
-		for end < text.len && text[end] != close {
-			end++
-		}
-		if end < text.len {
+	for i in 0 .. text.len {
+		end := reference_end(text, i)
+		if end >= 0 {
 			names << text[i + 2..end]
 		}
 	}
@@ -996,13 +971,7 @@ fn (file BuildFile) variables(own map[int][]int) map[string]BuildVariable {
 			add_references(file.commands[i].code, mut names)
 			variable.flags << own[i]
 		}
-		mut seen := map[string]bool{}
-		for name in names {
-			if name !in seen {
-				seen[name] = true
-				variable.refs << name
-			}
-		}
+		variable.refs = arrays.distinct(names)
 		out[key] = variable
 	}
 	return out
@@ -1030,10 +999,6 @@ fn expand(mut names []string, target string, variables map[string]BuildVariable,
 	}
 }
 
-fn (file BuildFile) target_of(command BuildCommand) string {
-	return if command.header >= 0 { file.commands[command.header].rule } else { '' }
-}
-
 // reach lists, per command, the flag lines that can change what it does: its own,
 // those of its rule line and those of the variables it can expand.
 fn (file BuildFile) reach(own map[int][]int, variables map[string]BuildVariable) [][]int {
@@ -1051,7 +1016,7 @@ fn (file BuildFile) reach(own map[int][]int, variables map[string]BuildVariable)
 		// These three apply without being referenced.
 		mut names := ['VFLAGS', 'CFLAGS', 'MODE_FLAGS']
 		add_references(command.code, mut names)
-		expand(mut names, file.target_of(command), variables, mut flags)
+		expand(mut names, command.target, variables, mut flags)
 		flags.sort()
 		mut unique := []int{cap: flags.len}
 		for flag in flags {
@@ -1123,7 +1088,7 @@ fn flag_diagnostics(path string, content string, pol config.Policy, tokens []str
 // cannot do without it.
 fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &FlagMap {
 	mut out := &FlagMap{}
-	words := file.flag_words(tokens)
+	words := flag_words(file.code, tokens)
 	locs := flag_lines(path, words)
 	if locs.len == 0 {
 		return out
@@ -1146,8 +1111,7 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 		batches[batch][locs[i].line] = true
 	}
 
-	code := file.code_only()
-	keys := flag_diagnostics(path, code, pol, tokens)
+	keys := flag_diagnostics(path, file.code, pol, tokens)
 	mut diagnostics := []BuildDiagnostic{cap: keys.len}
 	for key in keys {
 		diagnostics << BuildDiagnostic{
@@ -1166,8 +1130,8 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 		for batch, lines in batches {
 			run.push()
 			mut fired := map[string]bool{}
-			for key in flag_diagnostics(path, mask_flags(code, words, lines, keep), pol,
-				tokens) {
+			for key in flag_diagnostics(path, mask_flags(file.code, words, lines, keep),
+				pol, tokens) {
 				fired[key] = true
 			}
 			run.pop()
@@ -1209,7 +1173,7 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 	for batch, lines in batches {
 		run.push()
 		only := {
-			path: mask_flags(code, words, lines, true)
+			path: mask_flags(file.code, words, lines, true)
 		}
 		origins := rules.analyze_build_prod(only).origins
 		run.pop()
@@ -1246,14 +1210,14 @@ fn (file BuildFile) fast_recipe(path string, index int, locs []config.RelatedLoc
 	for end < text.len && text[end] !in [` `, `\t`, `\r`, `\n`] {
 		end++
 	}
-	for i := 0; text.len - i > 2; i++ {
-		if text[i] != `$` || text[i + 1] !in [`(`, `{`] {
+	for i in 0 .. text.len {
+		close := reference_end(text, i)
+		if close < 0 {
 			continue
 		}
-		close := text.index_after(if text[i + 1] == `(` { ')' } else { '}' }, i + 2) or { continue }
 		mut names := [text[i + 2..close]]
 		mut flags := []int{}
-		expand(mut names, file.target_of(command), variables, mut flags)
+		expand(mut names, command.target, variables, mut flags)
 		if flags.any(locs[it].line == line) {
 			start = i
 			end = close + 1
@@ -1308,16 +1272,20 @@ fn build_anchors(f config.Finding, build_files map[string]BuildFile, pol config.
 			return locs
 		}
 	}
-	return [
-		config.RelatedLocation{
-			role:     prod_recipe_role
-			file:     f.file
-			line:     f.line
-			col:      f.col
-			end_line: f.effective_end_line()
-			end_col:  f.effective_end_col()
-		},
-	]
+	return [finding_location(f, prod_recipe_role, '')]
+}
+
+// finding_location is the place of a finding as a related location.
+fn finding_location(f config.Finding, role string, message string) config.RelatedLocation {
+	return config.RelatedLocation{
+		role:     role
+		file:     f.file
+		line:     f.line
+		col:      f.col
+		end_line: f.effective_end_line()
+		end_col:  f.effective_end_col()
+		message:  message
+	}
 }
 
 struct BuildGroup {
@@ -1357,15 +1325,7 @@ fn build_groups(findings []config.Finding, build_files map[string]BuildFile, pol
 				severity = .error
 			}
 			cause_code = cause_code || f.cause_code
-			related << config.RelatedLocation{
-				role:     affected_role
-				file:     f.file
-				line:     f.line
-				col:      f.col
-				end_line: f.effective_end_line()
-				end_col:  f.effective_end_col()
-				message:  affected_message
-			}
+			related << finding_location(f, affected_role, affected_message)
 		}
 		anchor := group.line
 		if anchor.role == prod_flag_role {
