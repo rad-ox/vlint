@@ -199,6 +199,9 @@ between a removed file and an added one, such as a rename.
 - A change to a build file yields one result per build line and rule, placed on
   that line, with the affected source locations as related locations. They
   appear without `--trace`; other explanations still need it.
+- To bound that work, at most 8 batches of flag lines are tried per build file
+  and flag, and a finding whose flag line falls outside them is still reported as
+  `new` with cause `build`, at its own location and ungrouped.
 - SARIF sets `baselineState` to `new` for `new` and `uncertain` results and to
   `unchanged` for `policy` results.
 - The exit code is `1` when a `new` or `uncertain` finding is an error, or also

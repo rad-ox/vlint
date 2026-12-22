@@ -674,6 +674,144 @@ fn test_compare_shared_assignment_block_is_grouped_in_time() {
 	}
 }
 
+// cmp_timed_rebuild compares two Makefiles beside one assert under both -prod rules,
+// within the generous limit of the grouping tests.
+fn cmp_timed_rebuild(name string, base string, head string) RunReport {
+	policy := cmp_policy('build-prod-assert-hazard=warn', 'build-prod-lto-perf=warn')
+	fixture := cmp_pair('build-prod-assert-hazard=warn', {
+		'check.v':    cmp_assert_source
+		'Makefile':   base
+		'vlint.toml': policy
+	}, {
+		'check.v':    cmp_assert_source
+		'Makefile':   head
+		'vlint.toml': policy
+	})
+	watch := time.new_stopwatch()
+	rep := cmp_report(name, fixture, RunOptions{})
+	elapsed := watch.elapsed()
+	assert elapsed < 10 * time.second, elapsed.str()
+	return rep
+}
+
+// Flags named in comments cost no run: every recipe keeps its own group.
+fn test_compare_commented_flags_are_not_mapped() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	recipes := 400
+	mut shared := strings.new_builder(recipes * 48)
+	mut makefile := strings.new_builder(recipes * 48)
+	for i in 0 .. recipes {
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		shared.writeln('CFLAGS += -DOPT${i} # only for -prod')
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		makefile.writeln('r${i}:\n\tv -prod -cflags "$(CFLAGS)" -o app${i} .')
+	}
+	head := shared.str() + makefile.str()
+	rep := cmp_timed_rebuild('commented-flags', head.replace('v -prod', 'v'), head)
+	assert cmp_counts(rep) == [2 * recipes, 0, 0, 0, 0, 0]
+	assert rep.findings.len == 2 * recipes
+	for i, f in rep.findings {
+		assert f.line == recipes + 2 * (i / 2) + 2
+		assert f.related.map(it.role) == ['affected']
+	}
+}
+
+// Every shared line reaches every recipe, so each needs a batch of its own: the lines
+// past the bound form no group, and the findings are grouped under the mapped ones.
+fn test_compare_shared_flag_lines_are_mapped_up_to_the_batch_bound() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	recipes := 400
+	mut shared := strings.new_builder(recipes * 32)
+	mut makefile := strings.new_builder(recipes * 48)
+	for i in 0 .. recipes {
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		shared.writeln('CFLAGS += -DOPT${i} -prod')
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		makefile.writeln('r${i}:\n\tv $(CFLAGS) -o app${i} .')
+	}
+	head := shared.str() + makefile.str()
+	rep := cmp_timed_rebuild('shared-flags', head.replace(' -prod', ''), head)
+	assert cmp_counts(rep) == [2 * max_flag_batches, 0, 0, 0, 0, 0]
+	for i, f in rep.findings {
+		assert f.line == i / 2 + 1
+		affected := if f.rule_id == 'build-prod-lto-perf' { recipes } else { 1 }
+		assert f.related.count(it.role == 'affected') == affected
+		assert f.related.count(it.role == 'recipe') == recipes
+	}
+}
+
+// cmp_past_shared_flags adds -prod to a recipe below `shared` CFLAGS lines that
+// already have it and that the recipe does not use.
+fn cmp_past_shared_flags(shared int) RunReport {
+	head := 'CFLAGS += -prod\n'.repeat(shared) + 'build:\n\tv -prod -o app .\n'
+	policy := cmp_policy('build-prod-assert-hazard=warn', 'build-prod-lto-perf=error')
+	return cmp_report('batch-bound', cmp_pair('build-prod-assert-hazard=warn', {
+		'check.v':    cmp_assert_source
+		'Makefile':   head.replace('v -prod', 'v')
+		'vlint.toml': policy
+	}, {
+		'check.v':    cmp_assert_source
+		'Makefile':   head
+		'vlint.toml': policy
+	}), RunOptions{})
+}
+
+// The recipe's own -prod shares no batch with the CFLAGS lines, so after
+// max_flag_batches of them it is not mapped. Its findings are still reported.
+fn test_compare_finding_past_the_batch_bound_is_reported_ungrouped() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	recipe := max_flag_batches + 1
+	mapped := cmp_past_shared_flags(max_flag_batches - 1)
+	assert cmp_counts(mapped) == [2, 0, 0, 0, 0, 0], format_text(mapped)
+	assert mapped.exit_code == 1
+	assert mapped.findings.map(it.file) == ['Makefile', 'Makefile']
+	assert mapped.findings.map(it.line) == [recipe, recipe]
+	assert mapped.findings.all(it.grouped && it.related.map(it.role) == ['affected'])
+
+	past := cmp_past_shared_flags(max_flag_batches)
+	assert cmp_counts(past) == [2, 0, 0, 0, 0, 0], format_text(past)
+	assert past.exit_code == 1
+	assert past.findings.map(it.rule_id) == ['build-prod-lto-perf', 'build-prod-assert-hazard']
+	assert past.findings.map(it.file) == ['Makefile', 'check.v']
+	assert past.findings.map(it.line) == [recipe + 1, 3]
+	assert past.findings.all(it.status == .added && it.cause_build && !it.cause_code)
+	assert past.findings.all(!it.grouped && it.related.len == 0)
+}
+
+// A comment is no flag origin, even where a rule reads it: the finding stays on its
+// recipe. A quoted `#` starts no comment.
+fn test_compare_text_in_build_comments_is_no_flag_origin() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	fp := cmp_report('comment-origin', cmp_pair('build-prod-fp-contract-hazard=error', {
+		'Makefile': 'build:\n\techo ok\n'
+	}, {
+		'Makefile': 'build:\n\tv -o app . # -prod\n'
+	}), RunOptions{})
+	assert cmp_counts(fp) == [1, 0, 0, 0, 0, 0], format_text(fp)
+	assert [fp.findings[0].line, fp.findings[0].col] == [2, 1]
+	recipe := '\t@echo "#"; v -prod -o app .;# -prod\n'
+	lto := cmp_report('quoted-hash', cmp_pair('build-prod-lto-perf=error', {
+		'Makefile': 'build:\n\techo ok\n'
+	}, {
+		'Makefile': 'build:\n' + recipe
+	}), RunOptions{})
+	assert cmp_counts(lto) == [1, 0, 0, 0, 0, 0], format_text(lto)
+	assert lto.findings[0].line == 2
+	assert lto.findings[0].col == recipe.index_after_('-prod', 0) + 1
+}
+
 fn test_compare_build_file_diagnostics_are_grouped_by_their_flag() {
 	mut scratch := arena.new()
 	defer { scratch.free() }

@@ -15,10 +15,14 @@ const compare_parse_code = 'VL-E006'
 const prod_flag_role = 'flag'
 const prod_recipe_role = 'recipe'
 const fast_math_rule = 'build-fast-math-fp-conflict'
+const prod_assert_rule = 'build-prod-assert-hazard' // The V-source rule that -prod turns on.
 const fast_recipe_message = 'this recipe takes fast-math from a variable'
 const affected_role = 'affected'
 const affected_message = 'affected by this build flag'
 const build_reason = 'build-file'
+// max_flag_batches bounds the whole-file runs spent per build file and flag kind. A flag
+// line past it is not mapped. At most 64: batch_flags keeps one bit per batch.
+const max_flag_batches = 8
 
 // CompareCounts totals the comparison states. added counts one per build group.
 pub struct CompareCounts {
@@ -136,7 +140,7 @@ fn compare_trees(base_dir string, root string, config_path string, opts RunOptio
 	if report := load_compare_side(base_dir, config_path, mut base) {
 		return report
 	}
-	head_run := lint_compare_side(head, true, true, opts)
+	head_run := lint_compare_side(head, true, opts.trace, opts)
 	if report := compare_parse_failure('head', head_run) {
 		return report
 	}
@@ -368,35 +372,23 @@ fn compare_trees(base_dir string, root string, config_path string, opts RunOptio
 		if status == .unset {
 			continue
 		}
-		mut f := config.Finding{
+		f := config.Finding{
 			...item.f
 			status:      status
 			cause_build: cause_build[i]
 			cause_code:  cause_code[i]
 		}
 		if f.cause_build {
-			if f.file in build_files {
-				found := flag_map(f.file, f.rule_id, build_files, head.policy, mut flag_maps)
-				f = config.Finding{
+			anchors := build_anchors(f, build_files, head.policy, mut flag_maps)
+			if anchors.len > 0 {
+				grouped << config.Finding{
 					...f
-					related: build_file_flags(f, found)
+					related: anchors
 				}
-			}
-			if has_build_line(f) {
-				grouped << f
 				continue
 			}
 		}
-		reported << if opts.trace {
-			f
-		} else {
-			config.Finding{
-				...f
-				reason:          ''
-				related:         []config.RelatedLocation{}
-				related_ordered: false
-			}
-		}
+		reported << f
 	}
 	reported << build_groups(grouped, build_files, head.policy, mut flag_maps)
 	reported.sort_with_compare(compare_findings)
@@ -421,11 +413,7 @@ fn compare_trees(base_dir string, root string, config_path string, opts RunOptio
 		findings:                  reported
 		suppressed_count:          head_run.suppressed_count
 		baseline_suppressed_count: head_run.baseline_suppressed_count
-		trace_limits:              if opts.trace {
-			head_run.trace_limits
-		} else {
-			[]config.TraceLimit{}
-		}
+		trace_limits:              head_run.trace_limits
 		compared:                  true
 		compare:                   counts
 	}
@@ -710,16 +698,6 @@ fn pair_key(item CompareItem, kind PairKey) string {
 	}
 }
 
-fn has_build_line(f config.Finding) bool {
-	return f.related.any(it.role in [prod_flag_role, prod_recipe_role])
-}
-
-// build_line_role is the role that anchors a finding: the flag lines, or the recipe
-// lines when no flag line could be located.
-fn build_line_role(f config.Finding) string {
-	return if f.related.any(it.role == prod_flag_role) { prod_flag_role } else { prod_recipe_role }
-}
-
 // flag_tokens are the flags without which a build-file rule does not fire.
 fn flag_tokens(rule_id string) []string {
 	return match rule_id {
@@ -754,52 +732,69 @@ fn is_flag_char(c u8) bool {
 	return c.is_alnum() || c in [`-`, `_`]
 }
 
-// mask_flags disables the tokens on every line but the given ones, or with keep
-// false only on those lines. Offsets and line numbers do not change.
-fn mask_flags(content string, tokens []string, lines map[int]bool, keep bool) string {
-	mut bytes := content.bytes()
-	mut nr := 1
-	for i, c in content {
-		if c == `\n` {
-			nr++
-		} else if (nr in lines) != keep && flag_at(content, i, tokens) > 0 {
-			bytes[i] = `_`
-		}
-	}
-	return bytes.bytestr()
+// FlagWord is one flag that the build parser reads.
+struct FlagWord {
+	offset int
+	len    int
+	line   int
+	col    int
 }
 
-// flag_lines locates the first token of every line that has one.
-fn flag_lines(path string, content string, tokens []string) []config.RelatedLocation {
-	mut out := []config.RelatedLocation{cap: content.count('\n') + 1}
-	mut line := 1
-	mut start := 0
-	mut last := 0
-	for i, c in content {
-		if c == `\n` {
-			line++
-			start = i + 1
-			continue
-		}
-		len := flag_at(content, i, tokens)
-		if len > 0 && line != last {
-			last = line
-			out << config.RelatedLocation{
-				role:     prod_flag_role
-				file:     path
-				line:     line
-				col:      i - start + 1
-				end_line: line
-				end_col:  i - start + 1 + len
+// flag_words lists the flags of one kind, leaving out those inside comments.
+fn (file BuildFile) flag_words(tokens []string) []FlagWord {
+	mut out := []FlagWord{cap: file.line_of.len}
+	for command in file.commands {
+		mut line := command.line
+		mut start := command.start
+		for i in command.start .. command.start + command.code.len {
+			if file.content[i] == `\n` {
+				line++
+				start = i + 1
+				continue
+			}
+			len := flag_at(file.content, i, tokens)
+			if len > 0 {
+				out << FlagWord{i, len, line, i - start + 1}
 			}
 		}
 	}
 	return out
 }
 
+// flag_lines locates the first flag of every line that has one.
+fn flag_lines(path string, words []FlagWord) []config.RelatedLocation {
+	mut out := []config.RelatedLocation{cap: words.len}
+	for word in words {
+		if out.len == 0 || out.last().line != word.line {
+			out << config.RelatedLocation{
+				role:     prod_flag_role
+				file:     path
+				line:     word.line
+				col:      word.col
+				end_line: word.line
+				end_col:  word.col + word.len
+			}
+		}
+	}
+	return out
+}
+
+// mask_flags disables the flags on every line but the given ones, or with keep false
+// only on those lines. Offsets, line numbers and comments do not change.
+fn mask_flags(content string, words []FlagWord, lines map[int]bool, keep bool) string {
+	mut bytes := content.bytes()
+	for word in words {
+		if (word.line in lines) != keep {
+			bytes[word.offset] = `_`
+		}
+	}
+	return bytes.bytestr()
+}
+
 // BuildCommand is one logical line of a build file, continuations included.
 struct BuildCommand {
-	text   string
+	code   string // What the build parser reads: the text up to its comment.
+	start  int    // Offset in the file.
 	line   int    // First physical line.
 	header int    // Last rule line up to this one, or -1.
 	rule   string // Target named by a rule line.
@@ -826,8 +821,10 @@ mut:
 // FlagMap maps the flags of one build file to what the rules of one flag kind report.
 struct FlagMap {
 mut:
-	flags   map[string][]config.RelatedLocation // Per rule and diagnostic line.
-	recipes map[int][]config.RelatedLocation    // Per flag line.
+	// Per rule and diagnostic line; empty when its flag line was not mapped.
+	flags   map[string][]config.RelatedLocation
+	recipes map[int][]config.RelatedLocation // Per flag line.
+	prod    []config.RelatedLocation         // Lines whose -prod a v command takes.
 }
 
 struct BuildDiagnostic {
@@ -869,7 +866,8 @@ fn index_build_file(content string) BuildFile {
 		mut variable := ''
 		mut target := ''
 		mut rule := ''
-		if text != '' && text[0] != `\t` {
+		comment := text.trim_left(' \t').starts_with('#')
+		if !comment && text != '' && text[0] != `\t` {
 			line := text.trim(' \t')
 			if name := assigned_variable(line) {
 				variable = name
@@ -890,8 +888,17 @@ fn index_build_file(content string) BuildFile {
 			// vlint:allow(mem-loop-alloc): released with the comparison arena
 			file.assigns['${variable}\x00${target}'] << index
 		}
+		// The comment boundaries of the build parser: values end at the first `#`.
+		code_len := if comment {
+			0
+		} else if variable != '' {
+			text.index_u8(`#`)
+		} else {
+			shell_code_len(text)
+		}
 		file.commands << BuildCommand{
-			text:   text
+			code:   if code_len < 0 { text } else { text[..code_len] }
+			start:  pos
 			line:   file.line_of.len + 1
 			header: header
 			rule:   rule
@@ -902,6 +909,28 @@ fn index_build_file(content string) BuildFile {
 		pos = end + 1
 	}
 	return file
+}
+
+// shell_code_len returns the length of a rule or recipe line up to its comment, a `#`
+// that opens a word outside quotes, as rules splits shell commands.
+fn shell_code_len(text string) int {
+	mut quote := u8(0)
+	for i := 0; i < text.len; i++ {
+		c := text[i]
+		if c == `\\` && quote != `'` {
+			i++
+		} else if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+		} else if c in [`'`, `"`] {
+			quote = c
+		} else if c == `#` && (i == 0
+			|| text[i - 1] in [` `, `\t`, `\n`, `\r`, `'`, `"`, `\\`, `;`, `&`, `|`, `<`, `>`]) {
+			return i
+		}
+	}
+	return text.len
 }
 
 // assigned_variable returns the name that a build-file line assigns.
@@ -945,7 +974,7 @@ fn (file BuildFile) variables(own map[int][]int) map[string]BuildVariable {
 		mut variable := BuildVariable{}
 		mut names := []string{}
 		for i in commands {
-			add_references(file.commands[i].text, mut names)
+			add_references(file.commands[i].code, mut names)
 			variable.flags << own[i]
 		}
 		mut seen := map[string]bool{}
@@ -992,8 +1021,7 @@ fn (file BuildFile) reach(own map[int][]int, variables map[string]BuildVariable)
 	mut out := [][]int{len: file.commands.len}
 	for i, command in file.commands {
 		// vlint:allow(mem-loop-alloc): released with the comparison arena
-		text := command.text.trim_space()
-		if text == '' || text[0] == `#` {
+		if command.code.trim_space() == '' {
 			continue
 		}
 		// vlint:allow(mem-loop-clone-alloc): the walk extends its own copy
@@ -1003,7 +1031,7 @@ fn (file BuildFile) reach(own map[int][]int, variables map[string]BuildVariable)
 		}
 		// These three apply without being referenced.
 		mut names := ['VFLAGS', 'CFLAGS', 'MODE_FLAGS']
-		add_references(command.text, mut names)
+		add_references(command.code, mut names)
 		expand(mut names, file.target_of(command), variables, mut flags)
 		flags.sort()
 		mut unique := []int{cap: flags.len}
@@ -1017,8 +1045,9 @@ fn (file BuildFile) reach(own map[int][]int, variables map[string]BuildVariable)
 	return out
 }
 
-// batch_flags puts the flag lines into batches such that no command reaches two
-// lines of one batch: one run then tells the effect of every line of a batch.
+// batch_flags puts the flag lines into batches such that no command reaches two lines of
+// one batch: one run then tells the effect of every line of a batch. A line that fits
+// none of the max_flag_batches gets -1.
 fn batch_flags(reach [][]int, count int) []int {
 	mut readers := [][]int{len: count}
 	for command, flags in reach {
@@ -1026,20 +1055,21 @@ fn batch_flags(reach [][]int, count int) []int {
 			readers[flag] << command
 		}
 	}
-	mut batch := []int{len: count}
-	mut used := [][]int{len: reach.len}
+	mut batch := []int{len: count, init: -1}
+	mut used := []u64{len: reach.len}
 	for flag, commands in readers {
-		mut taken := map[int]bool{}
+		mut taken := u64(0)
 		for command in commands {
-			for other in used[command] {
-				taken[other] = true
+			taken |= used[command]
+		}
+		for free in 0 .. max_flag_batches {
+			if taken & (u64(1) << free) == 0 {
+				batch[flag] = free
+				for command in commands {
+					used[command] |= u64(1) << free
+				}
+				break
 			}
-		}
-		for batch[flag] in taken {
-			batch[flag]++
-		}
-		for command in commands {
-			used[command] << batch[flag]
 		}
 	}
 	return batch
@@ -1074,7 +1104,8 @@ fn flag_diagnostics(path string, content string, pol config.Policy, tokens []str
 // cannot do without it.
 fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &FlagMap {
 	mut out := &FlagMap{}
-	locs := flag_lines(path, file.content, tokens)
+	words := file.flag_words(tokens)
+	locs := flag_lines(path, words)
 	if locs.len == 0 {
 		return out
 	}
@@ -1085,8 +1116,11 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 	variables := file.variables(own)
 	reach := file.reach(own, variables)
 	batch_of := batch_flags(reach, locs.len)
-	mut batches := []map[int]bool{cap: locs.len}
+	mut batches := []map[int]bool{cap: max_flag_batches}
 	for i, batch in batch_of {
+		if batch < 0 {
+			continue
+		}
 		for batches.len <= batch {
 			batches << map[int]bool{}
 		}
@@ -1101,29 +1135,40 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 			command: file.line_of[key.all_after('\x00').int() - 1]
 		}
 	}
+	// Each run has its own arena: only what is copied out of it stays.
+	mut run := arena.new()
+	defer { run.free() }
 	mut open := diagnostics.clone()
 	for keep in [true, false]! {
 		if open.len == 0 {
 			break
 		}
 		for batch, lines in batches {
+			run.push()
 			mut fired := map[string]bool{}
-			for key in flag_diagnostics(path, mask_flags(file.content, tokens, lines, keep), pol,
+			for key in flag_diagnostics(path, mask_flags(file.content, words, lines, keep), pol,
 				tokens) {
 				fired[key] = true
 			}
+			run.pop()
 			for d in open {
 				flag := batch_member(reach[d.command], batch_of, batch)
 				if flag >= 0 && (d.key in fired) == keep {
 					out.flags[d.key] << locs[flag]
 				}
 			}
+			run.reset()
 		}
 		// vlint:allow(mem-loop-alloc): released with the comparison arena
 		open = open.filter(it.key !in out.flags)
 	}
 	for _, mut found in out.flags {
 		found.sort(a.line < b.line)
+	}
+	for d in open {
+		if reach[d.command].any(batch_of[it] < 0) {
+			out.flags[d.key] = []config.RelatedLocation{}
+		}
 	}
 
 	if tokens == flag_tokens(fast_math_rule) {
@@ -1138,21 +1183,33 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 		}
 		return out
 	}
-	// A recipe takes -prod from a variable: with one batch enabled, rules names it.
+	// With one batch enabled, rules names the -prod that v commands take and the
+	// recipes that take it from a variable.
+	mut taken := map[int]bool{}
 	for batch, lines in batches {
+		run.push()
 		only := {
-			path: mask_flags(file.content, tokens, lines, true)
+			path: mask_flags(file.content, words, lines, true)
 		}
-		for loc in rules.analyze_build_prod(only).origins {
-			if loc.role != prod_recipe_role {
+		origins := rules.analyze_build_prod(only).origins
+		run.pop()
+		for loc in origins {
+			if loc.role == prod_flag_role {
+				taken[loc.line] = true
 				continue
 			}
 			flag := batch_member(reach[file.line_of[loc.line - 1]], batch_of, batch)
 			if flag >= 0 {
-				out.recipes[locs[flag].line] << loc
+				out.recipes[locs[flag].line] << config.RelatedLocation{
+					...loc
+					file:    path
+					message: loc.message.clone()
+				}
 			}
 		}
+		run.reset()
 	}
+	out.prod = locs.filter(it.line in taken)
 	return out
 }
 
@@ -1160,7 +1217,7 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 // its first word when the variable applies without being referenced.
 fn (file BuildFile) fast_recipe(path string, index int, locs []config.RelatedLocation, line int, variables map[string]BuildVariable) config.RelatedLocation {
 	command := file.commands[index]
-	text := command.text
+	text := command.code
 	mut start := 0
 	for start < text.len && text[start] in [` `, `\t`, `@`, `-`, `+`] {
 		start++
@@ -1211,12 +1268,22 @@ fn flag_map(path string, rule_id string, build_files map[string]BuildFile, pol c
 	return unsafe { maps[key] }
 }
 
-// build_file_flags returns the flag lines that control a build-file diagnostic. A
-// diagnostic without a flag line is anchored on its own recipe.
-fn build_file_flags(f config.Finding, found &FlagMap) []config.RelatedLocation {
+// build_anchors lists the build lines that group a finding with cause build. A
+// diagnostic without a flag line is anchored on its own recipe. None means that the
+// flag line was not mapped: the finding is then reported on its own.
+fn build_anchors(f config.Finding, build_files map[string]BuildFile, pol config.Policy, mut maps map[string]&FlagMap) []config.RelatedLocation {
+	if f.file !in build_files {
+		mut out := []config.RelatedLocation{cap: build_files.len}
+		if f.rule_id == prod_assert_rule {
+			for path, _ in build_files {
+				out << flag_map(path, f.rule_id, build_files, pol, mut maps).prod
+			}
+		}
+		return out
+	}
 	if flag_tokens(f.rule_id).len > 0 {
-		key := '${f.rule_id}\x00${f.line}'
-		if locs := found.flags[key] {
+		found := flag_map(f.file, f.rule_id, build_files, pol, mut maps)
+		if locs := found.flags['${f.rule_id}\x00${f.line}'] {
 			return locs
 		}
 	}
@@ -1245,11 +1312,7 @@ fn build_groups(findings []config.Finding, build_files map[string]BuildFile, pol
 	mut groups := []BuildGroup{cap: findings.len}
 	mut index := map[string]int{}
 	for f in findings {
-		role := build_line_role(f)
 		for loc in f.related {
-			if loc.role != role {
-				continue
-			}
 			// vlint:allow(mem-loop-alloc): released with the comparison arena
 			key := '${loc.file}\x00${loc.line}\x00${f.rule_id}'
 			if key !in index {
