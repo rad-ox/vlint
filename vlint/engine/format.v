@@ -31,6 +31,9 @@ pub fn format_github(rep RunReport) string {
 		write_github_escaped(mut out, f.rule_id, true)
 		out.write_string('::')
 		write_github_escaped(mut out, f.message, false)
+		if rep.matrix.len > 0 {
+			write_matrix_suffix(mut out, f)
+		}
 		write_github_related(mut out, f)
 		out.write_u8(`\n`)
 	}
@@ -66,7 +69,7 @@ pub fn format_sarif(rep RunReport) string {
 		if i > 0 {
 			out.write_u8(`,`)
 		}
-		write_sarif_result(mut out, f)
+		write_sarif_result(mut out, f, rep.matrix.len > 0)
 	}
 	out.write_u8(`]`)
 	if rep.error_code != '' {
@@ -144,7 +147,7 @@ fn write_sarif_rules(mut out strings.Builder, findings []config.Finding) {
 	}
 }
 
-fn write_sarif_result(mut out strings.Builder, f config.Finding) {
+fn write_sarif_result(mut out strings.Builder, f config.Finding, matrix bool) {
 	out.write_string('{"ruleId":')
 	write_json_str(mut out, f.rule_id)
 	out.write_string(',"level":')
@@ -161,6 +164,11 @@ fn write_sarif_result(mut out strings.Builder, f config.Finding) {
 		f.effective_end_col())
 	out.write_string('}]')
 	write_sarif_trace(mut out, f)
+	if matrix {
+		out.write_string(',"properties":{')
+		write_json_marks(mut out, f)
+		out.write_u8(`}`)
+	}
 	out.write_u8(`}`)
 }
 
@@ -227,6 +235,9 @@ pub fn format_text(rep RunReport) string {
 		out.write_string('] ')
 		out.write_string(f.message)
 		write_text_status(mut out, f)
+		if rep.matrix.len > 0 {
+			write_matrix_suffix(mut out, f)
+		}
 		out.write_u8(`\n`)
 		write_text_related(mut out, f)
 	}
@@ -298,6 +309,10 @@ pub fn format_json(rep RunReport) string {
 		if f.status != .unset {
 			write_json_status(mut buf, f)
 		}
+		if rep.matrix.len > 0 {
+			buf.write_u8(`,`)
+			write_json_marks(mut buf, f)
+		}
 		buf.write_u8(`}`)
 	}
 	buf.write_u8(`]`)
@@ -306,6 +321,9 @@ pub fn format_json(rep RunReport) string {
 	}
 	if rep.compared {
 		write_json_counts(mut buf, rep.compare)
+	}
+	if rep.matrix.len > 0 {
+		write_json_matrix(mut buf, rep.matrix)
 	}
 	buf.write_string(',"schema_version":1}')
 	return copy_builder(mut buf)

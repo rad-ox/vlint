@@ -114,10 +114,11 @@ The default root is the current directory. Value-taking flags accept both
 | `--files <p1,p2,...>` | Check named files. Repeatable; commas delimit paths and surrounding spaces/tabs are trimmed. Use a manifest for filenames containing commas. |
 | `--files-from <path\|->` | Read paths from a regular file or stdin (`-`); specify at most once. Newline-delimited by default: ignore empty lines and strip a trailing CR from each line. An unreadable or empty manifest is an error. |
 | `--null`, `-0` | With `--files-from`, use NUL separators instead, preserving spaces, commas, and embedded newlines in path entries. Empty entries are invalid; a final separator is allowed. |
-| `--stdin-path <file>` | Lint the source read from stdin in place of `<file>`; see [editor integration](#editor-integration). Cannot be combined with `--files`, `--files-from`, `--compare-to`, or baseline maintenance. |
+| `--stdin-path <file>` | Lint the source read from stdin in place of `<file>`; see [editor integration](#editor-integration). Cannot be combined with `--files`, `--files-from`, `--matrix`, `--compare-to`, or baseline maintenance. |
 | `--jobs <N>` | Cap lint workers at a positive integer; omit for automatic sizing. |
 | `--check-suppressions` | Report applicable inline suppressions that no longer match a diagnostic. |
 | `--fail-on-warn` | Opt-in CLI switch: exit `1` when residual warnings remain after baseline and inline suppressions, without altering diagnostic severities in `text`, `json`, `github`, or `sarif` reports. |
+| `--matrix` | Lint every [`[[matrix]]` entry](#matrix-lint) of the policy and report each finding once. Works with `--trace`, `--jobs`, and `--config`; cannot be combined with `--summary`, `--files`, `--files-from`, `--stdin-path`, `--compare-to`, `--check-suppressions`, `--baseline`, or baseline maintenance. |
 | `--trace` | Explain findings and list build recipes the analysis cannot resolve; see [tracing findings](#tracing-findings). Cannot be combined with `--summary` or baseline maintenance. |
 | `--compare-to <base_dir>` | Lint `base_dir` too and report only what `root_dir` introduces; see [comparing with a base](#comparing-with-a-base). Cannot be combined with `--files`, `--files-from`, `--stdin-path`, `--summary`, `--baseline`, baseline maintenance, or `--check-suppressions`. |
 | `--baseline <file.jsonl>` | Override the policy's lint baseline. |
@@ -255,7 +256,8 @@ between a removed file and an added one, such as a rename.
 - `check-config` validates the policy strictly, including unknown keys. It
   reports the compiler profile, counts of enabled, version-gated and disabled
   rules, and the number of matched inputs (including existing configured build
-  files). Zero matched inputs produce a warning and exit `1`.
+  files). Zero matched inputs produce a warning and exit `1`. It also prints the
+  number of `[[matrix]]` entries when there are any.
 - `explain-path <rel_path>` shows why the policy includes or excludes a path
   and the rules and overrides that apply.
 - `init --template <name>` writes an explicit policy. Templates are
@@ -321,6 +323,7 @@ at least one rule table.
 | `[baseline]` | `path` points to a JSONL baseline relative to the lint root (or by absolute path). An empty path disables it. |
 | `[rules.build]`, `[rules.ffi]`, `[rules.memory]` | Set base severities for rules in that category: `error`, `warn`, or `off`. A flat `[rules]` table can contain rules from any category. Unlisted rules start off. |
 | `[[override]]` | Set path-specific severities with `glob` and `rules`. For a given rule, the last matching override that specifies it wins. |
+| `[[matrix]]` | Name variants of `[profile]` that [`--matrix`](#matrix-lint) lints: `name`, and optionally `gc_none`, `v_version`, `prod`. |
 
 ```toml
 version = 2
@@ -380,6 +383,64 @@ For intentional exceptions, place a directive such as
 `// vlint:allow(mem-loop-alloc): bounded cold path` on the diagnostic line or
 the line immediately before it. Give a nonempty reason specific to the
 exception. `--check-suppressions` reports stale directives for applicable rules.
+
+### Matrix lint
+
+A project that ships under more than one configuration can declare each one and
+lint them together:
+
+```toml
+[profile]
+gc_none = true
+v_version = "0.5.3"
+
+[[matrix]]
+name = "dev"
+prod = false
+
+[[matrix]]
+name = "release"
+prod = true
+
+[[matrix]]
+name = "gc"
+gc_none = false
+```
+
+`name` is required, unique, and made of letters, digits, `-`, `_`, and `.`.
+Omitted keys are inherited from `[profile]`. An explicit `prod = false` describes
+a development build: `-prod` recipes in `build_files` do not activate `-prod`
+rules for that entry. When `prod` is omitted, `-prod` is detected as usual.
+`build-prod-fp-contract-hazard` and `build-prod-lto-perf` judge each recipe
+itself, so they apply to every entry.
+Invalid values and duplicate names fail with `VL-E003`.
+
+`vlint --matrix .` lints exactly the declared entries, in declaration order,
+reading the sources once. Without `--matrix` only `[profile]` applies, whether or
+not entries are declared. A policy without entries fails with `VL-E003`.
+
+```text
+check.v:3:2: warn [build-prod-assert-hazard] assert is stripped in V -prod builds; replace with an explicit error return or panic check [profiles: release, gc]
+work.v:5:10: error [mem-loop-alloc] allocating method call inside loop under -gc none [profiles: dev, release; not checked: gc]
+```
+
+Here `gc` omits `prod`, so it takes a `-prod` recipe from the build files.
+
+- Findings merge when file, position, rule, severity, message, and occurrence
+  match. `profiles` names the entries that report one; `not checked` names those
+  where `gc_none` or the target version rules the rule out. An entry in neither
+  list checked the rule and found nothing, which includes a `-prod` rule in a
+  development entry. A `VL000` diagnostic lists every entry.
+- JSON adds `profiles` and `not_checked` to each diagnostic and `matrix`
+  (`name`, `gc_none`, `v_version`, `prod`) to the report; `prod` tells whether
+  `-prod` rules were active, declared or detected. SARIF puts `profiles` and
+  `not_checked` in the result `properties`; GitHub annotations append the text
+  form to the message.
+- Suppressions and the policy's baseline apply to each entry separately.
+  `suppressed_count` and `baseline_suppressed_count` report the largest count of
+  any single entry, not a sum or a count of distinct findings.
+- The exit code is `1` when any entry has an error, or also a warning with
+  `--fail-on-warn`; `2` on operational failure; otherwise `0`.
 
 ### Baseline ratchet
 

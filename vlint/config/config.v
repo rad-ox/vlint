@@ -197,6 +197,7 @@ pub:
 	version                   int
 	gc_none                   bool
 	prod                      bool
+	development               bool // A [[matrix]] entry declared prod = false.
 	v_version                 string
 	v_range                   VersionRange
 	vlib_c_symbols            []string
@@ -212,6 +213,7 @@ pub:
 	baseline_path             string
 	rules                     map[string]Severity
 	overrides                 []PathOverride
+	matrix                    []MatrixEntry
 	resolved                  &ResolvedFilePolicy = unsafe { nil }
 }
 
@@ -295,10 +297,12 @@ pub:
 	related         []RelatedLocation
 	related_ordered bool // Formatters treat related as an ordered sequence of steps.
 	status          CompareStatus
-	cause_build     bool // A new finding disappears with the base build files.
-	cause_code      bool // A new finding is absent from the base code.
-	grouped         bool // One build line standing for the related affected locations.
-	baselined       bool // Silenced by the baseline, not by an inline suppression.
+	cause_build     bool     // A new finding disappears with the base build files.
+	cause_code      bool     // A new finding is absent from the base code.
+	grouped         bool     // One build line standing for the related affected locations.
+	baselined       bool     // Silenced by the baseline, not by an inline suppression.
+	profiles        []string // Matrix entries that report the finding.
+	not_checked     []string // Matrix entries where gc_none or the version rules it out.
 }
 
 // clone_related returns an independent copy that owns the array and every string.
