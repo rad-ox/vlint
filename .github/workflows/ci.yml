@@ -76,7 +76,7 @@ jobs:
           .build/vlint --config vlint.toml --format sarif . | python3 -c 'import json, sys; ver=sys.argv[1]; d=json.load(sys.stdin); assert d["version"]=="2.1.0" and d["runs"][0]["tool"]["driver"]["version"]==ver' "$ver"
           .build/vlint --list-rules --markdown | cmp - <(sed -n '/^## Rule Catalogue$/,/^## /{ /^|/p; }' README.md)
 
-      - name: Run full V test suite (all 22 test files + contract checks)
+      - name: Run full V test suite and contract checks
         run: make test-ci DRIFT="$(pwd)/.toolchain/drift/drift"
 
       - name: Run leak, address and undefined-behaviour sanitizer lifetime test

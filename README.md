@@ -14,7 +14,7 @@ V (`-gc none`). Missing or invalid project policy fails closed.
 build recipes, correctness, and avoidable work. Which rules run still depends on
 the configured severities and target V version.
 
-**Manual memory:** `[profile] gc_none = true` makes 33 additional rules eligible,
+**Manual memory:** `[profile] gc_none = true` makes 34 additional rules eligible,
 subject to severity and version gates. They cover leaks, ownership, and lifetime
 hazards. Enable them in `[rules.memory]` or start with the `gc-none-v053` template.
 That template also enables the `mem-posix-stat-leak` advisory for direct libc-backed
@@ -141,8 +141,14 @@ to lint the index.
 
 `--trace` adds the reason a rule is active and the related source locations to
 each finding. It does not change which findings are reported, their
-fingerprints, or the exit code. Only `build-prod-assert-hazard` is explained so
-far; other findings carry an empty reason and no related locations.
+fingerprints, or the exit code. Three rules are explained; other findings carry
+an empty reason and no related locations.
+
+| Rule | Reason | Related locations |
+| --- | --- | --- |
+| `build-prod-assert-hazard` | `build-file` or `profile-prod` | The line that sets `-prod` (`flag`) and the recipe that takes it from a variable (`recipe`). |
+| `mem-push-free-uaf` | `owned-copy` or `unknown-origin` | In source order: where the value received its own copy (`origin`, when known) and each store that keeps it (`retained`). |
+| `ffi-tos-c-call-hazard` | `tos-view` | The statement that created the view (`origin`); none for an inline view. |
 
 Given an `assert` on line 3 of `check.v`, this `Makefile`, and a policy that
 lists it in `build_files`:
@@ -173,7 +179,8 @@ Makefile:4: trace-limit [external-script] the recipe names a script that is not 
   `end_col`, `message`) to each diagnostic and `trace_limits` (`code`, `file`,
   `line`, `message`) to the report. Without `--trace` these keys are absent.
 - SARIF lists the locations in `relatedLocations`, at most 100 per result, and
-  states the total in the message when it cuts the list. GitHub annotations
+  states the total in the message when it cuts the list. `mem-push-free-uaf`
+  also has a `codeFlows` entry that ends at the free. GitHub annotations
   append them to the annotation message. Trace limits appear only in text and
   JSON.
 

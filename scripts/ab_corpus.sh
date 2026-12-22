@@ -199,14 +199,15 @@ def load(side, slug):
         key = (it["file"], it["rule_id"], it["fingerprint"])
         findings.setdefault(key, []).append(
             {k: it[k] for k in ("line", "col", "severity", "message")})
-    rules = {it["rule_id"]: it["count"] for it in sdata.get("rules", [])}
+    # The summary has one row per rule and severity.
+    rules = {}
+    for it in sdata.get("rules", []):
+        rules[it["rule_id"]] = rules.get(it["rule_id"], 0) + it["count"]
     if runs > 1:
         # Count run 1 itself: summary.json comes from a further, untimed run.
-        rules, summary = {}, {}
+        summary, rules = rules, {}
         for (_, rid, _), occurrences in findings.items():
             rules[rid] = rules.get(rid, 0) + len(occurrences)
-        for it in sdata.get("rules", []):
-            summary[it["rule_id"]] = summary.get(it["rule_id"], 0) + it["count"]
         if summary != rules:
             sys.exit(f"ab_corpus.sh: diagnostics differ between repeated runs of side {side} for {slug}: "
                      f"per-rule counts of {d}/summary.json disagree with run 1 ({d}/full.json)")
