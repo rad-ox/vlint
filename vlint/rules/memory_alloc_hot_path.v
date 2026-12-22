@@ -1,5 +1,6 @@
 module rules
 
+import arena
 import v.pref
 import v.scanner
 import v.token
@@ -68,6 +69,9 @@ fn check_hot_path_rules(file string, src string, tree &MemFlatTree, pol config.P
 		}
 	}
 	c.visit_stmts(tree.root.stmts, 0, false)
+	// One scan of an initializer serves all copies into its slice.
+	mut keys := map[int]int{}
+	defer { unsafe { keys.free() } }
 	for copy in c.hot.copies {
 		mut changed := false
 		for at in c.writes[copy.declaration] {
@@ -79,9 +83,13 @@ fn check_hot_path_rules(file string, src string, tree &MemFlatTree, pol config.P
 		if !changed {
 			c.report_finding('mem-copy-zero-len-bug', sev[2], copy.pos,
 				'arrays.copy() into []T{cap: ...} with len == 0 copies zero elements; allocate with len: or populate with <<')
+			start := int(copy.pos.pos)
+			if start !in keys {
+				keys[start] = hot_cap_key(c.src, start, int(copy.pos.len))
+			}
 			c.findings[c.findings.len - 1] = config.Finding{
 				...c.findings.last()
-				fix_offset: int(copy.pos.len)
+				fix_offset: keys[start]
 			}
 		}
 	}
@@ -289,19 +297,16 @@ fn hot_cap_key(src string, start int, end int) int {
 		return 0
 	}
 	code := unsafe { src.substr_unsafe(start, end) }
+	// The preferences and the scanner do not free what they allocate.
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
 	mut prefs := pref.new_preferences()
 	mut s := scanner.new_scanner(prefs, .skip_interpolation)
 	mut file := token.File.unindexed('', code.len)
 	// The first pass finds the brace that the last one closes.
 	mut open := []int{cap: 4}
-	unsafe { open.flags.set(.noslices) }
-	defer {
-		unsafe {
-			open.free()
-			free(prefs)
-			free(file)
-		}
-	}
 	s.init(file, code)
 	mut body := -1
 	for {
@@ -382,12 +387,13 @@ fn (mut c ScopedAllocChecker) hot_copy(call &MemFlatNode, root int) {
 					break
 				}
 			}
-			// Only the line and column of this position are reported, so its length
-			// carries the offset of the key that a suggested fix replaces.
+			// Only the line and column of this position are reported, so its offset
+			// and length carry the span of the initializer, from start to end.
 			init := unwrap_par_expr(binding.expr)
 			c.hot.copies << CapOnlyCopy{MemFlatPos{
 				...call.pos
-				len: i32(hot_cap_key(c.src, init.pos.pos, init.end_pos))
+				pos: init.pos.pos
+				len: i32(init.end_pos)
 			}, binding.pos.pos, until}
 		}
 	}

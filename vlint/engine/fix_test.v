@@ -320,8 +320,7 @@ fn fix_check(name string, policy string, content string) (FixReport, string) {
 	assert preview.fix_count == rep.fix_count, name
 	assert preview.diff == rep.diff, name
 	if rep.ok {
-		// The reported edits describe what was written, up to a final newline.
-		assert fix_apply_edits(content, rep.fixes).trim_right('\r\n') == after.trim_right('\r\n'), name
+		assert fix_apply_edits(content, rep.fixes) == after, name
 	}
 	return rep, after
 }
@@ -340,9 +339,39 @@ fn test_several_fixes_keep_line_endings_and_a_missing_final_newline() {
 		assert rep.fix_count == 3
 		assert rep.applied_files == ['a.v']
 		assert after == expected.replace('\n', ending)
-		assert rep.fixes.map(it.line) == [2, 5, 7]
+		assert rep.fixes.map(it.line) == [2, 5, 6]
 		assert rep.fixes[1].expected == '\t// vlint:allow(mem-loop-alloc): old reason' + ending
+		// The last edit takes the newline before the unterminated line.
+		assert rep.fixes[2].col == 'fn b() {}'.len + 1
+		assert rep.fixes[2].expected == ending + fix_allow.trim_right('\n')
 		assert rep.fixes[2].end_line == 7
+		assert format_fix_text(rep).contains('a.v:7: removed stale suppression')
+	}
+}
+
+fn test_unterminated_trailing_block_keeps_the_end_of_the_file() {
+	last := fix_allow.trim_right('\n')
+	for name, ending in {
+		'lf':   '\n'
+		'crlf': '\r\n'
+	} {
+		// vlint:allow(mem-loop-alloc): test scratch, reclaimed at exit
+		mut rep, mut after := fix_check('block-${name}', fix_loop_policy,
+			('module demo\n' + fix_allow + last).replace('\n', ending))
+		assert rep.fix_count == 2
+		assert after == 'module demo'
+		// After an empty line the last directive cannot go without leaving a final newline.
+		blank := ('module demo\n\n' + last).replace('\n', ending)
+		// vlint:allow(mem-loop-alloc): test scratch, reclaimed at exit
+		rep, after = fix_check('blank-${name}', fix_loop_policy, blank)
+		assert rep.ok
+		assert rep.fix_count == 0
+		assert after == blank
+		// vlint:allow(mem-loop-alloc): test scratch, reclaimed at exit
+		rep, after = fix_check('blank-block-${name}', fix_loop_policy,
+			('module demo\n\n' + fix_allow + last).replace('\n', ending))
+		assert rep.fix_count == 1
+		assert after == blank
 	}
 }
 
@@ -389,12 +418,41 @@ fn test_only_a_real_line_comment_with_one_motivated_directive_is_fixed() {
 		'triple':        'module demo\n/// vlint:allow(mem-loop-alloc): a\n'
 		'carriage':      'module demo\n// vlint:allow(mem-loop-alloc): a\rfn a() {}\n'
 		'unknown':       'module demo\n// vlint:allow(no-such-rule): a\n'
+		'suffix':        'module demo\n// vlint:allow(mem-loop-alloc): old // TODO keep me\nfn a() {}\n'
+		'tight':         'module demo\n// vlint:allow(mem-loop-alloc): old// TODO keep me\nfn a() {}\n'
+		'block suffix':  'module demo\n// vlint:allow(mem-loop-alloc): old /* TODO keep me */\nfn a() {}\n'
 	} {
 		// vlint:allow(mem-loop-alloc): test scratch, reclaimed at exit
 		rep, after := fix_check('kept-${name}', fix_loop_policy, source)
 		assert rep.ok, '${name}: ${rep.error_message}'
 		assert rep.fix_count == 0, name
 		assert after == source, name
+	}
+}
+
+fn test_url_in_the_reason_is_not_a_second_comment() {
+	rep, after := fix_check('url', fix_loop_policy,
+		'module demo\n// vlint:allow(mem-loop-alloc): see https://example.com/a and file:///b\nfn a() {}\n')
+	assert rep.fix_count == 1
+	assert after == 'module demo\nfn a() {}\n'
+}
+
+fn test_buffer_fails_on_a_broken_sibling() {
+	for name, sibling in {
+		'parse':     'module demo\nfn broken( {\n'
+		'directive': 'module demo\n// vlint:allow(mem-loop-alloc)\n'
+	} {
+		// vlint:allow(mem-loop-alloc): test scratch, reclaimed at exit
+		root := fix_tree_root('sibling-${name}', fix_loop_policy, {
+			'a.v': sibling
+		}) or { panic(err) }
+		defer { fix_remove(root) }
+		rep := run_fix_on_buffer(root, os.join_path(root, 'vlint.toml'), 'b.v', fix_stale,
+			FixOptions{})
+		assert rep.exit_code == 2, name
+		assert rep.error_code == 'VL-E007', name
+		assert rep.error_message.contains(' a.v:'), rep.error_message
+		assert rep.fixes.len == 0
 	}
 }
 
@@ -493,6 +551,23 @@ fn test_read_only_directory_reports_replaced_files_and_leaves_no_temporary() {
 	assert format_fix_text(rep).ends_with('\nalready replaced: a.v\n')
 }
 
+fn test_staging_keeps_a_file_it_did_not_create() {
+	$if windows {
+		return
+	}
+	root := fix_tree_root('staged', fix_loop_policy, {
+		'a.v':   fix_stale
+		'taken': 'other\n'
+	}) or { panic(err) }
+	defer { fix_remove(root) }
+	mut failed := false
+	write_staged(os.join_path(root, 'a.v'), os.join_path(root, 'taken'), fix_clean) or {
+		failed = true
+	}
+	assert failed
+	assert fix_read(root, 'taken') == 'other\n'
+}
+
 fn test_apply_leaves_no_temporary_file() {
 	root := fix_tree_root('temporary', fix_loop_policy, {
 		'a.v': fix_stale
@@ -517,7 +592,8 @@ fn test_patch_applies_the_preview_like_apply() {
 		'long.v':        long
 		'crlf.v':        fix_stale.replace('\n', '\r\n')
 		'no_newline.v':  'module demo\nfn a() {}\n' + fix_allow.trim_right('\n')
-		'blank_end.v':   'module demo\n\n' + fix_allow.trim_right('\n')
+		'blank_end.v':   'module demo\n\n' + fix_allow + fix_allow.trim_right('\n')
+		'block_end.v':   'module demo\n' + fix_allow + fix_allow.trim_right('\n')
 		'only.v':        fix_allow
 		'sub dir/b c.v': fix_stale
 		'copy.v':        fix_copy
@@ -527,7 +603,7 @@ fn test_patch_applies_the_preview_like_apply() {
 	defer { fix_remove(root) }
 	preview := fix_run(root, false)
 	assert preview.ok, preview.error_message
-	assert preview.fix_count == 9
+	assert preview.fix_count == 11
 	assert preview.suggestion_count == 1
 	text := format_fix_text(preview)
 	assert text.ends_with('\ncopy.v:4: suggestion [mem-copy-zero-len-bug] replace `cap` with `len`\n')
@@ -541,10 +617,11 @@ fn test_patch_applies_the_preview_like_apply() {
 	}
 	applied := fix_run(root, true)
 	assert applied.ok, applied.error_message
-	assert applied.applied_files.len == 7
+	assert applied.applied_files.len == 8
 	assert fix_snapshot(root) == patched
 	assert patched['no_newline.v'] == 'module demo\nfn a() {}'
-	assert patched['blank_end.v'] == 'module demo\n\n'
+	assert patched['blank_end.v'] == 'module demo\n\n' + fix_allow.trim_right('\n')
+	assert patched['block_end.v'] == 'module demo'
 	assert patched['only.v'] == ''
 }
 
@@ -567,6 +644,13 @@ fn test_suggestion_points_at_the_key_of_the_initializer() {
 	assert applied.fixes[1].line == 5
 	lines := fix_read(root, 'a.v').split('\n')
 	assert lines[4].starts_with('\t\tcap: ')
+	// The fixes are ordered by the lines they report, also after that shift.
+	stacked := 'module demo\nimport arrays\n' + fix_allow + fix_allow + fix_allow +
+		fix_copy.all_after('import arrays\n')
+	os.write_file(os.join_path(root, 'a.v'), stacked) or { panic(err) }
+	shifted := fix_run(root, true)
+	assert shifted.fixes.map(it.line) == [3, 4, 4, 5]
+	assert shifted.fixes.map(it.mode) == [.automatic, .automatic, .suggestion, .automatic]
 }
 
 fn test_matrix_entries_are_named_in_profiles() {

@@ -458,6 +458,10 @@ Exactly one of `--diff` and `--apply` is required. The other options are
 `--config`, `--format text|json`, `--jobs`, and, with `--diff` only,
 `--stdin-path`; anything else is `VL-E003`. `fix` ignores the baseline.
 
+`root_dir` is trusted as given: if it is a symlink, `--apply` follows it and
+writes into the directory it points to. Symlinks below the root are never
+replaced.
+
 There is one **automatic** fix: deleting a line that holds nothing but one stale
 `// vlint:allow(<rule>): <reason>` directive. The directive must be stale in
 `[profile]` and in every [`[[matrix]]` entry](#matrix-lint); an entry in which
@@ -465,7 +469,10 @@ the rule is off or does not apply does not object, but at least one has to check
 it. Unknown rules, directives after code or with other text in the comment, and
 V files outside the policy paths are left alone. So is a directive that shares a
 line with one that is not stale, or whose removal would let the directive above
-it silence a finding.
+it silence a finding. In a file without a final newline, removing the last line
+also removes the newline before it; a last directive after an empty line stays,
+because it cannot be removed that way. With `--stdin-path`, a parse or directive
+error in a sibling file of the buffer fails the run too.
 
 A **suggestion** is never written, because it changes behaviour. For
 [`mem-copy-zero-len-bug`](#rule-catalogue) it replaces the key `cap` with `len`

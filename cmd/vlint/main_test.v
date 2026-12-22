@@ -400,7 +400,8 @@ fn test_fix_rejects_conflicting_modes() {
 
 	mut bad := [['fix'], ['fix', '--diff', '--apply'], ['fix', '--apply', '--stdin-path', 'a.v'],
 		['fix', '--diff', 'root', 'extra'], ['--diff'], ['--apply', '.'], ['check-config', '--diff'],
-		['v-diff', '--apply', '0.5.3', '0.5.4']]
+		['v-diff', '--apply', '0.5.3', '0.5.4'], ['fix', '--apply', '--diff', '-h'],
+		['fix', '--diff', '--help']]
 	for options in [['--summary'], ['--fail-on-warn'], ['--trace'], ['--check-suppressions'],
 		['--matrix'], ['--baseline', 'b.jsonl'], ['--write-baseline', 'b.jsonl'],
 		['--check-baseline', 'b.jsonl'], ['--prune-baseline', 'b.jsonl'], ['--files', 'a.v'],

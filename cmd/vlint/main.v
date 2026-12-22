@@ -203,7 +203,13 @@ fn (mut cli CliArgs) add_positional(arg string) ! {
 
 fn (mut cli CliArgs) set_switch(name string) !bool {
 	match name {
-		'-h', '--help' { cli.command = .help }
+		'-h', '--help' {
+			// Help would replace the command and hide what fix has to refuse.
+			if cli.command == .fix {
+				return error('VL-E003: fix does not take ${name}')
+			}
+			cli.command = .help
+		}
 		'-V', '--version' { cli.set_command(.version)! }
 		'--list-rules' { cli.set_command(.list_rules)! }
 		'--verbose', '-v' { cli.verbose = true }

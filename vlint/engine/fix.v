@@ -98,6 +98,7 @@ mut:
 	active      map[string][]string // file and line -> rules with a finding in any variant
 	counts      []map[string]int    // findings of each variant, to compare with the result
 	suggestions map[string]int      // file and offset -> index in fixes
+	profiles    map[int][]string    // index of a suggestion -> matrix entries
 	fixes       []Fix
 	line_starts map[string][]int
 }
@@ -237,6 +238,18 @@ fn fix_inputs(pol config.Policy, inputs FixInputs, opts FixOptions) FixReport {
 		}
 	}
 
+	if inputs.filter_targets {
+		if failure := check_context(inputs) {
+			return failure
+		}
+	}
+	for index, names in found.profiles {
+		found.fixes[index] = Fix{
+			...found.fixes[index]
+			profiles: names
+		}
+	}
+
 	mut paths := []string{cap: inputs.v_sources.len}
 	for path, _ in inputs.v_sources {
 		if !inputs.filter_targets || path in inputs.target_set {
@@ -255,7 +268,6 @@ fn fix_inputs(pol config.Policy, inputs FixInputs, opts FixOptions) FixReport {
 		}
 	}
 	mut fixes := unsafe { found.fixes }
-	fixes.sort_with_compare(compare_fixes)
 	if changes.len > 0 {
 		if failure := check_result(inputs, variants, changes, found.counts, opts.max_jobs) {
 			return failure
@@ -278,6 +290,8 @@ fn fix_inputs(pol config.Policy, inputs FixInputs, opts FixOptions) FixReport {
 		// Files are replaced in the order of changes.
 		shift_suggestions(mut fixes, changes[..applied.len])
 	}
+	// The order is that of the reported lines, so it follows the shift.
+	fixes.sort_with_compare(compare_fixes)
 	return FixReport{
 		exit_code:        if failure == '' { 0 } else { 2 }
 		ok:               failure == ''
@@ -308,7 +322,7 @@ fn analyze_findings(variant string, findings []config.Finding, inputs FixInputs,
 		counts[count_key(f, f.line)]++
 		if f.rule_id == 'VL000' {
 			if f.fingerprint != '' {
-				return fix_fail('VL-E007', 'VL-E007: nothing to fix until this is resolved: ${f.file}:${f.line}: ${f.message}')
+				return unresolved_result(f)
 			}
 			found.stale[line_key(f.file, f.line)]++
 			continue
@@ -322,6 +336,41 @@ fn analyze_findings(variant string, findings []config.Finding, inputs FixInputs,
 	return none
 }
 
+fn unresolved_result(f config.Finding) FixReport {
+	return fix_fail('VL-E007', 'VL-E007: nothing to fix until this is resolved: ${f.file}:${f.line}: ${f.message}')
+}
+
+// check_context fails on a parse or directive error in a sibling of the buffer: the lint of
+// a buffer reads its siblings but reports the buffer only.
+fn check_context(inputs FixInputs) ?FixReport {
+	mut paths := []string{cap: inputs.v_sources.len}
+	for path, _ in inputs.v_sources {
+		if path !in inputs.target_set {
+			paths << path
+		}
+	}
+	paths.sort()
+	mut prefs := pref.new_preferences()
+	prefs.is_fmt = true
+	prefs.preserve_comptime_conditionals = true
+	for path in paths {
+		src := inputs.v_sources[path]
+		_, bad := scan_inline_suppressions(path, src)
+		if bad.len > 0 {
+			return unresolved_result(bad[0])
+		}
+		payload := flat.begin_payload_scope()
+		mut p := new_file_parser(prefs, src)
+		parse_lint_source(mut p, inputs.root, path, src)
+		invalid := parse_error(p, path, src)
+		flat.end_payload_scope(payload)
+		if invalid.rule_id != '' {
+			return unresolved_result(invalid)
+		}
+	}
+	return none
+}
+
 fn add_suggestion(variant string, f config.Finding, src string, mut found FixAnalysis) {
 	at := f.fix_offset - 1
 	if at > src.len - 3 || unsafe { src.substr_unsafe(at, at + 3) } != 'cap' {
@@ -329,14 +378,10 @@ fn add_suggestion(variant string, f config.Finding, src string, mut found FixAna
 	}
 	key := '${f.file}\x00${at}'
 	if index := found.suggestions[key] {
-		if variant != '' && (found.fixes[index].profiles.len == 0
-			|| found.fixes[index].profiles.last() != variant) {
-			mut profiles := found.fixes[index].profiles.clone()
-			profiles << variant
-			found.fixes[index] = Fix{
-				...found.fixes[index]
-				profiles: profiles
-			}
+		// Variants arrive one after the other, so the last name tells a repetition.
+		if variant != '' && (found.profiles[index].len == 0
+			|| found.profiles[index].last() != variant) {
+			found.profiles[index] << variant
 		}
 		return
 	}
@@ -357,6 +402,9 @@ fn add_suggestion(variant string, f config.Finding, src string, mut found FixAna
 	}
 	col := at - starts[low] + 1
 	found.suggestions[key] = found.fixes.len
+	if variant != '' {
+		found.profiles[found.fixes.len] = [variant]
+	}
 	found.fixes << Fix{
 		mode:        .suggestion
 		file:        f.file
@@ -368,7 +416,6 @@ fn add_suggestion(variant string, f config.Finding, src string, mut found FixAna
 		expected:    'cap'
 		replacement: 'len'
 		reason:      f.message
-		profiles:    if variant == '' { []string{} } else { [variant] }
 	}
 }
 
@@ -416,10 +463,29 @@ fn directive_comment_at(line string) int {
 	rest := unsafe { line.substr_unsafe(marker, line.len) }
 	// A lone carriage return would take the code after it along with the line.
 	if !rest.starts_with(allow_marker) || line.contains_u8(`\r`)
-		|| unsafe { rest.substr_unsafe(allow_marker.len, rest.len) }.contains(allow_marker) {
+		|| unsafe { rest.substr_unsafe(allow_marker.len, rest.len) }.contains(allow_marker)
+		|| has_second_comment(rest) {
 		return -1
 	}
 	return comment
+}
+
+// has_second_comment reports whether text holds a comment of its own after the reason: a
+// `//` that does not follow a URL scheme, or a `/*` after a blank.
+fn has_second_comment(text string) bool {
+	for i := 2; i + 1 < text.len; i++ {
+		if text[i] != `/` {
+			continue
+		}
+		before := text[i - 1]
+		if text[i + 1] == `/` && before != `/` && (before != `:` || !text[i - 2].is_alnum()) {
+			return true
+		}
+		if text[i + 1] == `*` && (before == ` ` || before == `\t`) {
+			return true
+		}
+	}
+	return false
 }
 
 // comment_offsets returns where the comments of src start, as the parser's scanner sees
@@ -470,6 +536,7 @@ fn remove_stale_directives(path string, src string, variants []FixVariant, mut f
 	starts := line_offsets(src)
 	comments := comment_offsets(path, src)
 	mut removed := []int{cap: candidates}
+	mut chosen := []InlineAllow{cap: candidates}
 	// The rule of the nearest kept directive above, through removed lines only.
 	mut above := ''
 	mut last_line := 0
@@ -490,6 +557,12 @@ fn remove_stale_directives(path string, src string, variants []FixVariant, mut f
 			comment := directive_comment_at(text)
 			remove = comment >= 0 && starts[a.line - 1] + comment in comments
 		}
+		// A file without a final newline ends unterminated only if the newline before its last
+		// line can go too. After an empty line it cannot, so that directive stays.
+		if remove && a.line == starts.len && src[src.len - 1] != `\n` {
+			kept := last_kept(a.line - 1, removed)
+			remove = kept == 0 || line_text(src, starts, kept - 1).len > 0
+		}
 		// Without this line the directive above would start to cover the next one.
 		if remove && above != '' && above in found.active[line_key(path, a.line + 1)] {
 			remove = false
@@ -499,10 +572,14 @@ fn remove_stale_directives(path string, src string, variants []FixVariant, mut f
 			continue
 		}
 		removed << a.line
-		add_automatic_fix(path, src, starts, a, variants, mut found)
+		chosen << a
 	}
 	if removed.len == 0 {
 		return none
+	}
+	cut := cut_line(src, starts, removed)
+	for a in chosen {
+		add_automatic_fix(path, src, starts, a, cut, variants, mut found)
 	}
 	return FileChange{
 		file:    path
@@ -511,7 +588,7 @@ fn remove_stale_directives(path string, src string, variants []FixVariant, mut f
 	}
 }
 
-fn add_automatic_fix(path string, src string, starts []int, a InlineAllow, variants []FixVariant, mut found FixAnalysis) {
+fn add_automatic_fix(path string, src string, starts []int, a InlineAllow, cut int, variants []FixVariant, mut found FixAnalysis) {
 	start := starts[a.line - 1]
 	end := if a.line < starts.len { starts[a.line] } else { src.len }
 	terminated := src[end - 1] == `\n`
@@ -521,24 +598,36 @@ fn add_automatic_fix(path string, src string, starts []int, a InlineAllow, varia
 			profiles << variant.name
 		}
 	}
+	mut line := a.line
+	mut col := 1
+	mut from := start
+	// The first edit of the block that ends the file also takes the newline before it.
+	if cut > 0 && a.line == cut + 1 {
+		line = cut
+		col = line_text(src, starts, cut - 1).len + 1
+		from = starts[cut - 1] + col - 1
+	}
 	found.fixes << Fix{
 		mode:     .automatic
 		file:     path
-		line:     a.line
-		col:      1
+		line:     line
+		col:      col
 		end_line: if terminated { a.line + 1 } else { a.line }
 		end_col:  if terminated { 1 } else { end - start + 1 }
 		rule_id:  a.rule_id
-		expected: unsafe { src.substr_unsafe(start, end) }
+		expected: unsafe { src.substr_unsafe(from, end) }
 		reason:   'stale inline suppression vlint:allow(${a.rule_id}) matched no finding'
 		profiles: profiles
 	}
 }
 
-// ends_without_newline reports whether removing lines has to take the newline before
-// them too, so that a file without a final newline still has none.
-fn ends_without_newline(src string, starts []int, removed []int) bool {
-	return src != '' && src[src.len - 1] != `\n` && removed.len > 0 && removed.last() == starts.len
+// cut_line returns the line that stays but loses its newline, so that a file without a
+// final newline still has none after its last lines are removed, or 0.
+fn cut_line(src string, starts []int, removed []int) int {
+	if src == '' || src[src.len - 1] == `\n` || removed.len == 0 || removed.last() != starts.len {
+		return 0
+	}
+	return last_kept(starts.len, removed)
 }
 
 // last_kept returns the number of the last line that stays, or 0.
@@ -565,12 +654,9 @@ fn without_lines(src string, starts []int, removed []int) string {
 		out.write_string(unsafe { src.substr_unsafe(start, end) })
 	}
 	text := copy_builder(mut out)
-	if ends_without_newline(src, starts, removed) {
-		kept := last_kept(starts.len, removed)
-		if kept > 0 && line_text(src, starts, kept - 1).len > 0 {
-			trimmed := text.len - if text.ends_with('\r\n') { 2 } else { 1 }
-			return unsafe { text.substr_unsafe(0, trimmed) }
-		}
+	if cut_line(src, starts, removed) > 0 {
+		trimmed := text.len - if text.ends_with('\r\n') { 2 } else { 1 }
+		return unsafe { text.substr_unsafe(0, trimmed) }
 	}
 	return text
 }
@@ -636,7 +722,10 @@ fn compare_fixes(a &Fix, b &Fix) int {
 	if a.line != b.line {
 		return a.line - b.line
 	}
-	return a.col - b.col
+	if a.col != b.col {
+		return a.col - b.col
+	}
+	return int(a.mode) - int(b.mode)
 }
 
 // shift_suggestions moves the suggestions in replaced files to their new line numbers.
@@ -736,13 +825,16 @@ fn unchanged_source(path string, linted string) ! {
 // keeping its permissions. The temporary file never survives a failure.
 fn replace_source(path string, linted string, content string) ! {
 	pending := '${os.dir(path)}${os.path_separator}.vlint-fix-${os.getpid()}-${time.sys_mono_now()}'
-	mut renamed := false
+	// Set once the temporary file is this run's to remove.
+	mut staged := false
 	defer {
-		if !renamed {
+		if staged {
 			os.rm(pending) or {}
 		}
 	}
 	$if windows {
+		// This create is not exclusive, and a failed write can leave a part behind.
+		staged = true
 		os.write_file(pending, content)!
 		unchanged_source(path, linted)!
 		wide_pending := pending.to_wide()
@@ -754,15 +846,17 @@ fn replace_source(path string, linted string, content string) ! {
 		}
 	} $else {
 		write_staged(path, pending, content)!
+		staged = true
 		unchanged_source(path, linted)!
 		if C.rename(&char(pending.str), &char(path.str)) != 0 {
 			return os.error_posix()
 		}
 	}
-	renamed = true
+	staged = false
 }
 
-// write_staged creates pending with the content and with the owner and mode of path.
+// write_staged creates pending with the content and with the owner and mode of path. A
+// failure removes pending only if this call created it.
 fn write_staged(path string, pending string, content string) ! {
 	$if !windows {
 		info := &C.stat{}
@@ -776,9 +870,13 @@ fn write_staged(path string, pending string, content string) ! {
 			return os.error_posix()
 		}
 		mut open := true
+		mut complete := false
 		defer {
 			if open {
 				C.close(fd)
+			}
+			if !complete {
+				os.rm(pending) or {}
 			}
 		}
 		mut written := 0
@@ -801,6 +899,7 @@ fn write_staged(path string, pending string, content string) ! {
 		if C.close(fd) != 0 {
 			return os.error_posix()
 		}
+		complete = true
 	}
 }
 
@@ -858,14 +957,7 @@ fn write_diff_range(mut out strings.Builder, before int, count int) {
 // write_unified_diff writes the hunks, with three lines of context, that turn src into content.
 fn write_unified_diff(mut out strings.Builder, file string, src string, removed []int, content string) {
 	starts := line_offsets(src)
-	// The one line that stays but loses its newline, or 0.
-	mut cut := 0
-	if ends_without_newline(src, starts, removed) {
-		kept := last_kept(starts.len, removed)
-		if kept > 0 && line_text(src, starts, kept - 1).len > 0 {
-			cut = kept
-		}
-	}
+	cut := cut_line(src, starts, removed)
 	mut changed := []int{cap: removed.len + 1}
 	if cut > 0 {
 		changed << cut
@@ -1053,7 +1145,9 @@ pub fn format_fix_text(rep FixReport) string {
 		}
 		out.write_string(f.file)
 		out.write_u8(`:`)
-		out.write_decimal(i64(f.line))
+		// An edit that starts with a newline removes the line after the one it starts on.
+		after := f.mode == .automatic && f.expected[0] in [`\n`, `\r`]!
+		out.write_decimal(i64(if after { f.line + 1 } else { f.line }))
 		if f.mode == .automatic {
 			out.write_string(': removed stale suppression [')
 			out.write_string(f.rule_id)
