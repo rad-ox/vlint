@@ -609,6 +609,46 @@ fn work(flag bool, mut out []string, mut m map[int]string) {
 ', 'mem-push-free-uaf', [5, 8, 11, 14, 18])
 }
 
+fn test_push_free_uaf_reports_bool_str_bindings_under_a_statement_mut_or_loop_header() {
+	assert_lifetime_precision('module demo
+fn work(flag bool, src string, mut out []string, mut m map[int]string) {
+	mut i, item := 0, flag.str()
+	i++
+	item = src.clone()
+	m[i] = item
+	unsafe { item.free() }
+	outer: for j, one := 0, flag.str(); j < 1; j++ {
+		one = src.clone()
+		out << one
+		unsafe { one.free() }
+	}
+	mut
+	two := flag.str()
+	out << two
+	unsafe { two.free() }
+}
+', 'mem-push-free-uaf', [7, 11, 16])
+}
+
+fn test_push_free_uaf_reports_bool_str_of_a_call_result() {
+	// Resolving the callee scans the file for every declaration, so the receiver is unproven.
+	assert_lifetime_precision('module demo
+struct Item {
+	ok bool
+}
+fn ready() bool { return true }
+fn item() Item { return Item{} }
+fn work(mut out []string) {
+	a := ready().str()
+	out << a
+	unsafe { a.free() }
+	b := item().ok.str()
+	out << b
+	unsafe { b.free() }
+}
+', 'mem-push-free-uaf', [10, 13])
+}
+
 fn test_push_free_uaf_reports_values_that_are_not_a_direct_builtin_bool_str() {
 	assert_lifetime_precision('module demo
 type Flag = bool
