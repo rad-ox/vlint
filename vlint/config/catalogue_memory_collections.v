@@ -63,4 +63,13 @@ const memory_collections_catalogue = [
 		prepare: PrepareDeps{ struct_layouts: true }
 		origin:  .code_invariant
 	},
+	RuleMeta{
+		...describe_rule('mem-map-delete-exit-leak', memory_collections_family, 'correctness', 'high',
+			true, '0.5.3', 'A for-in loop that deletes from the map it iterates runs over a copy of the map, and return, ! or ? propagation, or a labelled jump out of the loop leaks the copy under V 0.5.3 -gc none.',
+			'Record the result, break, and return after the loop, or collect the keys and delete after the loop.')
+		exact_version_pin: true
+		origin:            .compiler_bug
+		upstream_issue:    'https://github.com/vlang/v/issues/35687'
+		prepare:           PrepareDeps{ struct_layouts: true }
+	},
 ]!

@@ -15,11 +15,16 @@ fn check_collections_memory_rules(tree &MemFlatTree, mut mc MemoryChecker, layou
 	struct_reset_map_sev := mc.gc_none_severity('mem-struct-reset-map-leak')
 	conditional_map_destroy_sev := mc.gc_none_severity('mem-conditional-map-destroy-leak')
 	nonowning_container_sev := mc.gc_none_severity('mem-nonowning-container-leak')
+	map_delete_exit_sev := mc.gc_none_severity('mem-map-delete-exit-leak')
 	if generic_fixed_array_sev == .off && iterator_receiver_sev == .off && narrow_result_sev == .off
 		&& or_discard_sev == .off && vcalloc_sev == .off && unsigned_add_sev == .off
 		&& unsigned_mul_sev == .off && struct_reset_map_sev == .off
-		&& conditional_map_destroy_sev == .off && nonowning_container_sev == .off {
+		&& conditional_map_destroy_sev == .off && nonowning_container_sev == .off
+		&& map_delete_exit_sev == .off {
 		return
+	}
+	if map_delete_exit_sev != .off {
+		check_map_delete_exit_leaks(tree, map_delete_exit_sev, mut mc, layouts)
 	}
 	mut local_layouts := StructLayouts{}
 	defer { local_layouts.free() }
