@@ -13,6 +13,7 @@ struct AbiBinding {
 struct FfiBindings {
 mut:
 	tos_vars           map[string]bool
+	tos_origins        map[string]token.Pos // Latest tos assignment per variable, traced runs only.
 	float_vars         map[string]bool
 	guarded_float_vars map[string]bool
 	div64_safe_hi      map[string]string
@@ -21,6 +22,7 @@ mut:
 fn (vars &FfiBindings) release() {
 	unsafe {
 		vars.tos_vars.free()
+		vars.tos_origins.free()
 		vars.float_vars.free()
 		vars.guarded_float_vars.free()
 		vars.div64_safe_hi.free()
@@ -351,8 +353,9 @@ fn (mut fc FfiChecker) walk(id flat.NodeId, scope FfiDirectiveScope, mut vars Ff
 					if tos_sev != .off
 						&& !c_arg_has_explicit_length(callee.value, i - 1, n.children_count - 1)
 						&& fc.expr_is_tos_view_or_ptr(arg, vars) {
-						fc.emit('ffi-tos-c-call-hazard', tos_sev, n.pos,
-							'non-NUL-terminated tos view passed directly to C function')
+						fc.emit_traced('ffi-tos-c-call-hazard', tos_sev, n.pos,
+							'non-NUL-terminated tos view passed directly to C function', 'tos-view',
+							fc.tos_view_origin(arg, vars), false)
 					}
 					if abi_sev != .off && fc.expr_is_word_array_ptr(arg) {
 						fc.emit('ffi-int-ptr-abi', abi_sev, arg.pos,
@@ -403,6 +406,9 @@ fn (mut fc FfiChecker) track_assignment(n &flat.Node, mut vars FfiBindings) {
 		}
 		if expr_creates_tos_view(a, rhs) {
 			vars.tos_vars[lhs.value] = true
+			if fc.trace {
+				vars.tos_origins[lhs.value] = lhs.pos
+			}
 		}
 		if expr_is_float(a, rhs, vars.float_vars) {
 			vars.float_vars[lhs.value] = true
