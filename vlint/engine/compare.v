@@ -7,6 +7,7 @@ import os
 import v.flat
 import v.pref
 import vlint.config
+import vlint.rules
 
 #include <errno.h>
 
@@ -36,6 +37,7 @@ mut:
 	policy_text   string
 	v_sources     map[string]string
 	build_sources map[string]string
+	baseline      string // Set for the two sides only: replays apply none.
 }
 
 fn (a CompareInput) same_inputs(b CompareInput) bool {
@@ -248,11 +250,13 @@ fn compare_trees(base_dir string, root string, config_path string, opts RunOptio
 	mut counts := CompareCounts{}
 	mut statuses := []config.CompareStatus{len: head_items.len}
 	mut unpaired := []int{cap: head_items.len}
+	mut unpaired_silenced := []int{cap: head_items.len}
 	for i, item in head_items {
 		j := sides.match_of[i]
 		if j < 0 {
 			if item.silenced {
 				counts.hidden++
+				unpaired_silenced << i
 			} else {
 				unpaired << i
 			}
@@ -303,9 +307,12 @@ fn compare_trees(base_dir string, root string, config_path string, opts RunOptio
 	}
 
 	// Unpaired head findings that base code has under the head policy are policy effects.
+	// Silenced ones reserve their occurrence, so an active twin cannot claim it.
 	head_policy_free := unclaimed(base_items, base_paired, base_head_policy_items)
-	old_code := pair_items(head_items, unpaired, base_head_policy_items, head_policy_free,
-		.moved, head_only, base_only)
+	mut reserving := unpaired_silenced.clone()
+	reserving << unpaired
+	old_code := pair_items(replay_states(head_items), reserving, replay_states(base_head_policy_items),
+		head_policy_free, .sides, head_only, base_only)
 	mut policy_found := []int{cap: unpaired.len}
 	mut added := []int{cap: unpaired.len}
 	for i in unpaired {
@@ -341,10 +348,11 @@ fn compare_trees(base_dir string, root string, config_path string, opts RunOptio
 		}
 	}
 	new_build_free := unclaimed(base_items, base_paired, base_new_build_items)
-	mut claimants := policy_found.clone()
+	mut claimants := unpaired_silenced.clone()
+	claimants << policy_found
 	claimants << added
-	in_base := pair_items(head_items, claimants, base_new_build_items, new_build_free, .moved,
-		head_only, base_only)
+	in_base := pair_items(replay_states(head_items), claimants, replay_states(base_new_build_items),
+		new_build_free, .sides, head_only, base_only)
 	for i in added {
 		cause_code[i] = in_base.match_of[i] < 0
 	}
@@ -356,15 +364,23 @@ fn compare_trees(base_dir string, root string, config_path string, opts RunOptio
 		if status == .unset {
 			continue
 		}
-		f := config.Finding{
+		mut f := config.Finding{
 			...item.f
 			status:      status
 			cause_build: cause_build[i]
 			cause_code:  cause_code[i]
 		}
-		if f.cause_build && has_build_line(f) {
-			grouped << f
-			continue
+		if f.cause_build {
+			if content := head.build_sources[f.file] {
+				f = config.Finding{
+					...f
+					related: build_file_flags(f, content, head.policy)
+				}
+			}
+			if has_build_line(f) {
+				grouped << f
+				continue
+			}
 		}
 		reported << if opts.trace {
 			f
@@ -422,12 +438,31 @@ fn load_compare_side(root string, config_path string, mut input CompareInput) ?R
 	if report := load_build_sources(root, input.policy, mut input.build_sources) {
 		return report
 	}
+	baseline := resolve_baseline_path(root, input.policy, '')
+	if baseline != '' {
+		input.baseline = read_compare_baseline(baseline) or {
+			return unreadable_os_input(baseline, err)
+		}
+	}
 	return none
+}
+
+// read_compare_baseline fails where ordinary lint reads an unreadable baseline as
+// empty: the comparison must not report success without a required input.
+fn read_compare_baseline(path string) !string {
+	input_file_type(path, true) or {
+		if err.code() == C.ENOENT || err.code() == C.ENOTDIR {
+			unsafe { err.free() }
+			return ''
+		}
+		return err
+	}
+	return read_lint_input(path)
 }
 
 // lint_compare_side lints one input. Only the two sides apply their baseline.
 fn lint_compare_side(input CompareInput, baselined bool, trace bool, opts RunOptions) RunReport {
-	baseline := if baselined { load_baseline_text(input.root, input.policy, '') } else { '' }
+	baseline := if baselined { input.baseline } else { '' }
 	return run_on_root_filtered(input.root, input.policy, input.v_sources, input.build_sources,
 		baseline, false, map[string]bool{}, RunOptions{
 			max_jobs:      opts.max_jobs
@@ -560,15 +595,22 @@ fn add_one_sided(items []CompareItem, other_root string, mut one_sided map[strin
 			continue
 		}
 		seen[file] = true
-		// A path that cannot be probed counts as present, so it never pairs by text.
-		exists := input_exists(os.join_path(other_root, file)) or {
-			unsafe { err.free() }
-			true
-		}
-		if !exists {
+		if !has_counterpart(os.join_path(other_root, file)) {
 			one_sided[file] = true
 		}
 	}
+}
+
+// has_counterpart reports whether a file may be at path. A path that cannot be
+// probed counts as present, so it never pairs by text.
+fn has_counterpart(path string) bool {
+	kind := input_file_type(path, true) or {
+		// ENOTDIR: a parent of the path is a file, so nothing can be below it.
+		absent := err.code() == C.ENOENT || err.code() == C.ENOTDIR
+		unsafe { err.free() }
+		return !absent
+	}
+	return kind == .regular
 }
 
 fn index_order(len int) []int {
@@ -577,6 +619,19 @@ fn index_order(len int) []int {
 		order << i
 	}
 	return order
+}
+
+// replay_states gives the state each finding has in a replay. Replays apply no
+// baseline, so a baselined finding stands for an active occurrence there.
+fn replay_states(items []CompareItem) []CompareItem {
+	mut out := []CompareItem{cap: items.len}
+	for item in items {
+		out << CompareItem{
+			...item
+			silenced: item.silenced && !item.f.baselined
+		}
+	}
+	return out
 }
 
 // unclaimed marks the replay findings that stand for an already paired finding of
@@ -650,6 +705,128 @@ fn build_line_role(f config.Finding) string {
 	return if f.related.any(it.role == prod_flag_role) { prod_flag_role } else { prod_recipe_role }
 }
 
+// flag_tokens are the flags without which a build-file rule does not fire.
+fn flag_tokens(rule_id string) []string {
+	return match rule_id {
+		'build-prod-lto-perf', 'build-prod-fp-contract-hazard' {
+			['-prod']
+		}
+		'build-fast-math-fp-conflict' {
+			['-ffast-math', '-Ofast', '-fast-math', '-ffinite-math-only', '/fp:fast']
+		}
+		else {
+			[]string{}
+		}
+	}
+}
+
+// flag_at returns the length of the token that stands as a whole flag at i, or 0.
+fn flag_at(content string, i int, tokens []string) int {
+	if i > 0 && is_flag_char(content[i - 1]) {
+		return 0
+	}
+	for token in tokens {
+		end := i + token.len
+		if end <= content.len && unsafe { content.substr_unsafe(i, end) } == token
+			&& (end == content.len || !is_flag_char(content[end])) {
+			return token.len
+		}
+	}
+	return 0
+}
+
+fn is_flag_char(c u8) bool {
+	return c.is_alnum() || c in [`-`, `_`]
+}
+
+// mask_flags disables the tokens on every line but the given one, or with keep
+// false only on that line. Offsets and line numbers do not change.
+fn mask_flags(content string, tokens []string, line int, keep bool) string {
+	mut bytes := content.bytes()
+	mut nr := 1
+	for i, c in content {
+		if c == `\n` {
+			nr++
+		} else if (nr == line) != keep && flag_at(content, i, tokens) > 0 {
+			bytes[i] = `_`
+		}
+	}
+	return bytes.bytestr()
+}
+
+// flag_lines locates the first token of every line that has one.
+fn flag_lines(path string, content string, tokens []string) []config.RelatedLocation {
+	mut out := []config.RelatedLocation{cap: content.count('\n') + 1}
+	mut line := 1
+	mut start := 0
+	mut last := 0
+	for i, c in content {
+		if c == `\n` {
+			line++
+			start = i + 1
+			continue
+		}
+		len := flag_at(content, i, tokens)
+		if len > 0 && line != last {
+			last = line
+			out << config.RelatedLocation{
+				role:     prod_flag_role
+				file:     path
+				line:     line
+				col:      i - start + 1
+				end_line: line
+				end_col:  i - start + 1 + len
+			}
+		}
+	}
+	return out
+}
+
+fn fires_at(path string, content string, pol config.Policy, rule_id string, line int) bool {
+	return rules.check_build_file(path, content, pol).any(it.rule_id == rule_id && it.line == line)
+}
+
+// build_file_flags finds the flag lines that control a build-file diagnostic: each
+// one that makes the rule fire by itself, else each one the rule cannot do without.
+// A diagnostic without a flag line is anchored on its own recipe.
+fn build_file_flags(f config.Finding, content string, pol config.Policy) []config.RelatedLocation {
+	tokens := flag_tokens(f.rule_id)
+	lines := flag_lines(f.file, content, tokens)
+	for keep in [true, false]! {
+		mut found := []config.RelatedLocation{cap: lines.len}
+		for loc in lines {
+			masked := mask_flags(content, tokens, loc.line, keep)
+			if fires_at(f.file, masked, pol, f.rule_id, f.line) == keep {
+				found << loc
+			}
+		}
+		if found.len > 0 {
+			return found
+		}
+	}
+	return [
+		config.RelatedLocation{
+			role:     prod_recipe_role
+			file:     f.file
+			line:     f.line
+			col:      f.col
+			end_line: f.effective_end_line()
+			end_col:  f.effective_end_col()
+		},
+	]
+}
+
+// flag_recipes lists the recipes that take -prod from one flag line: with every
+// other -prod disabled, only those still report a recipe.
+fn flag_recipes(path string, content string, line int) []config.RelatedLocation {
+	// The LTO rule's only flag is -prod.
+	tokens := flag_tokens('build-prod-lto-perf')
+	only := {
+		path: mask_flags(content, tokens, line, true)
+	}
+	return rules.analyze_build_prod(only).origins.filter(it.role == prod_recipe_role)
+}
+
 struct BuildGroup {
 	line    config.RelatedLocation
 	rule_id string
@@ -683,7 +860,7 @@ fn build_groups(findings []config.Finding, build_sources map[string]string) []co
 	mut out := []config.Finding{cap: groups.len}
 	for group in groups {
 		first := group.members[0]
-		mut related := []config.RelatedLocation{cap: group.members.len + first.related.len}
+		mut related := []config.RelatedLocation{cap: group.members.len * 2}
 		mut severity := first.severity
 		mut cause_code := false
 		for f in group.members {
@@ -703,8 +880,9 @@ fn build_groups(findings []config.Finding, build_sources map[string]string) []co
 		}
 		anchor := group.line
 		if anchor.role == prod_flag_role {
-			for loc in first.related {
-				if loc.role == prod_recipe_role && loc.file == anchor.file {
+			for loc in flag_recipes(anchor.file, build_sources[anchor.file], anchor.line) {
+				// A build-file diagnostic already lists its recipe as affected.
+				if !group.members.any(it.file == loc.file && it.line == loc.line) {
 					related << loc
 				}
 			}

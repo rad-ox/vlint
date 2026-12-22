@@ -977,7 +977,10 @@ fn finalize_findings(raw_findings []config.Finding, allows_by_file map[string][]
 			unsafe { key.free() }
 			if remaining > 0 {
 				if opts.keep_silenced {
-					silenced << f
+					silenced << config.Finding{
+						...f
+						baselined: true
+					}
 				} else {
 					unsafe { f.fingerprint.free() }
 					f.free_trace()

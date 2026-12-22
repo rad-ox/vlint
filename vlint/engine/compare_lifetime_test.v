@@ -23,7 +23,7 @@ const compared_assert_source = 'module demo\nfn check(n int) {\n\tassert n > 0\n
 const compared_base_policy = 'version = 2\n[profile]\ngc_none = true\n[paths]\ninclude = ["**/*.v"]\nbuild_files = ["Makefile"]\n[rules.build]\nbuild-prod-assert-hazard = "warn"\n'
 
 // The head policy adds a rule, so every replay runs.
-const compared_head_policy = compared_base_policy + '[rules.memory]\nmem-loop-alloc = "error"\n'
+const compared_head_policy = compared_base_policy + 'build-prod-lto-perf = "warn"\n[rules.memory]\nmem-loop-alloc = "error"\n'
 
 const compared_files = ['base/vlint.toml', 'base/Makefile', 'base/assert.v', 'base/work.v',
 	'head/vlint.toml', 'head/Makefile', 'head/assert.v', 'head/loop.v', 'head/broken.v']!
@@ -80,9 +80,9 @@ fn test_compare_runs_are_reclaimed_serial_and_parallel() {
 				trace:    trace
 			})
 			assert rep.error_code == ''
-			assert rep.compare.added == 1
+			assert rep.compare.added == 2
 			assert rep.compare.policy == 1
-			assert rep.findings.len == 2
+			assert rep.findings.len == 3
 			text := format_text(rep)
 			json := format_json(rep)
 			sarif := format_sarif(rep)

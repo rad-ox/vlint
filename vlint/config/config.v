@@ -298,6 +298,7 @@ pub:
 	cause_build     bool // A new finding disappears with the base build files.
 	cause_code      bool // A new finding is absent from the base code.
 	grouped         bool // One build line standing for the related affected locations.
+	baselined       bool // Silenced by the baseline, not by an inline suppression.
 }
 
 // clone_related returns an independent copy that owns the array and every string.

@@ -461,9 +461,11 @@ fn test_compare_groups_by_build_line_and_lists_the_recipe() {
 	plain := cmp_report('two-build-lines', fixture, RunOptions{})
 	assert cmp_counts(plain) == [2, 0, 0, 0, 0, 0], format_text(plain)
 	assert plain.findings.map(it.line) == [1, 5]
+	// The variable on line 1 controls the recipe on line 3; the literal flag none.
+	assert plain.findings[0].related.map(it.role) == ['affected', 'affected', 'recipe']
+	assert plain.findings[0].related[2].line == 3
+	assert plain.findings[1].related.map(it.role) == ['affected', 'affected']
 	for f in plain.findings {
-		assert f.related.map(it.role) == ['affected', 'affected', 'recipe']
-		assert f.related[2].line == 3
 		assert f.reason == 'build-file'
 	}
 	assert format_json(plain).contains('"related":[{"role":"affected","file":"order.v","line":3,')
@@ -477,6 +479,205 @@ fn test_compare_groups_by_build_line_and_lists_the_recipe() {
 	assert cmp_counts(traced) == cmp_counts(plain)
 	assert traced.exit_code == 1
 	assert format_json(traced).contains('"reason":"build-file","related":[')
+}
+
+fn test_compare_each_flag_variable_lists_only_its_own_recipes() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	rep := cmp_report('two-variables', cmp_pair('build-prod-assert-hazard=warn', {
+		'check.v':  cmp_assert_source
+		'Makefile': cmp_dev_makefile
+	}, {
+		'check.v':  cmp_assert_source
+		'Makefile': 'FLAGS = -prod\nbuild:\n\tv $(FLAGS) -o app .\nOTHER = -prod\nbench:\n\tv $(OTHER) -o bench .\n'
+	}), RunOptions{})
+	assert cmp_counts(rep) == [2, 0, 0, 0, 0, 0], format_text(rep)
+	assert rep.findings.map(it.line) == [1, 4]
+	for i, recipe in [3, 6]! {
+		related := rep.findings[i].related
+		assert related.map(it.role) == ['affected', 'recipe']
+		assert related[1].line == recipe
+	}
+}
+
+// Build-file diagnostics are anchored on the flag line, not on their recipes.
+fn test_compare_shared_flag_of_two_recipes_is_one_group() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	makefile := 'FLAGS = -g\nbuild:\n\tv $(FLAGS) -o app .\nbench:\n\tv $(FLAGS) -o bench .\n'
+	fixture := cmp_pair('build-prod-lto-perf=error', {
+		'Makefile': makefile
+	}, {
+		'Makefile': makefile.replace('-g', '-prod')
+	})
+	rep := cmp_report('shared-flag', fixture, RunOptions{})
+	assert cmp_counts(rep) == [1, 0, 0, 0, 0, 0], format_text(rep)
+	assert rep.exit_code == 1
+	json := format_json(rep)
+	assert json.contains('"file":"Makefile","line":1,"col":9,')
+	assert json.contains('"causes":["build"]'), json
+	assert json.contains('"related":[{"role":"affected","file":"Makefile","line":3,')
+	assert json.contains('{"role":"affected","file":"Makefile","line":5,')
+	assert !json.contains('"role":"recipe"')
+	sarif := format_sarif(rep)
+	assert sarif.contains('"startLine":1,'), sarif
+	assert sarif.contains('"relatedLocations":[{"id":1,')
+	assert sarif.contains('"startLine":3,') && sarif.contains('"startLine":5,')
+	assert rep.findings[0].related.map(it.line) == [3, 5]
+}
+
+fn test_compare_build_file_diagnostics_are_grouped_by_their_flag() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	// fast-math comes from a variable on line 1.
+	fast := cmp_report('fast-math', cmp_pair('build-fast-math-fp-conflict=error', {
+		'Makefile': 'CFLAGS = -O2\nbuild:\n\tv -cflags "$(CFLAGS)" -o app .\n'
+	}, {
+		'Makefile': 'CFLAGS = -ffast-math\nbuild:\n\tv -cflags "$(CFLAGS)" -o app .\n'
+	}), RunOptions{})
+	assert cmp_counts(fast) == [1, 0, 0, 0, 0, 0], format_text(fast)
+	assert fast.findings[0].line == 1
+	assert fast.findings[0].related.map(it.line) == [3]
+	// A rule without a flag is anchored on its own recipe.
+	vet := cmp_report('vet', cmp_pair('build-vet-stdout-unchecked=error', {
+		'Makefile': 'check:\n\tv fmt .\n'
+	}, {
+		'Makefile': 'check:\n\tv vet .\n'
+	}), RunOptions{})
+	assert cmp_counts(vet) == [1, 0, 0, 0, 0, 0], format_text(vet)
+	assert vet.findings[0].line == 2
+	assert vet.findings[0].related.map(it.role) == ['affected']
+}
+
+// A suppressed occurrence keeps its base twin when the rule is only now enabled.
+fn test_compare_new_line_beside_a_suppressed_one_is_new_when_the_rule_is_enabled() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	allowed := cmp_allowed_loop_source()
+	line := '\t\tn += s.split(",").len\n'
+	head := allowed.replace(line, line + '\t\tn += 0\n' + line)
+	rep := cmp_report('suppressed-twin-enabled', cmp_pair('mem-loop-alloc=error', {
+		'work.v':     allowed
+		'vlint.toml': cmp_policy('mem-loop-alloc=off')
+	}, {
+		'work.v': head
+	}), RunOptions{})
+	assert cmp_counts(rep) == [1, 0, 0, 0, 0, 1], format_text(rep)
+	assert rep.exit_code == 1
+	assert rep.findings[0].line == 8
+}
+
+// The same when the head baseline, not an inline comment, silences the old line.
+fn test_compare_new_line_beside_a_baselined_one_is_new_when_the_rule_is_enabled() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	line := '\t\tn += s.split(",").len\n'
+	row := '{"file":"work.v","rule_id":"mem-loop-alloc","fingerprint":"' +
+		config.make_fingerprint('work.v', 'mem-loop-alloc', 'n += s.split(",").len') + '"}\n'
+	rep := cmp_report('baselined-twin-enabled', cmp_pair('mem-loop-alloc=error', {
+		'work.v':     cmp_loop_source
+		'vlint.toml': cmp_policy('mem-loop-alloc=off')
+	}, {
+		'work.v':     cmp_loop_source.replace(line, line + line)
+		'vlint.toml': cmp_policy('mem-loop-alloc=error') + '[baseline]\npath = "debt.jsonl"\n'
+		'debt.jsonl': row
+	}), RunOptions{})
+	assert cmp_counts(rep) == [1, 0, 0, 0, 0, 1], format_text(rep)
+	assert rep.exit_code == 1
+	assert rep.findings[0].line == 6
+}
+
+fn test_compare_new_assert_beside_a_suppressed_one_names_both_causes() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	allowed := cmp_assert_source.replace('\tassert',
+		'\t// vlint:allow(build-prod-assert-hazard): cold path\n\tassert')
+	rep := cmp_report('suppressed-assert', cmp_pair('build-prod-assert-hazard=error', {
+		'check.v':  allowed
+		'Makefile': cmp_dev_makefile
+	}, {
+		'check.v':  allowed.replace('n > 0\n', 'n > 0\n\t_ := n\n\tassert n > 0\n')
+		'Makefile': cmp_prod_makefile
+	}), RunOptions{})
+	assert cmp_counts(rep) == [1, 0, 0, 0, 0, 1], format_text(rep)
+	assert format_json(rep).contains('"causes":["build","code"]'), format_json(rep)
+}
+
+// A file where the old directory was does not make the renamed file two-sided.
+fn test_compare_renamed_file_below_a_replaced_directory_is_existing() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	mut fixture := cmp_fixture('file-renamed') or { panic(err) }
+	fixture.head['old'] = 'not a directory\n'
+	rep := cmp_report('replaced-directory', fixture, RunOptions{})
+	assert cmp_counts(rep) == [0, 0, 0, 1, 0, 0], format_text(rep)
+	assert rep.exit_code == 0
+	// The same when a directory takes the place of the file.
+	mut moved := cmp_pair('mem-loop-alloc=error', {
+		'old': cmp_loop_source
+	}, {
+		'new/work.v': cmp_loop_source
+	})
+	moved.base['work.v'] = moved.base['old']
+	moved.base.delete('old')
+	moved.head['work.v/keep'] = ''
+	replaced := cmp_report('replaced-file', moved, RunOptions{})
+	assert cmp_counts(replaced) == [0, 0, 0, 1, 0, 0], format_text(replaced)
+}
+
+fn test_compare_unreadable_baseline_fails_closed() {
+	$if windows {
+		return
+	}
+	if os.geteuid() == 0 {
+		return
+	}
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	policy := cmp_policy('mem-loop-alloc=error') + '[baseline]\npath = "debt.jsonl"\n'
+	row := '{"file":"work.v","rule_id":"mem-loop-alloc","fingerprint":"' +
+		config.make_fingerprint('work.v', 'mem-loop-alloc', 'n += s.split(",").len') + '"}\n'
+	for side in ['base', 'head'] {
+		// vlint:allow(mem-loop-alloc): two sides, released with the test arena
+		mut fixture := cmp_pair('mem-loop-alloc=error', {
+			'work.v': cmp_loop_source
+		}, {
+			'work.v': cmp_loop_source
+		})
+		if side == 'base' {
+			fixture.base['vlint.toml'] = policy
+			fixture.base['debt.jsonl'] = row
+		} else {
+			fixture.head['vlint.toml'] = policy
+			fixture.head['debt.jsonl'] = row
+		}
+		root := cmp_trees('unreadable-baseline', fixture) or { panic(err) }
+		defer { os.rmdir_all(root) or {} }
+		path := os.join_path(root, side, 'debt.jsonl')
+		os.chmod(path, 0) or { panic(err) }
+		rep := cmp_run(root, RunOptions{})
+		os.chmod(path, 0o600) or { panic(err) }
+		assert rep.exit_code == 2, format_text(rep)
+		assert rep.error_code == 'VL-E004'
+		assert rep.error_message.contains('debt.jsonl')
+		assert cmp_run(root, RunOptions{}).exit_code == 0
+	}
 }
 
 fn test_compare_output_without_trace_has_no_trace_of_other_findings() {
