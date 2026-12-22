@@ -3,7 +3,6 @@ module engine
 // Directory comparison: both trees are linted by this binary, their findings are paired,
 // and only what the head tree introduces is reported.
 import arena
-import arrays
 import os
 import v.flat
 import v.pref
@@ -971,7 +970,13 @@ fn (file BuildFile) variables(own map[int][]int) map[string]BuildVariable {
 			add_references(file.commands[i].code, mut names)
 			variable.flags << own[i]
 		}
-		variable.refs = arrays.distinct(names)
+		mut seen := map[string]bool{}
+		for name in names {
+			if name !in seen {
+				seen[name] = true
+				variable.refs << name
+			}
+		}
 		out[key] = variable
 	}
 	return out
