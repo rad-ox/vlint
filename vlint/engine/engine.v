@@ -37,7 +37,8 @@ pub:
 	fail_on_warn       bool // Exit 1 when residual warnings remain after baseline and suppressions.
 	trace              bool // Explain findings without changing which are reported.
 mut:
-	keep_silenced bool // Return suppressed and baselined findings to the comparison.
+	keep_silenced bool     // Return suppressed and baselined findings to the comparison.
+	unsaved_vlib  []string // Vlib names of the directory that holds an unsaved buffer.
 }
 
 fn fail_report(code string, message string) RunReport {
@@ -160,9 +161,12 @@ fn load_v_sources(root string, pol config.Policy, mut v_sources map[string]strin
 	return none
 }
 
-// load_build_sources reads the policy build files that exist under root.
+// load_build_sources reads the policy build files that exist under root and are not yet loaded.
 fn load_build_sources(root string, pol config.Policy, mut build_sources map[string]string) ?RunReport {
 	for bf in pol.build_files {
+		if bf in build_sources {
+			continue
+		}
 		full := os.join_path(root, bf)
 		exists := input_exists(full) or { return unreadable_os_input(full, err) }
 		if exists {
@@ -202,16 +206,8 @@ fn run_file_inputs(root string, policy_path string, baseline_override string, ta
 	}
 
 	pol := config.load_policy(policy_path) or { return policy_failure(err) }
-
-	root_type := input_file_type(root, true) or {
-		if err.code() == C.ENOENT {
-			unsafe { err.free() }
-			return fail_report_with_detail('VL-E003', 'VL-E003: root directory not found: ', root)
-		}
-		return unreadable_os_input(root, err)
-	}
-	if root_type != .directory {
-		return fail_report_with_detail('VL-E003', 'VL-E003: root directory not found: ', root)
+	if report := check_root(root) {
+		return report
 	}
 	root_abs := os.real_path(root)
 
@@ -255,6 +251,28 @@ fn run_file_inputs(root string, policy_path string, baseline_override string, ta
 		}
 	}
 
+	return lint_targets(root, root_abs, pol, baseline_override, target_dirs, target_set, mut
+		v_sources, mut build_sources, opts)
+}
+
+// check_root fails closed unless root is a directory.
+fn check_root(root string) ?RunReport {
+	root_type := input_file_type(root, true) or {
+		if err.code() == C.ENOENT {
+			unsafe { err.free() }
+			return fail_report_with_detail('VL-E003', 'VL-E003: root directory not found: ', root)
+		}
+		return unreadable_os_input(root, err)
+	}
+	if root_type != .directory {
+		return fail_report_with_detail('VL-E003', 'VL-E003: root directory not found: ', root)
+	}
+	return none
+}
+
+// lint_targets completes the selected targets with same-directory sources, configured build
+// files and the baseline from disk, then reports the targets only.
+fn lint_targets(root string, root_abs string, pol config.Policy, baseline_override string, target_dirs map[string]bool, target_set map[string]bool, mut v_sources map[string]string, mut build_sources map[string]string, opts RunOptions) RunReport {
 	for rel_dir, _ in target_dirs {
 		dir_disk := if rel_dir == '' { root } else { os.join_path(root, rel_dir) }
 		entries := os.ls(dir_disk) or { return unreadable_os_input(dir_disk, err) }
@@ -275,16 +293,8 @@ fn run_file_inputs(root string, policy_path string, baseline_override string, ta
 		}
 	}
 
-	for bf in pol.build_files {
-		if bf in build_sources {
-			continue
-		}
-		full := os.join_path(root_abs, bf)
-		exists := input_exists(full) or { return unreadable_os_input(full, err) }
-		if exists {
-			txt := read_lint_input(full) or { return unreadable_os_input(full, err) }
-			build_sources[bf] = txt
-		}
+	if report := load_build_sources(root_abs, pol, mut build_sources) {
+		return report
 	}
 
 	baseline_jsonl := load_baseline_text(root, pol, baseline_override)
@@ -384,8 +394,8 @@ fn run_lint_batch(root string, pol config.Policy, v_sources map[string]string, b
 	trace := matrix_trace_context(pol, build_sources, opts.trace)
 	mut parse_failed_files := map[string]bool{}
 	lint_v_files(root, v_paths, v_sources, prefs, pol, trace, filter_targets, target_set,
-		opts.max_jobs, opts.check_suppressions, mut raw_findings, mut allows_by_file, mut
-		parse_failed_files)
+		opts.max_jobs, opts.check_suppressions, opts.unsaved_vlib, mut raw_findings, mut
+		allows_by_file, mut parse_failed_files)
 
 	mut b_paths := []string{cap: build_sources.len}
 	defer { unsafe { (&array(&b_paths)).free() } }
@@ -550,7 +560,7 @@ fn retain_inline_allows(scope &arena.Arena, allows []InlineAllow) []InlineAllow 
 	return out
 }
 
-fn lint_v_files(root string, paths []string, sources map[string]string, prefs &pref.Preferences, pol config.Policy, trace TraceContext, filter_targets bool, target_set map[string]bool, max_jobs int, track_parse_failures bool, mut out []config.Finding, mut allows_by_file map[string][]InlineAllow, mut parse_failed_files map[string]bool) {
+fn lint_v_files(root string, paths []string, sources map[string]string, prefs &pref.Preferences, pol config.Policy, trace TraceContext, filter_targets bool, target_set map[string]bool, max_jobs int, track_parse_failures bool, unsaved_vlib []string, mut out []config.Finding, mut allows_by_file map[string][]InlineAllow, mut parse_failed_files map[string]bool) {
 	prepared := rules.needs_cross_file_prepare(pol)
 	mut lint_paths := []string{cap: paths.len}
 	mut prove_storage := false
@@ -624,10 +634,13 @@ fn lint_v_files(root string, paths []string, sources map[string]string, prefs &p
 	mut struct_layouts := &rules.StructLayouts{}
 	mut type_aliases := &rules.TypeAliases{}
 	mut main_modules := &rules.MainModuleIndex{}
-	shadowed_vlib := if pol.any_rule_needs_vlib_shadowing() {
+	mut shadowed_vlib := if pol.any_rule_needs_vlib_shadowing() {
 		rules.collect_shadowed_vlib_dirs(root)
 	} else {
 		map[string]bool{}
+	}
+	for name in unsaved_vlib {
+		shadowed_vlib[name] = true
 	}
 	defer {
 		guarded.free()

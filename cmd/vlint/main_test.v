@@ -171,59 +171,88 @@ fn test_run_cli_compare_to_exit_codes() {
 	assert run_cli(['--compare-to', base, head]) == 2
 }
 
-fn test_matrix_rejects_conflicting_modes() {
+fn test_stdin_path_rejects_conflicting_modes() {
 	mut scratch := arena.new()
 	defer { scratch.free() }
 	scratch.push()
 	defer { scratch.pop() }
 
-	for good in [['--matrix', '.'], ['--matrix', '--trace', '--jobs', '2', '--config', 'p.toml'],
-		['--matrix', '--fail-on-warn', '--format', 'sarif']] {
-		cli := parse_cli(good) or { panic(err) }
-		assert cli.matrix
-		assert cli.command == .lint
+	cli := parse_cli(['--stdin-path', 'a.v', '--format=sarif', '--trace', '--jobs', '2', '--config',
+		'vlint.toml', '--baseline', 'b.jsonl', '--check-suppressions', '--fail-on-warn', '.']) or {
+		panic(err)
 	}
-	for bad in [['--matrix', '--summary'], ['--matrix', '--files', 'a.v'],
-		['--matrix', '--files-from', '-'], ['--matrix', '--compare-to', 'base'],
-		['--matrix', '--check-suppressions'], ['--matrix', '--baseline', 'b.jsonl'],
-		['--matrix', '--write-baseline', 'b.jsonl'], ['--matrix', '--check-baseline', 'b.jsonl'],
-		['--matrix', '--prune-baseline', 'b.jsonl'], ['check-config', '--matrix'],
-		['--list-rules', '--matrix'], ['--matrix=true']] {
-		if _ := parse_cli(bad) {
-			assert false, bad.join(' ')
+	assert cli.stdin_path == 'a.v'
+	assert cli.root == '.'
+	equals := parse_cli(['--stdin-path=dir/b c.v', '--summary']) or { panic(err) }
+	assert equals.stdin_path == 'dir/b c.v'
+	for bad_args in [['--stdin-path', 'a.v', '--files', 'a.v'],
+		['--stdin-path', 'a.v', '--files-from', 'list'], ['--stdin-path', 'a.v', '--files-from',
+			'-'], ['--stdin-path', 'a.v', '--compare-to', 'base'],
+		['--stdin-path', 'a.v', '--write-baseline', 'b.jsonl'],
+		['--stdin-path', 'a.v', '--check-baseline', 'b.jsonl'],
+		['--stdin-path', 'a.v', '--prune-baseline', 'b.jsonl'],
+		['--stdin-path', 'a.v', '--stdin-path', 'b.v'], ['--stdin-path', 'a.v', '--null'],
+		['check-config', '--stdin-path', 'a.v'], ['--list-rules', '--stdin-path', 'a.v'],
+		['--stdin-path'], ['--stdin-path=']] {
+		if _ := parse_cli(bad_args) {
+			assert false, bad_args.str()
 		} else {
-			assert err.msg().starts_with('VL-E003:'), err.msg()
+			assert err.msg().starts_with('VL-E003:'), bad_args.str()
 			unsafe { err.free() }
 		}
+		assert run_cli(bad_args) == 2
 	}
 }
 
-fn test_run_cli_matrix_exit_codes() {
+// feed_stdin replaces the process stdin with the content of path.
+fn feed_stdin(path string, content string) {
+	os.write_file(path, content) or { panic(err) }
+	assert os.fd_close(0) == 0
+	// The lowest free descriptor is the one just closed.
+	assert os.open_file(path, 'r') or { panic(err) }.fd == 0
+	C.clearerr(C.stdin)
+}
+
+fn C.clearerr(&C.FILE)
+
+fn test_run_cli_stdin_path_reads_the_buffer_from_stdin() {
 	mut scratch := arena.new()
 	defer { scratch.free() }
 	scratch.push()
 	defer { scratch.pop() }
 
-	root := os.join_path(os.getwd(), '.build', 'vlint-cli-matrix-${os.getpid()}')
+	root := os.join_path(os.getwd(), '.build', 'vlint-cli-stdin-${os.getpid()}')
 	os.mkdir_all(root) or { panic(err) }
 	defer { os.rmdir_all(root) or { panic(err) } }
 	cfg := os.join_path(root, 'vlint.toml')
-	base := 'version = 2\n[profile]\ngc_none = false\n[paths]\ninclude = ["**/*.v"]\n[rules.memory]\nmem-loop-alloc = "warn"\n'
-	os.write_file(os.join_path(root, 'warn.v'), 'module demo\nfn work(xs []string) int {\n\tmut n := 0\n\tfor s in xs {\n\t\tn += s.split(",").len\n\t}\n\treturn n\n}\n') or {
+	os.write_file(cfg, 'version = 2\n[profile]\ngc_none = true\n[paths]\ninclude = ["**/*.v"]\n[rules.ffi]\nffi-c-flag-hazard = "error"\n') or {
 		panic(err)
 	}
-	os.write_file(cfg, base) or { panic(err) }
-	assert run_cli(['--matrix', root]) == 2
-	assert run_cli(['check-config', root]) == 0
+	source := os.join_path(root, 'a.v')
+	clean := 'module demo\n#flag linux -ldl\n'
+	os.write_file(source, clean) or { panic(err) }
+	input := os.join_path(root, 'stdin.txt')
 
-	os.write_file(cfg, base + '[[matrix]]\nname = "manual"\ngc_none = true\n') or { panic(err) }
+	// The reader keeps NUL bytes, CRLF and content longer than one read.
+	exact := 'module demo\r\n\x00' + '// filler\r\n'.repeat(2000)
+	feed_stdin(input, exact)
+	assert load_stdin() or { panic(err) } == exact
+	feed_stdin(input, '')
+	assert load_stdin() or { panic(err) } == ''
+
+	dirty := 'module demo\r\n#flag -ldl\r\n'
 	for format in ['text', 'json', 'github', 'sarif']! {
-		assert run_cli(['--matrix', '--format', format, root]) == 0
-		assert run_cli(['--matrix', '--fail-on-warn', '--format', format, root]) == 1
-		// Without --matrix only [profile] applies.
-		assert run_cli(['--fail-on-warn', '--format', format, root]) == 0
+		feed_stdin(input, dirty)
+		assert run_cli(['--stdin-path', 'a.v', '--format', format, root]) == 1
+		feed_stdin(input, clean)
+		assert run_cli(['--stdin-path', source, '--format', format, root]) == 0
 	}
-	assert run_cli(['check-config', root]) == 0
+	assert os.read_file(source) or { panic(err) } == clean
+	feed_stdin(input, dirty)
+	assert run_cli(['--stdin-path', 'new.v', root]) == 1
+	assert !os.exists(os.join_path(root, 'new.v'))
+	feed_stdin(input, dirty)
+	assert run_cli(['--stdin-path', '../new.v', root]) == 2
 }
 
 fn test_v_diff_argument_errors() {
@@ -296,4 +325,59 @@ fn test_run_cli_v_diff_exit_codes() {
 		assert run_cli(['v-diff', '--format', format, '0.5.3..0.5.4', '0.5.4', root]) == 2
 		assert run_cli(['v-diff', '--format', format, '0.5.3', '0.5.4', os.join_path(root, 'none')]) == 2
 	}
+}
+
+fn test_matrix_rejects_conflicting_modes() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+
+	for good in [['--matrix', '.'], ['--matrix', '--trace', '--jobs', '2', '--config', 'p.toml'],
+		['--matrix', '--fail-on-warn', '--format', 'sarif']] {
+		cli := parse_cli(good) or { panic(err) }
+		assert cli.matrix
+		assert cli.command == .lint
+	}
+	for bad in [['--matrix', '--summary'], ['--matrix', '--files', 'a.v'],
+		['--matrix', '--files-from', '-'], ['--matrix', '--compare-to', 'base'],
+		['--matrix', '--stdin-path', 'a.v'], ['--matrix', '--check-suppressions'],
+		['--matrix', '--baseline', 'b.jsonl'], ['--matrix', '--write-baseline', 'b.jsonl'],
+		['--matrix', '--check-baseline', 'b.jsonl'], ['--matrix', '--prune-baseline', 'b.jsonl'],
+		['check-config', '--matrix'], ['--list-rules', '--matrix'], ['--matrix=true']] {
+		if _ := parse_cli(bad) {
+			assert false, bad.join(' ')
+		} else {
+			assert err.msg().starts_with('VL-E003:'), err.msg()
+			unsafe { err.free() }
+		}
+	}
+}
+
+fn test_run_cli_matrix_exit_codes() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+
+	root := os.join_path(os.getwd(), '.build', 'vlint-cli-matrix-${os.getpid()}')
+	os.mkdir_all(root) or { panic(err) }
+	defer { os.rmdir_all(root) or { panic(err) } }
+	cfg := os.join_path(root, 'vlint.toml')
+	base := 'version = 2\n[profile]\ngc_none = false\n[paths]\ninclude = ["**/*.v"]\n[rules.memory]\nmem-loop-alloc = "warn"\n'
+	os.write_file(os.join_path(root, 'warn.v'), 'module demo\nfn work(xs []string) int {\n\tmut n := 0\n\tfor s in xs {\n\t\tn += s.split(",").len\n\t}\n\treturn n\n}\n') or {
+		panic(err)
+	}
+	os.write_file(cfg, base) or { panic(err) }
+	assert run_cli(['--matrix', root]) == 2
+	assert run_cli(['check-config', root]) == 0
+
+	os.write_file(cfg, base + '[[matrix]]\nname = "manual"\ngc_none = true\n') or { panic(err) }
+	for format in ['text', 'json', 'github', 'sarif']! {
+		assert run_cli(['--matrix', '--format', format, root]) == 0
+		assert run_cli(['--matrix', '--fail-on-warn', '--format', format, root]) == 1
+		// Without --matrix only [profile] applies.
+		assert run_cli(['--fail-on-warn', '--format', format, root]) == 0
+	}
+	assert run_cli(['check-config', root]) == 0
 }
