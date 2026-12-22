@@ -92,6 +92,9 @@ fn test_traced_runs_are_reclaimed_serial_and_parallel() {
 			if f.rule_id == 'build-prod-assert-hazard' {
 				assert f.reason == 'build-file'
 				assert f.related.len == 4
+			} else if f.rule_id == 'mem-push-free-uaf' {
+				assert f.reason == 'owned-copy'
+				assert f.related.len == 2
 			} else {
 				assert f.reason == ''
 				assert f.related.len == 0
