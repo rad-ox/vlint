@@ -299,17 +299,22 @@ fn owned_location(loc RelatedLocation) RelatedLocation {
 	}
 }
 
-// free_trace releases the reason and related locations that a finding owns.
-pub fn (f &Finding) free_trace() {
+// free_related releases an array of related locations and every string it owns.
+pub fn free_related(related []RelatedLocation) {
 	unsafe {
-		f.reason.free()
-		for loc in f.related {
+		for loc in related {
 			loc.role.free()
 			loc.file.free()
 			loc.message.free()
 		}
-		f.related.free()
+		related.free()
 	}
+}
+
+// free_trace releases the reason and related locations that a finding owns.
+pub fn (f &Finding) free_trace() {
+	unsafe { f.reason.free() }
+	free_related(f.related)
 }
 
 // effective_end_line returns the explicit span end line, or the start line for a point.

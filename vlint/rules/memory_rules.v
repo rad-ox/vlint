@@ -96,9 +96,12 @@ fn (mut mc MemoryChecker) emit(rule_id string, sev config.Severity, line0 int, c
 	mc.emit_traced(rule_id, sev, line0, col0, msg, '', []config.RelatedLocation{}, false)
 }
 
-// emit_traced also records why the rule fired. The finding takes ownership of related;
-// all trace data is dropped unless the run asked for it.
+// emit_traced also records why the rule fired. It takes ownership of related: the
+// finding keeps it in a traced run, and otherwise it is released here.
 fn (mut mc MemoryChecker) emit_traced(rule_id string, sev config.Severity, line0 int, col0 int, msg string, reason string, related []config.RelatedLocation, ordered bool) {
+	if sev == .off || !mc.trace {
+		config.free_related(related)
+	}
 	if sev == .off {
 		return
 	}

@@ -36,12 +36,20 @@ pub fn analyze_build_prod(build_sources map[string]string) BuildProdAnalysis {
 fn scan_build_prod(build_sources map[string]string, trace bool) BuildProdAnalysis {
 	mut origins := []config.RelatedLocation{}
 	mut limits := []config.TraceLimit{}
+	unsafe {
+		// Nothing slices these, so growth can release the previous buffer.
+		origins.flags.set(.noslices)
+		limits.flags.set(.noslices)
+	}
 	mut uses_prod := false
 	for path, content in build_sources {
+		// V clones map keys for iteration and leaves releasing them to the body.
+		defer { unsafe { path.free() } }
 		mut vars := build_flag_variables(content)
 		defer { vars.free() }
 		makefile := is_makefile_path(path)
 		mut referenced := map[string]bool{}
+		defer { unsafe { referenced.free() } }
 		mut target := ''
 		mut pos := 0
 		mut command_end := -1
@@ -64,6 +72,7 @@ fn scan_build_prod(build_sources map[string]string, trace bool) BuildProdAnalysi
 					}
 					mut local := scoped_build_flags(target, vars)
 					mut hits := []ProdHit{}
+					unsafe { hits.flags.set(.noslices) }
 					matched := recipe_uses_prod(command, vars.global, local, trace, mut hits)
 					if matched {
 						uses_prod = true
@@ -93,14 +102,19 @@ fn scan_build_prod(build_sources map[string]string, trace bool) BuildProdAnalysi
 		if trace {
 			scan_variable_functions(path, content, mut referenced, mut limits)
 		}
-		unsafe { referenced.free() }
 	}
 	origins.sort_with_compare(compare_origins)
 	limits.sort_with_compare(compare_limits)
+	compact_origins(mut origins)
+	compact_limits(mut limits)
+	unsafe {
+		origins.flags.clear(.noslices)
+		limits.flags.clear(.noslices)
+	}
 	return BuildProdAnalysis{
 		uses_prod: uses_prod
-		origins:   unique_origins(origins)
-		limits:    unique_limits(limits)
+		origins:   origins
+		limits:    limits
 	}
 }
 
@@ -114,6 +128,7 @@ fn recipe_uses_prod(command string, global map[string]BuildFlagValue, local map[
 			mut flags := ProdScanFlags{
 				collect: collect
 			}
+			unsafe { flags.hits.flags.set(.noslices) }
 			vflags := local['VFLAGS'] or { global['VFLAGS'] }
 			if collect {
 				// VFLAGS applies without a reference: the command itself uses it.
@@ -184,6 +199,7 @@ fn content_offset(content string, address u64) int {
 // assignment in the build file that contributed it.
 fn concatenated_offset(content string, target string, vars BuildFlagVariables, local map[string]BuildFlagValue, address u64) int {
 	for name, value in local {
+		defer { unsafe { name.free() } }
 		base := u64(value.text.str)
 		if value.owned && address >= base && address - base < u64(value.text.len) {
 			mut parts := global_value_parts(content, name)
@@ -206,6 +222,7 @@ fn concatenated_offset(content string, target string, vars BuildFlagVariables, l
 		}
 	}
 	for name, value in vars.global {
+		defer { unsafe { name.free() } }
 		base := u64(value.text.str)
 		if value.owned && address >= base && address - base < u64(value.text.len) {
 			mut parts := global_value_parts(content, name)
@@ -316,32 +333,39 @@ fn compare_limits(a &config.TraceLimit, b &config.TraceLimit) int {
 	return compare_strings(a.code, b.code)
 }
 
-fn unique_origins(sorted []config.RelatedLocation) []config.RelatedLocation {
-	mut out := []config.RelatedLocation{cap: sorted.len}
-	for loc in sorted {
-		if out.len > 0 {
-			last := out[out.len - 1]
+// compact_origins drops repeated entries of a sorted array and releases their paths.
+fn compact_origins(mut sorted []config.RelatedLocation) {
+	mut kept := 0
+	for i in 0 .. sorted.len {
+		loc := sorted[i]
+		if kept > 0 {
+			last := sorted[kept - 1]
 			if last.line == loc.line && last.role == loc.role && last.file == loc.file {
+				unsafe { loc.file.free() }
 				continue
 			}
 		}
-		out << loc
+		sorted[kept] = loc
+		kept++
 	}
-	return out
+	sorted.trim(kept)
 }
 
-fn unique_limits(sorted []config.TraceLimit) []config.TraceLimit {
-	mut out := []config.TraceLimit{cap: sorted.len}
-	for limit in sorted {
-		if out.len > 0 {
-			last := out[out.len - 1]
+fn compact_limits(mut sorted []config.TraceLimit) {
+	mut kept := 0
+	for i in 0 .. sorted.len {
+		limit := sorted[i]
+		if kept > 0 {
+			last := sorted[kept - 1]
 			if last.line == limit.line && last.code == limit.code && last.file == limit.file {
+				unsafe { limit.file.free() }
 				continue
 			}
 		}
-		out << limit
+		sorted[kept] = limit
+		kept++
 	}
-	return out
+	sorted.trim(kept)
 }
 
 // make_function_end returns the closing bracket of a make function call at start, or -1.
@@ -414,6 +438,27 @@ fn add_variable_references(text string, mut referenced map[string]bool) {
 	}
 }
 
+// skip_shell_control_words drops what precedes a command inside a compound statement.
+fn skip_shell_control_words(part string) string {
+	mut start := 0
+	for start < part.len {
+		if build_word_break(part[start]) || part[start] in [`@`, `-`, `+`, `(`] {
+			start++
+			continue
+		}
+		mut end := start
+		for end < part.len && !build_word_break(part[end]) {
+			end++
+		}
+		if unsafe { part.substr_unsafe(start, end) } !in ['!', '{', 'do', 'elif', 'else', 'if',
+			'then', 'time', 'until', 'while'] {
+			break
+		}
+		start = end
+	}
+	return unsafe { part.substr_unsafe(start, part.len) }
+}
+
 // scan_recipe_functions reports make functions written in a v recipe and records
 // which variables such recipes use.
 fn scan_recipe_functions(path string, content string, command string, mut referenced map[string]bool, mut limits []config.TraceLimit) {
@@ -421,7 +466,7 @@ fn scan_recipe_functions(path string, content string, command string, mut refere
 	for start < command.len {
 		end := next_build_shell_break(command, start)
 		part := unsafe { command.substr_unsafe(start, end) }
-		if _ := build_compiler_args(part, true) {
+		if _ := build_compiler_args(skip_shell_control_words(part), true) {
 			referenced['VFLAGS'] = true
 			add_variable_references(part, mut referenced)
 			for i in start .. end {
@@ -525,20 +570,66 @@ enum ScriptRunner {
 	v
 }
 
+// is_shell_blank reports whether the byte at i separates the words of a simple command.
+fn is_shell_blank(text string, i int) bool {
+	c := text[i]
+	if c == `\\` {
+		return i + 1 < text.len && text[i + 1] in [`\n`, `\r`] // Line continuation.
+	}
+	return c in [` `, `\t`, `\n`, `\r`, `;`, `&`, `|`, `<`, `>`]
+}
+
+// shell_word_end returns the end of the word at start; quotes and escapes keep it whole.
+fn shell_word_end(text string, start int) int {
+	mut quote := u8(0)
+	mut i := start
+	for i < text.len {
+		c := text[i]
+		if quote == 0 && is_shell_blank(text, i) {
+			return i
+		}
+		if c == `\\` && quote != `'` {
+			i += 2
+			continue
+		}
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+		} else if c in [`'`, `"`] {
+			quote = c
+		}
+		i++
+	}
+	return text.len
+}
+
+// trim_shell_quotes returns a view of word without its leading and trailing quotes.
+fn trim_shell_quotes(word string) string {
+	mut left := 0
+	mut right := word.len
+	for left < right && word[left] in [`'`, `"`] {
+		left++
+	}
+	for right > left && word[right - 1] in [`'`, `"`] {
+		right--
+	}
+	return unsafe { word.substr_unsafe(left, right) }
+}
+
 // run_script returns the script word that this simple command runs, or an empty view.
 fn run_script(part string) string {
 	mut runner := ScriptRunner.direct
 	mut skip_value := false
+	mut value_sets_option := false // The skipped value follows `-o`.
+	mut command_string := false // `-c`: the next operand is a command line.
 	mut start := 0
 	for start < part.len {
-		if build_word_break(part[start]) {
+		if is_shell_blank(part, start) {
 			start++
 			continue
 		}
-		mut end := start
-		for end < part.len && !build_word_break(part[end]) {
-			end++
-		}
+		end := shell_word_end(part, start)
 		mut left := start
 		mut right := end
 		start = end
@@ -551,12 +642,16 @@ fn run_script(part string) string {
 			&& !unsafe { part.substr_unsafe(left, right) }.contains('$(') {
 			right--
 		}
-		word := unsafe { part.substr_unsafe(left, right) }
-		if word.len == 0 {
-			continue
-		}
+		raw := unsafe { part.substr_unsafe(left, right) }
+		word := trim_shell_quotes(raw)
 		if skip_value {
 			skip_value = false
+			if value_sets_option && word == 'noexec' {
+				break // Syntax check only.
+			}
+			continue
+		}
+		if word.len == 0 {
 			continue
 		}
 		if runner == .direct {
@@ -574,13 +669,41 @@ fn run_script(part string) string {
 				runner = .v
 				continue
 			}
-		} else if word[0] == `-` {
-			if runner == .shell && word == '-n' {
-				break // Syntax check only.
+		} else if word[0] == `-` || (runner == .shell && word[0] == `+`) {
+			value_sets_option = false
+			if runner == .v {
+				skip_value = word in ['-arch', '-b', '-cc', '-cflags', '-d', '-gc', '-ldflags',
+					'-o', '-os', '-path']
+			} else if word.starts_with('--') {
+				skip_value = word in ['--init-file', '--rcfile']
+			} else {
+				enables := word[0] == `-`
+				for i in 1 .. word.len {
+					match word[i] {
+						`n` {
+							if enables {
+								return '' // Syntax check only.
+							}
+						}
+						`c` {
+							command_string = true
+						}
+						`o`, `O` {
+							skip_value = true
+							value_sets_option = enables && word[i] == `o`
+						}
+						else {}
+					}
+				}
 			}
-			skip_value = runner == .v && word in ['-arch', '-b', '-cc', '-cflags', '-d', '-gc',
-				'-ldflags', '-o', '-os', '-path']
 			continue
+		} else if command_string {
+			quoted := raw.len > 1 && raw[0] in [`'`, `"`] && raw[raw.len - 1] == raw[0]
+			return run_script(if quoted {
+				unsafe { raw.substr_unsafe(1, raw.len - 1) }
+			} else {
+				raw
+			})
 		} else if (runner == .v && word in ['crun', 'run']) || is_variable_word(word) {
 			continue // Flags in a variable may precede the script.
 		}

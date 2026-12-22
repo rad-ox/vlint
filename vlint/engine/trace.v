@@ -166,7 +166,9 @@ fn write_sarif_message(mut out strings.Builder, f config.Finding) {
 }
 
 fn write_sarif_related_location(mut out strings.Builder, loc config.RelatedLocation) {
-	write_sarif_physical_location(mut out, loc.file, loc.line, loc.col, loc.end_line, loc.end_col)
+	end_line := if loc.end_line > 0 { loc.end_line } else { loc.line }
+	end_col := if loc.end_col > 0 { loc.end_col } else { loc.col }
+	write_sarif_physical_location(mut out, loc.file, loc.line, loc.col, end_line, end_col)
 	out.write_string(',"message":{"text":')
 	write_json_str(mut out, loc.message)
 	out.write_u8(`}`)

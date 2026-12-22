@@ -2,6 +2,7 @@ module engine
 
 import os
 import vlint.config
+import vlint.rules
 
 fn release_traced_report(rep RunReport) {
 	rep.free_trace()
@@ -158,5 +159,47 @@ fn test_traced_directory_and_file_runs_are_reclaimed() {
 		assert selected.findings.len == 1
 		assert selected.findings[0].related.len == 4
 		release_traced_report(selected)
+	}
+}
+
+fn release_build_analysis(analysis rules.BuildProdAnalysis) {
+	unsafe {
+		for loc in analysis.origins {
+			loc.role.free()
+			loc.file.free()
+			loc.message.free()
+		}
+		analysis.origins.free()
+		for limit in analysis.limits {
+			limit.code.free()
+			limit.file.free()
+			limit.message.free()
+		}
+		analysis.limits.free()
+	}
+}
+
+// No engine arena here: the public build search has to reclaim everything itself.
+fn test_build_prod_search_is_reclaimed_without_an_arena() {
+	// Duplicate recipes, joined += values, make functions, scripts and enough hits to grow arrays.
+	makefiles := [
+		'build:\n\tv -prod .\n',
+		'FLAGS = -prod\na:\n\tv $(FLAGS) .\n\tv $(FLAGS) .\n\t./build.sh\n\t./build.sh\n',
+		traced_makefile,
+		'F = -cg\nF += -prod\nrel: F += -gc none\nrel:\n\tv $(F) -prod -prod -prod -prod -prod -prod -prod -prod -prod .\n',
+		'M = $(if $(R),-prod)\nF = $(M) -prod\na:\n\tv $(F) $(if $(R),-prod) .\nb:\n\tv $(F) .\n',
+		'build:\n\tv .\n',
+	]!
+	for makefile in makefiles {
+		sources := {
+			'Makefile': makefile
+		}
+		for _ in 0 .. 10 {
+			uses_prod := rules.build_sources_use_prod(sources)
+			analysis := rules.analyze_build_prod(sources)
+			assert analysis.uses_prod == uses_prod
+			release_build_analysis(analysis)
+		}
+		unsafe { sources.free() }
 	}
 }

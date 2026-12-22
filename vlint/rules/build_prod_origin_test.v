@@ -1,5 +1,9 @@
 module rules
 
+import arena
+import v.parser
+import v.pref
+import v.token
 import vlint.config
 
 fn origin_summary(makefile string) []string {
@@ -85,6 +89,42 @@ fn test_external_script_limits_name_only_scripts_that_run() {
 	assert limit_summary('ci.yml', 'steps:\n  - run: ./build.sh\n') == ['external-script:2']
 }
 
+fn test_make_function_limits_see_v_commands_after_shell_control_words() {
+	for recipe in ['if true; then v $(if $(R),-prod,) .; fi', '@if v $(if $(R),-prod,) .; then :; fi',
+		'for d in a; do v $(if $(R),-prod,) .; done', 'if x; then :; else v $(if $(R),-prod,) .; fi',
+		'(v $(if $(R),-prod,) .)', '{ ! v $(if $(R),-prod,) .; }'] {
+		sources := {
+			'Makefile': 'build:\n\t${recipe}\n'
+		}
+		assert recipe_limits(recipe) == ['make-function:2'], recipe
+		// The verdict that selects the findings stays as before.
+		assert !build_sources_use_prod(sources), recipe
+		assert !analyze_build_prod(sources).uses_prod, recipe
+	}
+	assert limit_summary('Makefile', 'F = $(if $(R),-prod,)\nbuild:\n\tif true; then v $(F) .; fi\n') == [
+		'make-function:1',
+	]
+}
+
+fn test_external_script_limits_read_quoted_words_and_interpreter_options() {
+	assert limit_summary('Makefile', 'build:\n\tsh "scripts/build app.sh"\n\tv run "tools/check files.vsh"\n\tbash -o pipefail build.sh\n') == [
+		'external-script:2',
+		'external-script:3',
+		'external-script:4',
+	]
+	for recipe in [r'sh scripts/build\ app.sh', "'./my build.sh'", 'FOO="a b" ./build.sh',
+		'bash -eo pipefail build.sh', 'bash +o noexec build.sh', 'bash +n build.sh',
+		'bash --rcfile ci.rc build.sh', "bash -c './build.sh'", 'sh -ec "sh build.sh"', '(sh "a b.sh")',
+		'v -o "my app" run build.vsh'] {
+		assert recipe_limits(recipe) == ['external-script:2'], recipe
+	}
+	for recipe in ['bash -en build.sh', 'sh -ne build.sh', 'bash -o noexec build.sh',
+		'bash -eo noexec build.sh', "bash -nc './build.sh'", "sh -c 'cp build.sh out'",
+		'echo "sh build.sh"', 'cp "a b.sh" out', 'bash --rcfile env.sh', 'bash -o pipefail'] {
+		assert recipe_limits(recipe) == [], recipe
+	}
+}
+
 fn test_traced_search_keeps_the_boolean_result() {
 	for content in ['', 'build:\n\tv .\n', 'build:\n\tv -prod .\n', 'build:\n\tv run x.v -prod\n',
 		'F = -prod\nbuild:\n\tv -cflags "$(F)" .\n', 'F = $(if $(R),-prod,)\nbuild:\n\tv $(F) .\n'] {
@@ -120,5 +160,59 @@ fn test_emit_helpers_keep_trace_data_only_when_tracing() {
 		assert f.reason == if trace { 'owned-copy' } else { '' }
 		assert f.related.len == if trace { 1 } else { 0 }
 		assert f.related_ordered == trace
+	}
+}
+
+fn owned_related() []config.RelatedLocation {
+	return [
+		config.RelatedLocation{
+			file: 'a.v'.clone()
+		},
+	]
+}
+
+// Ownership is observed under LSan: no dropped array or string may appear in its report.
+fn test_emit_helpers_release_owned_locations_they_do_not_keep() {
+	// Only the parsed file lives in the arena; the helpers run outside it.
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	mut prefs := pref.new_preferences()
+	mut p := parser.Parser.new(prefs)
+	ast := p.parse_text('a.v', 'module a\n')
+	scratch.pop()
+	for trace in [false, true]! {
+		for sev in [config.Severity.off, .error]! {
+			mut mc := MemoryChecker{
+				tree:              unsafe { nil }
+				file_path:         'a.v'
+				src:               'x\n'
+				trace:             trace
+				no_cap_decl_depth: map[string]int{}
+			}
+			mc.emit_traced('mem-push-free-uaf', sev, 0, 0, 'm', '', owned_related(), false)
+			mut fc := FfiChecker{
+				file_path: 'a.v'
+				src:       'module a\n'
+				ast:       ast
+				trace:     trace
+			}
+			fc.emit_traced('ffi-tos-c-call-hazard', sev, token.Pos{}, 'm', '', owned_related(), false)
+			kept := if sev == .off { 0 } else { 1 }
+			assert mc.findings.len == kept
+			assert fc.findings.len == kept
+			for findings in [mc.findings, fc.findings]! {
+				for f in findings {
+					assert f.related.len == if trace { 1 } else { 0 }
+					f.free_trace()
+					unsafe { f.fingerprint.free() }
+				}
+			}
+			unsafe {
+				mc.findings.free()
+				mc.no_cap_decl_depth.free()
+				fc.findings.free()
+			}
+		}
 	}
 }

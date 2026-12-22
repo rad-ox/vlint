@@ -220,6 +220,15 @@ fn test_trace_sarif_caps_related_locations_and_states_the_total() {
 	assert json_member(diagnostic, 'related').as_array().len == 101
 }
 
+fn sarif_region(location json2.Any) string {
+	region := json_member(json_member(location, 'physicalLocation'), 'region')
+	mut at := []int{cap: 4}
+	for key in ['startLine', 'startColumn', 'endLine', 'endColumn'] {
+		at << json_member(region, key).int()
+	}
+	return '${at[0]}:${at[1]}-${at[2]}:${at[3]}'
+}
+
 // No rule marks its locations as ordered yet, so the report is assembled here.
 fn test_trace_sarif_code_flow_for_ordered_steps_ends_at_the_finding() {
 	mut scratch := arena.new()
@@ -261,12 +270,15 @@ fn test_trace_sarif_code_flow_for_ordered_steps_ends_at_the_finding() {
 	flow := json_member(json_member(json_member(result, 'codeFlows').as_array()[0], 'threadFlows').as_array()[0],
 		'locations').as_array()
 	assert flow.len == 3
-	mut lines := []int{cap: flow.len}
+	// Locations without an explicit end are points, not spans reaching back to 1:1.
+	mut regions := []string{cap: 5}
 	for step in flow {
-		physical := json_member(json_member(step, 'location'), 'physicalLocation')
-		lines << json_member(json_member(physical, 'region'), 'startLine').int()
+		regions << sarif_region(json_member(step, 'location'))
 	}
-	assert lines == [4, 5, 9]
+	for location in json_member(result, 'relatedLocations').as_array() {
+		regions << sarif_region(location)
+	}
+	assert regions == ['4:2-4:2', '5:2-5:2', '9:2-9:2', '4:2-4:2', '5:2-5:2']
 }
 
 fn test_trace_does_not_change_which_findings_are_reported() {
