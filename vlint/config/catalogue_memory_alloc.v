@@ -6,7 +6,7 @@ const memory_alloc_catalogue = [
 	describe_rule('mem-bytestr-buf-leak', memory_alloc_family, 'correctness', 'high', true, 'all',
 		'Converting a byte buffer to a string leaves owned byte storage unreleased.', 'Free the byte buffer after conversion when it is no longer needed.'),
 	describe_rule('mem-map-keys-alloc', memory_alloc_family, 'performance', 'medium', false, 'all',
-		'A for-in loop materializes map keys where direct iteration suffices.', 'Iterate over the map directly.'),
+		'A for-in loop materializes map keys where direct iteration suffices.', 'Iterate over the map directly. Without GC, release each string key with `unsafe { k.free() }` unless an arena owns it.'),
 	RuleMeta{
 		...describe_rule('mem-linear-slice-perf', memory_alloc_family, 'performance', 'medium', false,
 			'all', 'A linear search of a growing slice inside a loop can become quadratic.', 'Track membership in a map or set, or otherwise bound each search.')

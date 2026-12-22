@@ -1379,6 +1379,12 @@ fn test_mem_map_keys_alloc_flags_readonly_map_keys_for_in() {
 	findings := check_alloc_rules('m1.v', src, f, alloc_policy(true))
 	assert findings.len == 1
 	assert has_rule(findings, 'mem-map-keys-alloc')
+	advice := 'without GC release each string key with `unsafe { k.free() }` unless an arena owns it'
+	assert findings.filter(it.rule_id == 'mem-map-keys-alloc').map(it.message) == [
+		'for-in iterates over map.keys() allocating a temporary slice; iterate map directly, and ${advice}',
+	]
+	meta := config.rule_meta('mem-map-keys-alloc') or { panic(err) }
+	assert meta.fix_hint == 'Iterate over the map directly. Without GC, release each string key with `unsafe { k.free() }` unless an arena owns it.'
 }
 
 fn test_mem_map_keys_alloc_allows_mutated_indexed_passed_or_anonfn_loops() {

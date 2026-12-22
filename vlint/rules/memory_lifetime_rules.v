@@ -33,6 +33,7 @@ mut:
 	loops         []LifetimeLoop
 	running_defer bool
 	trace         &LifetimeTrace = unsafe { nil } // Sites behind push-free findings, with --trace.
+	literals      map[uint]bool // Immutable declarations of bool.str(); independent of the path.
 }
 
 fn check_lifetime_rules(tree &MemFlatTree, mut mc MemoryChecker) {
@@ -66,6 +67,7 @@ fn check_lifetime_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 		unsafe {
 			c.defers.free()
 			c.loops.free()
+			c.literals.free()
 		}
 	}
 	c.functions(tree.root.stmts, mut mc)
@@ -327,7 +329,7 @@ fn (mut c LifetimeChecker) expression(raw &MemFlatNode, mut facts map[uint]u16, 
 		.infix_expr {
 			if expr.op == .left_shift {
 				if c.push_free_sev != .off && lifetime_binding(expr.right) != 0
-					&& !c.is_slice_concat(expr, facts) {
+					&& !c.literals[lifetime_binding(expr.right)] && !c.is_slice_concat(expr, facts) {
 					if lifetime_is_local_slice(expr.left) {
 						// Keep the destination so its earlier deferred cleanup can discharge this store.
 						facts[uint(expr)] = lifetime_local_store
@@ -463,6 +465,76 @@ fn lifetime_rollback_flag(raw &MemFlatNode, facts map[uint]u16) u16 {
 	return 0
 }
 
+// is_literal_bool_str reports whether the initializer calls the builtin bool.str(),
+// which returns a literal: retaining and freeing it is harmless.
+fn (c &LifetimeChecker) is_literal_bool_str(raw &MemFlatNode) bool {
+	init := unwrap_par_expr(raw)
+	return init.kind == .call_expr && init.is_method && init.name == 'str' && init.args.len == 0
+		&& c.is_builtin_bool(init.left, 12)
+}
+
+// is_builtin_bool rejects aliases, which may define their own str().
+fn (c &LifetimeChecker) is_builtin_bool(raw &MemFlatNode, fuel int) bool {
+	if fuel == 0 {
+		return false
+	}
+	expr := unwrap_par_expr(raw)
+	match expr.kind {
+		.bool_literal {
+			return true
+		}
+		.prefix_expr {
+			// Negation keeps an alias type.
+			return expr.op == .not && c.is_builtin_bool(expr.right, fuel - 1)
+		}
+		.infix_expr {
+			return expr.op in [.eq, .ne, .lt, .le, .gt, .ge, .key_in, .not_in]
+				|| (expr.op in [.and, .logical_or] && c.is_builtin_bool(expr.left, fuel - 1)
+					&& c.is_builtin_bool(expr.right, fuel - 1))
+		}
+		else {}
+	}
+	if binding := expr.bound_var() {
+		if c.is_builtin_bool(binding.expr, fuel - 1) {
+			return true
+		}
+	}
+	return c.is_locally_typed(expr, 12) && c.tree.memory_expr_type(expr, 12) == MemFlatType('bool')
+}
+
+// is_locally_typed follows the edges of memory_expr_type and rejects those that reach a
+// call, whose declaration is found by scanning the file: such receivers stay unproven.
+fn (c &LifetimeChecker) is_locally_typed(raw &MemFlatNode, fuel int) bool {
+	if fuel == 0 {
+		return false
+	}
+	expr := unwrap_par_expr(raw)
+	if expr.typ != MemFlatType('') {
+		return true
+	}
+	match expr.kind {
+		.ident {
+			if !isnil(expr.decl) && expr.decl.kind == .for_in_stmt && !expr.decl.is_range {
+				return c.is_locally_typed(expr.decl.cond, fuel - 1)
+			}
+			if voidptr(expr.expr) != voidptr(c.tree.empty) {
+				return c.is_locally_typed(expr.expr, fuel - 1)
+			}
+			if binding := expr.bound_var() {
+				return c.is_locally_typed(binding, fuel - 1)
+			}
+		}
+		.selector_expr {
+			return c.is_locally_typed(expr.expr, fuel - 1)
+		}
+		.index_expr {
+			return c.is_locally_typed(expr.left, fuel - 1)
+		}
+		else {}
+	}
+	return false
+}
+
 fn mark_lifetime_store(rhs &MemFlatNode, mut facts map[uint]u16) {
 	key := lifetime_binding(rhs)
 	if key != 0 {
@@ -498,7 +570,8 @@ fn (mut c LifetimeChecker) assignment(stmt &MemFlatNode, mut facts map[uint]u16,
 	for i, lhs in stmt.lefts {
 		rhs := if stmt.lefts.len == stmt.rights.len { stmt.rights[i] } else { c.tree.empty }
 		if lhs.kind == .index_expr {
-			if c.push_free_sev != .off && c.is_lifetime_map(lhs.left, 12) {
+			if c.push_free_sev != .off && !c.literals[lifetime_binding(rhs)]
+				&& c.is_lifetime_map(lhs.left, 12) {
 				mark_lifetime_store(rhs, mut facts)
 				c.trace_store(rhs, lhs)
 			}
@@ -508,6 +581,11 @@ fn (mut c LifetimeChecker) assignment(stmt &MemFlatNode, mut facts map[uint]u16,
 			continue
 		}
 		key := if stmt.op == .decl_assign { uint(lhs) } else { lifetime_binding(lhs) }
+		// A leading `mut`, and every C-style loop initializer, marks the statement.
+		if stmt.op == .decl_assign && c.push_free_sev != .off && !stmt.is_mut && !lhs.is_mut
+			&& c.is_literal_bool_str(rhs) {
+			c.literals[key] = true
+		}
 		mut state := c.slice_init_state(rhs, facts, pol)
 		if state == 0 && facts[key] & lifetime_slice != 0 {
 			state = lifetime_slice_unknown

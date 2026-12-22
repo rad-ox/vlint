@@ -60,6 +60,17 @@ fn work(s string, mut seen map[string]bool) []string {
 }
 '
 		}
+		'mem-push-free-uaf_bool_str_good.v' {
+			'module demo
+fn work(flag bool) []string {
+	item := flag.str()
+	mut out := []string{cap: 1}
+	out << item
+	unsafe { item.free() }
+	return out
+}
+'
+		}
 		'mem-borrowed-slice-uaf_bad.v' {
 			'module demo
 fn work(xs []string) {
@@ -265,6 +276,11 @@ fn test_push_free_uaf_flags_push_then_free_uaf() {
 fn test_push_free_uaf_allows_exclusive_branch_free() {
 	run_memory_lifetime_case('mem-push-free-uaf-allows-exclusive-branch-free',
 		'test_push_free_uaf_allows_exclusive_branch_free', false)
+}
+
+fn test_push_free_uaf_allows_literal_bool_str() {
+	run_memory_lifetime_case('mem-push-free-uaf-allows-literal-bool-str',
+		'test_push_free_uaf_allows_literal_bool_str', false)
 }
 
 fn test_borrowed_slice_uaf_flags_borrowed_string_slice_free() {
@@ -543,4 +559,116 @@ fn clean(s string, layout Layout) {
 	unsafe { b.free() }
 }
 ', 'mem-borrowed-slice-uaf', [14])
+}
+
+fn test_push_free_uaf_allows_slice_and_map_stores_of_immutable_bool_str() {
+	assert_lifetime_precision('module demo
+struct Item {
+	ok bool
+}
+fn work(flag bool, item Item, flags []bool, n int, mut out []string, mut m map[int]string) {
+	a := flag.str()
+	out << a
+	m[1] = a
+	unsafe { a.free() }
+	b, c := item.ok.str(), (!(n == 0) && flags[0]).str()
+	out << b
+	m[2] = c
+	unsafe { b.free() }
+	unsafe { c.free() }
+	for one in flags {
+		d := one.str()
+		out << d
+		unsafe { d.free() }
+	}
+}
+', 'mem-push-free-uaf', []int{})
+}
+
+fn test_push_free_uaf_reports_mut_bool_str_bindings() {
+	assert_lifetime_precision('module demo
+fn work(flag bool, mut out []string, mut m map[int]string) {
+	mut a := flag.str()
+	out << a
+	unsafe { a.free() }
+	mut b := flag.str()
+	m[1] = b
+	unsafe { b.free() }
+	c, mut d := flag.str(), flag.str()
+	out << d
+	unsafe { d.free() }
+	for e := flag.str(); flag; {
+		out << e
+		unsafe { e.free() }
+	}
+	for i, f := 0, flag.str(); i < 1; i++ {
+		out << f
+		unsafe { f.free() }
+	}
+}
+', 'mem-push-free-uaf', [5, 8, 11, 14, 18])
+}
+
+fn test_push_free_uaf_reports_bool_str_bindings_under_a_statement_mut_or_loop_header() {
+	assert_lifetime_precision('module demo
+fn work(flag bool, src string, mut out []string, mut m map[int]string) {
+	mut i, item := 0, flag.str()
+	i++
+	item = src.clone()
+	m[i] = item
+	unsafe { item.free() }
+	outer: for j, one := 0, flag.str(); j < 1; j++ {
+		one = src.clone()
+		out << one
+		unsafe { one.free() }
+	}
+	mut
+	two := flag.str()
+	out << two
+	unsafe { two.free() }
+}
+', 'mem-push-free-uaf', [7, 11, 16])
+}
+
+fn test_push_free_uaf_reports_bool_str_of_a_call_result() {
+	// Resolving the callee scans the file for every declaration, so the receiver is unproven.
+	assert_lifetime_precision('module demo
+struct Item {
+	ok bool
+}
+fn ready() bool { return true }
+fn item() Item { return Item{} }
+fn work(mut out []string) {
+	a := ready().str()
+	out << a
+	unsafe { a.free() }
+	b := item().ok.str()
+	out << b
+	unsafe { b.free() }
+}
+', 'mem-push-free-uaf', [10, 13])
+}
+
+fn test_push_free_uaf_reports_values_that_are_not_a_direct_builtin_bool_str() {
+	assert_lifetime_precision('module demo
+type Flag = bool
+fn (f Flag) str() string { return "flag".clone() }
+fn work(s string, flag Flag, ok bool, mut out []string) {
+	a := flag.str()
+	out << a
+	unsafe { a.free() }
+	b := (!flag).str()
+	out << b
+	unsafe { b.free() }
+	c := s.clone()
+	out << c
+	unsafe { c.free() }
+	d := lookup().str()
+	out << d
+	unsafe { d.free() }
+	e := if ok { ok.str() } else { s.clone() }
+	out << e
+	unsafe { e.free() }
+}
+', 'mem-push-free-uaf', [7, 10, 13, 16, 19])
 }
