@@ -170,3 +170,58 @@ fn test_run_cli_compare_to_exit_codes() {
 	os.write_file(os.join_path(base, 'work.v'), 'module demo\nfn broken( {\n') or { panic(err) }
 	assert run_cli(['--compare-to', base, head]) == 2
 }
+
+fn test_matrix_rejects_conflicting_modes() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+
+	for good in [['--matrix', '.'], ['--matrix', '--trace', '--jobs', '2', '--config', 'p.toml'],
+		['--matrix', '--fail-on-warn', '--format', 'sarif']] {
+		cli := parse_cli(good) or { panic(err) }
+		assert cli.matrix
+		assert cli.command == .lint
+	}
+	for bad in [['--matrix', '--summary'], ['--matrix', '--files', 'a.v'],
+		['--matrix', '--files-from', '-'], ['--matrix', '--compare-to', 'base'],
+		['--matrix', '--check-suppressions'], ['--matrix', '--baseline', 'b.jsonl'],
+		['--matrix', '--write-baseline', 'b.jsonl'], ['--matrix', '--check-baseline', 'b.jsonl'],
+		['--matrix', '--prune-baseline', 'b.jsonl'], ['check-config', '--matrix'],
+		['--list-rules', '--matrix'], ['--matrix=true']] {
+		if _ := parse_cli(bad) {
+			assert false, bad.join(' ')
+		} else {
+			assert err.msg().starts_with('VL-E003:'), err.msg()
+			unsafe { err.free() }
+		}
+	}
+}
+
+fn test_run_cli_matrix_exit_codes() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+
+	root := os.join_path(os.getwd(), '.build', 'vlint-cli-matrix-${os.getpid()}')
+	os.mkdir_all(root) or { panic(err) }
+	defer { os.rmdir_all(root) or { panic(err) } }
+	cfg := os.join_path(root, 'vlint.toml')
+	base := 'version = 2\n[profile]\ngc_none = false\n[paths]\ninclude = ["**/*.v"]\n[rules.memory]\nmem-loop-alloc = "warn"\n'
+	os.write_file(os.join_path(root, 'warn.v'), 'module demo\nfn work(xs []string) int {\n\tmut n := 0\n\tfor s in xs {\n\t\tn += s.split(",").len\n\t}\n\treturn n\n}\n') or {
+		panic(err)
+	}
+	os.write_file(cfg, base) or { panic(err) }
+	assert run_cli(['--matrix', root]) == 2
+	assert run_cli(['check-config', root]) == 0
+
+	os.write_file(cfg, base + '[[matrix]]\nname = "manual"\ngc_none = true\n') or { panic(err) }
+	for format in ['text', 'json', 'github', 'sarif']! {
+		assert run_cli(['--matrix', '--format', format, root]) == 0
+		assert run_cli(['--matrix', '--fail-on-warn', '--format', format, root]) == 1
+		// Without --matrix only [profile] applies.
+		assert run_cli(['--fail-on-warn', '--format', format, root]) == 0
+	}
+	assert run_cli(['check-config', root]) == 0
+}

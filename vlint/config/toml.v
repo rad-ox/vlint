@@ -434,6 +434,7 @@ fn strict_policy_key_allowed(key string, section string) bool {
 		'paths' { key in ['include', 'exclude', 'build_files']! }
 		'baseline' { key == 'path' }
 		'override' { key == 'glob' || key == 'rules' }
+		'matrix' { key in ['name', 'gc_none', 'v_version', 'prod']! }
 		else { false }
 	}
 }
@@ -466,7 +467,11 @@ fn category_rule_table(category string, is_override bool) string {
 fn policy_section_name(parts []string, is_array_table bool) string {
 	if parts.len == 1 {
 		if is_array_table {
-			return if parts[0] == 'override' { 'override' } else { '?' }
+			return match parts[0] {
+				'override' { 'override' }
+				'matrix' { 'matrix' }
+				else { '?' }
+			}
 		}
 		return match parts[0] {
 			'profile' { 'profile' }
@@ -643,6 +648,16 @@ fn parse_policy_tokens(mut tp TomlParser, strict bool) !Policy {
 		unsafe { (&array(&raw_overrides)).free() }
 	}
 
+	mut raw_matrix := []TomlRawMatrix{cap: 4}
+	defer {
+		// On success the matrix entries own the strings.
+		if !policy_ok {
+			free_raw_matrix_strings(raw_matrix)
+		}
+		unsafe { (&array(&raw_matrix)).free() }
+	}
+	unsafe { raw_matrix.flags.set(.noslices) }
+
 	for {
 		tp.skip_ws_and_comments_multiline()
 		if tp.pos >= tp.src.len {
@@ -681,6 +696,9 @@ fn parse_policy_tokens(mut tp TomlParser, strict bool) !Policy {
 						rules: []TomlRawRule{cap: 4}
 					}
 					section = 'override'
+				} else if sec == 'matrix' {
+					raw_matrix << TomlRawMatrix{}
+					section = 'matrix'
 				} else {
 					section = sec
 				}
@@ -891,6 +909,13 @@ fn parse_policy_tokens(mut tp TomlParser, strict bool) !Policy {
 					}
 				}
 			}
+			'matrix' {
+				if raw_matrix.len > 0 {
+					set_matrix_key(mut raw_matrix[raw_matrix.len - 1], key, val)!
+					// Accepted names and versions are strings that the entry keeps.
+					moved = key in ['name', 'v_version']!
+				}
+			}
 			else {}
 		}
 	}
@@ -952,6 +977,7 @@ fn parse_policy_tokens(mut tp TomlParser, strict bool) !Policy {
 			rules: ov_rules
 		}
 	}
+	matrix := build_matrix_entries(raw_matrix)!
 	policy_ok = true
 	overrides_ok = true
 
@@ -974,6 +1000,7 @@ fn parse_policy_tokens(mut tp TomlParser, strict bool) !Policy {
 		baseline_path:             baseline_path
 		rules:                     rules
 		overrides:                 overrides
+		matrix:                    matrix
 	}
 }
 

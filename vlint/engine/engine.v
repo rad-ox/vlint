@@ -25,6 +25,7 @@ pub:
 	trace_limits              []config.TraceLimit // Build inputs the trace could not resolve.
 	compared                  bool                // Reports of run_compare carry statuses and counts.
 	compare                   CompareCounts
+	matrix                    []MatrixRow // Entries of a run_matrix report; empty otherwise.
 mut:
 	silenced []config.Finding // Suppressed and baselined findings, kept for comparison.
 }
@@ -330,6 +331,7 @@ fn retain_report(scope &arena.Arena, report RunReport) RunReport {
 		findings:      findings
 		silenced:      silenced
 		trace_limits:  retain_trace_limits(report.trace_limits)
+		matrix:        retain_matrix_rows(report.matrix)
 	}
 }
 
@@ -350,6 +352,8 @@ fn retain_finding(scope &arena.Arena, f config.Finding) config.Finding {
 		reason:      retain_lint_string(scope, f.reason)
 		// Always copied: the result never refers to the source arena.
 		related:     config.clone_related(f.related)
+		profiles:    retain_names(f.profiles)
+		not_checked: retain_names(f.not_checked)
 	}
 }
 
@@ -377,7 +381,7 @@ fn run_lint_batch(root string, pol config.Policy, v_sources map[string]string, b
 	prefs.is_fmt = true
 	prefs.preserve_comptime_conditionals = true
 
-	trace := new_trace_context(pol, build_sources, opts.trace)
+	trace := matrix_trace_context(pol, build_sources, opts.trace)
 	mut parse_failed_files := map[string]bool{}
 	lint_v_files(root, v_paths, v_sources, prefs, pol, trace, filter_targets, target_set,
 		opts.max_jobs, opts.check_suppressions, mut raw_findings, mut allows_by_file, mut

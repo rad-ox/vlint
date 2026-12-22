@@ -46,6 +46,7 @@ mut:
 	check_suppressions bool
 	fail_on_warn       bool
 	trace              bool
+	matrix             bool
 	compare_to         string
 	template           string
 	out                string
@@ -71,6 +72,7 @@ Options (values accept --flag=value or --flag value):
   --check-suppressions    Report stale inline suppressions
   --fail-on-warn          Exit 1 if any residual warnings remain
   --trace                 Explain findings (not with --summary or baseline maintenance)
+  --matrix                Lint every [[matrix]] entry of the policy and merge the findings
   --compare-to <base_dir>  Lint base_dir too and report what root_dir introduces
   --baseline <path>        Override the lint baseline
   --write-baseline <path>  Atomically record current findings
@@ -179,6 +181,7 @@ fn (mut cli CliArgs) set_switch(name string) !bool {
 		'--check-suppressions' { cli.check_suppressions = true }
 		'--fail-on-warn' { cli.fail_on_warn = true }
 		'--trace' { cli.trace = true }
+		'--matrix' { cli.matrix = true }
 		else { return false }
 	}
 	return true
@@ -268,10 +271,15 @@ fn (cli CliArgs) validate() ! {
 		|| cli.baseline != '' || baseline_modes != 0 || cli.check_suppressions) {
 		return error('VL-E003: --compare-to cannot be combined with --files, --files-from, --summary, --baseline, baseline maintenance, or --check-suppressions')
 	}
+	if cli.matrix && (cli.files.len > 0 || cli.manifest != '' || cli.summary
+		|| cli.compare_to != '' || cli.baseline != '' || baseline_modes != 0
+		|| cli.check_suppressions) {
+		return error('VL-E003: --matrix cannot be combined with --summary, --files, --files-from, --compare-to, --check-suppressions, --baseline, or baseline maintenance')
+	}
 	if cli.command !in [.lint, .help] && (baseline_modes != 0 || cli.baseline != ''
 		|| cli.files.len > 0 || cli.manifest != '' || cli.summary || cli.format != 'text'
 		|| cli.max_jobs != 0 || cli.check_suppressions || cli.fail_on_warn || cli.trace
-		|| cli.compare_to != '') {
+		|| cli.compare_to != '' || cli.matrix) {
 		return error('VL-E003: lint options cannot be combined with this command')
 	}
 	if cli.cfg != '' && cli.command !in [.lint, .help, .check_config, .explain_path] {
@@ -470,6 +478,9 @@ fn check_config(root string, cfg string) int {
 	println('version_gated_rules: ${res.version_gated_rules.len}')
 	println('disabled_rules: ${res.disabled_rules.len}')
 	println('matched_files: ${matched}')
+	if res.policy.matrix_entries().len > 0 {
+		println('matrix_entries: ${res.policy.matrix_entries().len}')
+	}
 	if 'ffi-banned-io-hazard' in res.enabled_rules && res.policy.banned_io_globs.len == 0 {
 		eprintln('warning: ffi-banned-io-hazard is enabled with empty [profile].banned_io_globs')
 	}
@@ -504,7 +515,9 @@ fn run_lint(cli CliArgs, root string, cfg string) int {
 		println('pruned ${cli.prune_baseline}: kept ${kept}, removed ${removed}')
 		return 0
 	}
-	rep := if cli.compare_to != '' {
+	rep := if cli.matrix {
+		engine.run_matrix(root, cfg, opts)
+	} else if cli.compare_to != '' {
 		// Without --config each side reads its own vlint.toml.
 		engine.run_compare(cli.compare_to, root, cli.cfg, opts)
 	} else if cli.check_baseline != '' {
