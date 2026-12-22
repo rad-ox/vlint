@@ -543,7 +543,64 @@ fn test_compare_shared_flag_of_two_recipes_is_one_group() {
 	assert related.map(it.line) == [3, 5, 3, 5]
 }
 
-// Grouping reads each recipe's own lines, so its cost grows with their number.
+fn test_compare_shared_fast_math_flag_lists_both_recipes() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	makefile := 'FLAGS = -g\nbuild:\n\tv $(FLAGS) -o app .\nbench:\n\tv $(FLAGS) -o bench .\n'
+	rep := cmp_report('shared-fast-math', cmp_pair('build-fast-math-fp-conflict=warn', {
+		'Makefile': makefile
+	}, {
+		'Makefile': makefile.replace('-g', '-ffast-math')
+	}), RunOptions{})
+	assert cmp_counts(rep) == [1, 0, 0, 0, 0, 0], format_text(rep)
+	related := rep.findings[0].related
+	assert related.map(it.role) == ['affected', 'affected', 'recipe', 'recipe']
+	assert related.map(it.line) == [3, 5, 3, 5]
+	json := format_json(rep)
+	recipe := ',"col":4,"end_line":3,"end_col":12,"message":"this recipe takes fast-math from a variable"}'
+	assert json.contains('{"role":"affected","file":"Makefile","line":3,'), json
+	assert json.contains('{"role":"recipe","file":"Makefile","line":3' + recipe +
+		',{"role":"recipe","file":"Makefile","line":5,'), json
+	sarif := format_sarif(rep)
+	for id, line in [3, 5, 3, 5] {
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		location := '{"id":${id + 1},"physicalLocation":{"artifactLocation":{"uri":"Makefile"},"region":{"startLine":${line},'
+		assert sarif.contains(location), sarif
+	}
+	assert !sarif.contains('{"id":5,')
+}
+
+// A -prod flag and a fast-math flag on one line keep their own recipes, also through
+// nested, target-specific and unreferenced variables.
+fn test_compare_recipes_follow_the_flag_of_their_rule() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	makefile := 'BASE = -g\nFLAGS = $(BASE)\nbuild:\n\tv -cflags "$(FLAGS)" -o app .\nbench: CFLAGS = -g\nbench:\n\t@v -o bench .\n'
+	rep := cmp_report('recipes-by-flag', cmp_pair('build-fast-math-fp-conflict=warn', {
+		'Makefile': makefile
+	}, {
+		'Makefile': makefile.replace('-g', '-ffast-math')
+	}), RunOptions{})
+	assert cmp_counts(rep) == [2, 0, 0, 0, 0, 0], format_text(rep)
+	assert rep.findings.map(it.line) == [1, 5]
+	for i, line in [4, 7]! {
+		related := rep.findings[i].related
+		assert related.map(it.role) == ['affected', 'recipe'], format_json(rep)
+		assert related.map(it.line) == [line, line]
+	}
+	// `$(FLAGS)` inside quotes, then the v that reads CFLAGS by itself.
+	assert [rep.findings[0].related[1].col, rep.findings[0].related[1].end_col] == [
+		13,
+		21,
+	]
+	assert [rep.findings[1].related[1].col, rep.findings[1].related[1].end_col] == [3, 4]
+}
+
+// Grouping maps each build file once, so its cost grows with the number of recipes.
 fn test_compare_many_recipes_gaining_prod_are_grouped_in_time() {
 	mut scratch := arena.new()
 	defer { scratch.free() }
@@ -579,6 +636,44 @@ fn test_compare_many_recipes_gaining_prod_are_grouped_in_time() {
 	}
 }
 
+// A long shared assignment block is not read again for every recipe.
+fn test_compare_shared_assignment_block_is_grouped_in_time() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	recipes := 400
+	mut shared := strings.new_builder(recipes * 32)
+	mut makefile := strings.new_builder(recipes * 48)
+	for i in 0 .. recipes {
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		shared.writeln('CFLAGS += -DOPT${i}')
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		makefile.writeln('r${i}:\n\tv -prod -cflags "$(CFLAGS)" -o app${i} .')
+	}
+	head := shared.str() + makefile.str()
+	policy := cmp_policy('build-prod-assert-hazard=warn', 'build-prod-lto-perf=warn')
+	fixture := cmp_pair('build-prod-assert-hazard=warn', {
+		'check.v':    cmp_assert_source
+		'Makefile':   head.replace(' -prod', '')
+		'vlint.toml': policy
+	}, {
+		'check.v':    cmp_assert_source
+		'Makefile':   head
+		'vlint.toml': policy
+	})
+	watch := time.new_stopwatch()
+	rep := cmp_report('shared-block', fixture, RunOptions{})
+	elapsed := watch.elapsed()
+	assert elapsed < 10 * time.second, elapsed.str()
+	assert cmp_counts(rep) == [2 * recipes, 0, 0, 0, 0, 0]
+	assert rep.findings.len == 2 * recipes
+	for i, f in rep.findings {
+		assert f.line == recipes + 2 * (i / 2) + 2
+		assert f.related.map(it.role) == ['affected']
+	}
+}
+
 fn test_compare_build_file_diagnostics_are_grouped_by_their_flag() {
 	mut scratch := arena.new()
 	defer { scratch.free() }
@@ -592,7 +687,8 @@ fn test_compare_build_file_diagnostics_are_grouped_by_their_flag() {
 	}), RunOptions{})
 	assert cmp_counts(fast) == [1, 0, 0, 0, 0, 0], format_text(fast)
 	assert fast.findings[0].line == 1
-	assert fast.findings[0].related.map(it.line) == [3]
+	assert fast.findings[0].related.map(it.role) == ['affected', 'recipe']
+	assert fast.findings[0].related.map(it.line) == [3, 3]
 	// A rule without a flag is anchored on its own recipe.
 	vet := cmp_report('vet', cmp_pair('build-vet-stdout-unchecked=error', {
 		'Makefile': 'check:\n\tv fmt .\n'
