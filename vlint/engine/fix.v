@@ -470,8 +470,9 @@ fn directive_comment_at(line string) int {
 	return comment
 }
 
-// has_second_comment reports whether text holds a comment of its own after the reason: a
-// `//` that does not follow a URL scheme, or a `/*` after a blank.
+// has_second_comment reports whether text may hold a comment of its own after the reason:
+// a `//` that does not follow a URL scheme, or any `/*`. A reason that names a path such
+// as src/*.v is kept too: losing a fix is better than losing a comment.
 fn has_second_comment(text string) bool {
 	for i := 2; i + 1 < text.len; i++ {
 		if text[i] != `/` {
@@ -481,7 +482,7 @@ fn has_second_comment(text string) bool {
 		if text[i + 1] == `/` && before != `/` && (before != `:` || !text[i - 2].is_alnum()) {
 			return true
 		}
-		if text[i + 1] == `*` && (before == ` ` || before == `\t`) {
+		if text[i + 1] == `*` {
 			return true
 		}
 	}

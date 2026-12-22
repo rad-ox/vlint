@@ -421,6 +421,8 @@ fn test_only_a_real_line_comment_with_one_motivated_directive_is_fixed() {
 		'suffix':        'module demo\n// vlint:allow(mem-loop-alloc): old // TODO keep me\nfn a() {}\n'
 		'tight':         'module demo\n// vlint:allow(mem-loop-alloc): old// TODO keep me\nfn a() {}\n'
 		'block suffix':  'module demo\n// vlint:allow(mem-loop-alloc): old /* TODO keep me */\nfn a() {}\n'
+		'tight block':   'module demo\n// vlint:allow(mem-loop-alloc): old/* TODO keep me */\nfn a() {}\n'
+		'path glob':     'module demo\n// vlint:allow(mem-loop-alloc): see src/*.v\nfn a() {}\n'
 	} {
 		// vlint:allow(mem-loop-alloc): test scratch, reclaimed at exit
 		rep, after := fix_check('kept-${name}', fix_loop_policy, source)
