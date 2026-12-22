@@ -73,19 +73,23 @@ fn test_make_function_limits_cover_used_variables_and_v_recipes() {
 	assert limit_summary('Makefile', 'build:\n\tv . # $(if $(R),-prod)\n') == []
 }
 
-fn test_external_script_limits_name_only_scripts_that_run() {
-	for recipe in ['./build.sh', '@sh build.sh', '-bash -e scripts/build.sh --fast',
-		'FOO=1 env ./build.sh', 'cd app && ./build.sh', '(cd app; ./build.sh)', 'v run build.vsh',
-		'$(V) -gc none run tools/build.vsh', 'v $(FLAGS) build.vsh', 'if true; then ./b.sh; fi'] {
+fn test_external_script_limits_name_every_script_in_a_recipe() {
+	for recipe in ['./build.sh', '@sh build.sh', 'cp build.sh out/', 'sh -n build.sh',
+		'v run tools/build.vsh', "sh -c 'cd tools && ./build.sh'", r'sh -c "cd a && \"./b.sh\""',
+		'$(shell ./gen.sh)', r'${SHELL} $(call run,a.sh,b)', "echo '# kept' build.sh"] {
 		assert recipe_limits(recipe) == ['external-script:2'], recipe
 	}
-	for recipe in ['cp build.sh out/', 'chmod +x build.sh', 'shellcheck build.sh', 'sh -n build.sh',
-		"echo './build.sh'", 'v -o build.sh .', 'v fmt build.vsh', '# ./build.sh'] {
+	for recipe in ['# ./build.sh', '@# ./build.sh', 'true # && ./build.sh', 'v . ;# build.vsh',
+		'cp build.sh.in out/', 'ssh host uptime'] {
 		assert recipe_limits(recipe) == [], recipe
 	}
-	// Outside recipes a makefile runs nothing; other build files are command lists.
-	assert limit_summary('Makefile', 'X = ./build.sh\nbuild: gen.sh\n\ttrue\n') == []
-	assert limit_summary('Makefile', 'build: ; ./build.sh\n') == ['external-script:1']
+	// Outside recipes a makefile names nothing; other build files are command lists.
+	assert limit_summary('Makefile', 'X = ./a.sh\nbuild: gen.sh\n\ttrue\n') == []
+	assert limit_summary('Makefile', 'build: ; ./a.sh\n\ttrue # \\\n\t./b.sh \\\n\t&& ./c.sh\n') == [
+		'external-script:1',
+		'external-script:3',
+		'external-script:4',
+	]
 	assert limit_summary('ci.yml', 'steps:\n  - run: ./build.sh\n') == ['external-script:2']
 }
 
@@ -106,26 +110,6 @@ fn test_make_function_limits_see_v_commands_after_shell_control_words() {
 	]
 }
 
-fn test_external_script_limits_read_quoted_words_and_interpreter_options() {
-	assert limit_summary('Makefile', 'build:\n\tsh "scripts/build app.sh"\n\tv run "tools/check files.vsh"\n\tbash -o pipefail build.sh\n') == [
-		'external-script:2',
-		'external-script:3',
-		'external-script:4',
-	]
-	for recipe in [r'sh scripts/build\ app.sh', "'./my build.sh'", 'FOO="a b" ./build.sh',
-		'bash -eo pipefail build.sh', 'bash +o noexec build.sh', 'bash +n build.sh',
-		'bash --rcfile ci.rc build.sh', "bash -c './build.sh'", 'sh -ec "sh build.sh"', '(sh "a b.sh")',
-		'v -o "my app" run build.vsh', 'bash -- -nightly.sh'] {
-		assert recipe_limits(recipe) == ['external-script:2'], recipe
-	}
-	for recipe in ['bash -en build.sh', 'sh -ne build.sh', 'bash -o noexec build.sh',
-		'bash -eo noexec build.sh', "bash -nc './build.sh'", "sh -c 'cp build.sh out'",
-		'echo "sh build.sh"', 'cp "a b.sh" out', 'bash --rcfile env.sh', 'bash -o pipefail',
-		'bash -s -- build.sh', 'bash -es -- build.sh'] {
-		assert recipe_limits(recipe) == [], recipe
-	}
-}
-
 fn test_make_function_limits_skip_make_expressions_before_the_compiler() {
 	for recipe in ['VFLAGS=$(if $(RELEASE),-prod,) v -o app .',
 		'VFLAGS="$(if $(RELEASE),-prod,)" v -o app .', r'VFLAGS=${if $(R),-prod} v -o app .',
@@ -139,34 +123,6 @@ fn test_make_function_limits_skip_make_expressions_before_the_compiler() {
 		assert !analyze_build_prod(sources).uses_prod, recipe
 	}
 	assert recipe_limits('VFLAGS=$(if $(R),-prod,) echo v .') == []
-}
-
-fn test_limits_read_every_command_of_a_dash_c_operand() {
-	for recipe in ["sh -c 'cd tools && ./build.sh'", "sh -c 'cd tools && v run build.vsh'",
-		'bash -ec "cd tools; sh build.sh"', "(sh -c 'true || ./build.sh')",
-		'sh -c "sh -c \'cd a && ./b.sh\'"'] {
-		assert recipe_limits(recipe) == ['external-script:2'], recipe
-	}
-	assert recipe_limits("sh -c 'cd app && v $(if $(R),-prod,) .'") == ['make-function:2']
-	assert limit_summary('Makefile', "F = $(if $(R),-prod,)\nbuild:\n\tsh -c 'cd a && v $(F) .'\n") == [
-		'make-function:1',
-	]
-	for recipe in ['sh -c \'echo "cd tools && ./build.sh"\'', "sh -c 'cd tools && echo ./build.sh'",
-		"sh -c 'true # && ./build.sh'", "sh -nc 'cd tools && ./build.sh'"] {
-		assert recipe_limits(recipe) == [], recipe
-	}
-}
-
-fn test_external_script_limits_read_brace_shells_and_env_options() {
-	for recipe in [r'${SHELL} ./build.sh', r'${BASH} build.sh', 'env -i ./build.sh',
-		'@env -i FOO=1 sh build.sh', 'env - ./build.sh', 'env -u HOME ./build.sh',
-		'env -iC tools ./build.sh', 'env --chdir tools ./build.sh', 'env --unset=A -- ./build.sh',
-		'/usr/bin/env -i ./build.sh'] {
-		assert recipe_limits(recipe) == ['external-script:2'], recipe
-	}
-	for recipe in ['env -i echo ./build.sh', 'env -u build.sh true', r'echo ${SHELL} ./build.sh'] {
-		assert recipe_limits(recipe) == [], recipe
-	}
 }
 
 fn test_implicit_vflags_point_at_the_compiler_behind_a_wrapper() {

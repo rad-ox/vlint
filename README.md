@@ -159,15 +159,15 @@ build:
 check.v:3:2: warn [build-prod-assert-hazard] assert is stripped in V -prod builds; replace with an explicit error return or panic check
     Makefile:1: -prod is set here
     Makefile:3: this v recipe takes -prod from a variable
-Makefile:4: trace-limit [external-script] build script is not read; it may run v -prod
+Makefile:4: trace-limit [external-script] the recipe names a script that is not read and may run v -prod
 ```
 
 - The reason is `build-file` when a build file passes `-prod`, or `profile-prod`
   when only `[profile].prod` activates the rule.
 - A `trace-limit` marks something the analysis does not resolve: `make-function`
   is an unexpanded make function that mentions `-prod`, and `external-script`
-  is a recipe that runs a `.sh` or `.vsh` script. Build files are only read,
-  never expanded or executed.
+  is a recipe line that names a `.sh` or `.vsh` script, whether or not it runs
+  it. Build files are only read, never expanded or executed.
 - JSON adds `reason` and `related` (`role`, `file`, `line`, `col`, `end_line`,
   `end_col`, `message`) to each diagnostic and `trace_limits` (`code`, `file`,
   `line`, `message`) to the report. Without `--trace` these keys are absent.

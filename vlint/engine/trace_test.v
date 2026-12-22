@@ -197,7 +197,7 @@ fn test_trace_text_json_sarif_and_github_report_the_same_locations() {
 	}
 	assert lines == [1, 3, 5]
 	assert annotations[0].ends_with(steps)
-	assert text[4] == 'Makefile:6: trace-limit [external-script] build script is not read; it may run v -prod'
+	assert text[4] == 'Makefile:6: trace-limit [external-script] the recipe names a script that is not read and may run v -prod'
 	assert text.len == 5
 }
 

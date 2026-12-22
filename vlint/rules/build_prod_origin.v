@@ -7,7 +7,7 @@ import vlint.config
 const trace_prod_flag_message = '-prod is set here'
 const trace_prod_recipe_message = 'this v recipe takes -prod from a variable'
 const trace_make_function_message = 'make function that mentions -prod is not expanded'
-const trace_external_script_message = 'build script is not read; it may run v -prod'
+const trace_external_script_message = 'the recipe names a script that is not read and may run v -prod'
 
 const make_function_names = ['abspath', 'addprefix', 'addsuffix', 'and', 'basename', 'call', 'dir',
 	'error', 'eval', 'file', 'filter', 'filter-out', 'findstring', 'firstword', 'flavor', 'foreach',
@@ -90,9 +90,9 @@ fn scan_build_prod(build_sources map[string]string, trace bool) BuildProdAnalysi
 					if trace {
 						scan_recipe_functions(path, content, command, mut referenced, mut limits)
 						if !makefile || raw_line.starts_with('\t') {
-							scan_recipe_scripts(path, content, command, mut referenced, mut limits)
+							scan_recipe_scripts(path, content, command, mut limits)
 						} else if inline := inline_recipe(command) {
-							scan_recipe_scripts(path, content, inline, mut referenced, mut limits)
+							scan_recipe_scripts(path, content, inline, mut limits)
 						}
 					}
 				}
@@ -581,215 +581,62 @@ fn inline_recipe(command string) ?string {
 	return none
 }
 
-// scan_recipe_scripts reports each .sh or .vsh script that a recipe command runs.
-fn scan_recipe_scripts(path string, content string, command string, mut referenced map[string]bool, mut limits []config.TraceLimit) {
+// scan_recipe_scripts reports each word of a recipe command that names a .sh or .vsh
+// file, whether or not the command runs it. Shell comments are not read.
+fn scan_recipe_scripts(path string, content string, command string, mut limits []config.TraceLimit) {
+	mut quote := u8(0) // A quoted `#` does not start a comment.
 	mut start := 0
-	for start < command.len {
-		end := next_build_shell_break(command, start)
-		script, list := run_script(unsafe { command.substr_unsafe(start, end) })
-		if list.len > 0 {
-			// The operand of `-c` is a command list: check each of its commands.
-			scan_recipe_functions(path, content, list, mut referenced, mut limits)
-			scan_recipe_scripts(path, content, list, mut referenced, mut limits)
-		}
-		if script.len > 0 {
-			add_limit('external-script', path, content, content_offset(content, u64(script.str)),
-				trace_external_script_message, mut limits)
-		}
-		if end < command.len && command[end] == `#` {
-			break
-		}
-		start = end + 1
-	}
-}
-
-enum ScriptRunner {
-	direct
-	shell
-	v
-}
-
-// is_shell_blank reports whether the byte at i separates the words of a simple command.
-fn is_shell_blank(text string, i int) bool {
-	c := text[i]
-	if c == `\\` {
-		return i + 1 < text.len && text[i + 1] in [`\n`, `\r`] // Line continuation.
-	}
-	return c in [` `, `\t`, `\n`, `\r`, `;`, `&`, `|`, `<`, `>`]
-}
-
-// shell_word_end returns the end of the word at start; quotes and escapes keep it whole.
-fn shell_word_end(text string, start int) int {
-	mut quote := u8(0)
-	mut i := start
-	for i < text.len {
-		c := text[i]
-		if quote == 0 && is_shell_blank(text, i) {
-			return i
-		}
-		if c == `\\` && quote != `'` {
+	mut i := 0
+	for i <= command.len {
+		c := if i < command.len { command[i] } else { `\n` }
+		if c in [` `, `\t`, `\n`, `\r`, `;`, `&`, `|`, `<`, `>`, `(`, `)`, `,`] {
+			if is_script_word(unsafe { command.substr_unsafe(start, i) }) {
+				add_limit('external-script', path, content, content_offset(content, u64(command.str) +
+					u64(start)), trace_external_script_message, mut limits)
+			}
+			i++
+			start = i
+		} else if c == `#` && quote == 0 && is_make_prefix(command, start, i) {
+			for i < command.len && command[i] != `\n` {
+				i++
+			}
+			start = i
+		} else if c == `\\` && quote != `'` && i + 1 < command.len && command[i + 1] !in [
+			`\n`,
+			`\r`,
+		] {
 			i += 2
-			continue
-		}
-		if quote != 0 {
-			if c == quote {
-				quote = 0
-			}
-		} else if c in [`'`, `"`] {
-			quote = c
-		}
-		i++
-	}
-	return text.len
-}
-
-// trim_shell_quotes returns a view of word without its leading and trailing quotes.
-fn trim_shell_quotes(word string) string {
-	mut left := 0
-	mut right := word.len
-	for left < right && word[left] in [`'`, `"`] {
-		left++
-	}
-	for right > left && word[right - 1] in [`'`, `"`] {
-		right--
-	}
-	return unsafe { word.substr_unsafe(left, right) }
-}
-
-// env_option_takes_value reports whether the next word belongs to this env option.
-fn env_option_takes_value(option string) bool {
-	if option.starts_with('--') {
-		return option in ['--argv0', '--chdir', '--unset']
-	}
-	for i in 1 .. option.len {
-		if option[i] in [`a`, `C`, `u`] {
-			return i == option.len - 1
-		}
-	}
-	return false
-}
-
-// run_script returns the script word that this simple command runs and the command
-// list that it hands to `-c`; either may be an empty view.
-fn run_script(part string) (string, string) {
-	mut runner := ScriptRunner.direct
-	mut skip_value := false
-	mut value_sets_option := false // The skipped value follows `-o`.
-	mut command_string := false // `-c`: the next operand is a command line.
-	mut stdin_mode := false // `-s`: the shell reads its commands from stdin.
-	mut options_done := false // `--` ended the shell options.
-	mut env_options := false // The words after `env` may still be its options.
-	mut start := 0
-	for start < part.len {
-		if is_shell_blank(part, start) {
-			start++
-			continue
-		}
-		end := shell_word_end(part, start)
-		mut left := start
-		mut right := end
-		start = end
-		if runner == .direct && !env_options {
-			for left < right && part[left] in [`@`, `+`, `-`, `(`] {
-				left++
-			}
-		}
-		if right > left && part[right - 1] == `)`
-			&& !unsafe { part.substr_unsafe(left, right) }.contains('$(') {
-			right--
-		}
-		raw := unsafe { part.substr_unsafe(left, right) }
-		word := trim_shell_quotes(raw)
-		if skip_value {
-			skip_value = false
-			if value_sets_option && word == 'noexec' {
-				break // Syntax check only.
-			}
-			continue
-		}
-		if word.len == 0 {
-			continue
-		}
-		if runner == .direct {
-			if env_options && word[0] == `-` {
-				if word == '--' {
-					env_options = false
-				} else {
-					skip_value = env_option_takes_value(word)
-				}
-				continue
-			}
-			if word.index_u8(`=`) > 0 {
-				continue
-			}
-			slash := word.last_index_u8(`/`)
-			name := unsafe { word.substr_unsafe(slash + 1, word.len) }
-			env_options = name == 'env'
-			if env_options || word in ['!', '{', '[[', 'command', 'do', 'else', 'exec', 'if', 'nice',
-				'nohup', 'run:', 'sudo', 'then', 'time', 'while'] {
-				continue
-			}
-			if name in ['.', 'bash', 'dash', 'ksh', 'sh', 'source', 'zsh', '$(BASH)', '$(SHELL)',
-				'\${BASH}', '\${SHELL}'] {
-				runner = .shell
-				continue
-			}
-			if name in ['v', 'v.exe', '$(V)', '\${V}'] {
-				runner = .v
-				continue
-			}
-		} else if !options_done && (word[0] == `-` || (runner == .shell && word[0] == `+`)) {
-			value_sets_option = false
-			if runner == .v {
-				skip_value = word in ['-arch', '-b', '-cc', '-cflags', '-d', '-gc', '-ldflags',
-					'-o', '-os', '-path']
-			} else if word == '--' {
-				options_done = true
-			} else if word.starts_with('--') {
-				skip_value = word in ['--init-file', '--rcfile']
-			} else {
-				enables := word[0] == `-`
-				for i in 1 .. word.len {
-					match word[i] {
-						`n` {
-							if enables {
-								return '', '' // Syntax check only.
-							}
-						}
-						`c` {
-							command_string = true
-						}
-						`s` {
-							stdin_mode = stdin_mode || enables
-						}
-						`o`, `O` {
-							skip_value = true
-							value_sets_option = enables && word[i] == `o`
-						}
-						else {}
-					}
+		} else {
+			if c in [`'`, `"`] {
+				if quote == 0 {
+					quote = c
+				} else if quote == c {
+					quote = 0
 				}
 			}
-			continue
-		} else if command_string {
-			quoted := raw.len > 1 && raw[0] in [`'`, `"`] && raw[raw.len - 1] == raw[0]
-			list := if quoted { unsafe { raw.substr_unsafe(1, raw.len - 1) } } else { raw }
-			return '', list
-		} else if stdin_mode {
-			break // Operands are positional parameters, not a script.
-		} else if (runner == .v && word in ['crun', 'run']) || is_variable_word(word) {
-			continue // Flags in a variable may precede the script.
+			i++
 		}
-		if word.ends_with('.vsh') || (runner != .v && word.ends_with('.sh')) {
-			return word, ''
-		}
-		break
 	}
-	return '', ''
 }
 
-fn is_variable_word(word string) bool {
-	return build_variable_end(word, 0) == word.len - 1 && word != ''
+// is_make_prefix reports whether only recipe prefixes stand between start and end.
+fn is_make_prefix(command string, start int, end int) bool {
+	for i in start .. end {
+		if command[i] !in [`@`, `-`, `+`] {
+			return false
+		}
+	}
+	return true
+}
+
+// is_script_word ignores the quotes and make or shell punctuation that close a word.
+fn is_script_word(word string) bool {
+	mut end := word.len
+	for end > 0 && word[end - 1] in [`'`, `"`, `\``, `\\`, `{`, `}`, `]`, `:`] {
+		end--
+	}
+	name := unsafe { word.substr_unsafe(0, end) }
+	return name.ends_with('.sh') || name.ends_with('.vsh')
 }
 
 // attach_prod_trace explains -prod findings. Each finding owns its own copy of the origins.
