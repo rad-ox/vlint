@@ -779,6 +779,25 @@ fn flag_lines(path string, words []FlagWord) []config.RelatedLocation {
 	return out
 }
 
+// code_only blanks the text of every comment, keeping its `#`, the offsets and the
+// line breaks, so that no rule reads a flag from a comment while lines are probed.
+fn (file BuildFile) code_only() string {
+	mut bytes := file.content.bytes()
+	for index, command in file.commands {
+		next := index + 1
+		end := if next < file.commands.len { file.commands[next].start } else { bytes.len }
+		mut comment := false
+		for i in command.start + command.code.len .. end {
+			if !comment {
+				comment = bytes[i] == `#`
+			} else if bytes[i] !in [`\n`, `\r`, `\\`] {
+				bytes[i] = ` `
+			}
+		}
+	}
+	return bytes.bytestr()
+}
+
 // mask_flags disables the flags on every line but the given ones, or with keep false
 // only on those lines. Offsets, line numbers and comments do not change.
 fn mask_flags(content string, words []FlagWord, lines map[int]bool, keep bool) string {
@@ -1127,7 +1146,8 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 		batches[batch][locs[i].line] = true
 	}
 
-	keys := flag_diagnostics(path, file.content, pol, tokens)
+	code := file.code_only()
+	keys := flag_diagnostics(path, code, pol, tokens)
 	mut diagnostics := []BuildDiagnostic{cap: keys.len}
 	for key in keys {
 		diagnostics << BuildDiagnostic{
@@ -1146,7 +1166,7 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 		for batch, lines in batches {
 			run.push()
 			mut fired := map[string]bool{}
-			for key in flag_diagnostics(path, mask_flags(file.content, words, lines, keep), pol,
+			for key in flag_diagnostics(path, mask_flags(code, words, lines, keep), pol,
 				tokens) {
 				fired[key] = true
 			}
@@ -1189,7 +1209,7 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 	for batch, lines in batches {
 		run.push()
 		only := {
-			path: mask_flags(file.content, words, lines, true)
+			path: mask_flags(code, words, lines, true)
 		}
 		origins := rules.analyze_build_prod(only).origins
 		run.pop()
@@ -1272,7 +1292,8 @@ fn flag_map(path string, rule_id string, build_files map[string]BuildFile, pol c
 // diagnostic without a flag line is anchored on its own recipe. None means that the
 // flag line was not mapped: the finding is then reported on its own.
 fn build_anchors(f config.Finding, build_files map[string]BuildFile, pol config.Policy, mut maps map[string]&FlagMap) []config.RelatedLocation {
-	if f.file !in build_files {
+	// The assert rule reads V sources only, even one that is also a build file.
+	if f.rule_id == prod_assert_rule || f.file !in build_files {
 		mut out := []config.RelatedLocation{cap: build_files.len}
 		if f.rule_id == prod_assert_rule {
 			for path, _ in build_files {

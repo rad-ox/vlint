@@ -812,6 +812,53 @@ fn test_compare_text_in_build_comments_is_no_flag_origin() {
 	assert lto.findings[0].col == recipe.index_after_('-prod', 0) + 1
 }
 
+// The trailing comment must not credit the CFLAGS lines that the recipe does not use:
+// its own -prod is past the batch bound, so the finding stays alone on the recipe.
+fn test_compare_comment_past_the_batch_bound_credits_no_flag_line() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	head := 'CFLAGS += -prod\n'.repeat(max_flag_batches) + 'build:\n\tv -prod -o app . # -prod\n'
+	rep := cmp_report('comment-past-bound', cmp_pair('build-prod-fp-contract-hazard=error', {
+		'Makefile': head.replace('v -prod -o app . # -prod', 'v -o app .')
+	}, {
+		'Makefile': head
+	}), RunOptions{})
+	assert cmp_counts(rep) == [1, 0, 0, 0, 0, 0], format_text(rep)
+	assert rep.exit_code == 1
+	found := rep.findings[0]
+	assert [found.line, found.col] == [max_flag_batches + 2, 1]
+	assert !found.grouped && found.related.len == 0
+}
+
+// A V file selected as a build file too still has its asserts grouped on the flag line.
+fn test_compare_assert_in_a_build_input_is_grouped_on_the_flag_line() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	policy := cmp_policy('build-prod-assert-hazard=error').replace('["Makefile"]',
+		'["Makefile", "build.v"]')
+	source := 'module main\nfn main() {\n\tassert 2 > 0\n\tassert 3 > 0\n}\n'
+	rep := cmp_report('assert-in-build-input', cmp_pair('build-prod-assert-hazard=error', {
+		'build.v':    source
+		'Makefile':   'build:\n\tv -o app .\n'
+		'vlint.toml': policy
+	}, {
+		'build.v':    source
+		'Makefile':   'build:\n\tv -prod -o app .\n'
+		'vlint.toml': policy
+	}), RunOptions{})
+	assert cmp_counts(rep) == [1, 0, 0, 0, 0, 0], format_text(rep)
+	found := rep.findings[0]
+	assert found.file == 'Makefile'
+	assert found.line == 2
+	affected := found.related.filter(it.role == 'affected')
+	assert affected.map(it.file) == ['build.v', 'build.v']
+	assert affected.map(it.line) == [3, 4]
+}
+
 fn test_compare_build_file_diagnostics_are_grouped_by_their_flag() {
 	mut scratch := arena.new()
 	defer { scratch.free() }
