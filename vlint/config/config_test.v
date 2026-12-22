@@ -564,7 +564,7 @@ fn test_rule_catalogue_and_spans() {
 	scratch.push()
 	defer { scratch.pop() }
 	validate_catalogue() or { panic(err) }
-	assert rule_count() == 91
+	assert rule_count() == 92
 	metas := all_rule_meta()
 	ids := known_rule_ids()
 	assert metas.len == rule_count()
@@ -627,13 +627,14 @@ fn test_rule_catalogue_origin_metadata() {
 	issue_34194 := 'https://github.com/vlang/v/issues/34194'
 	issue_35004 := 'https://github.com/vlang/v/issues/35004'
 	issue_35421 := 'https://github.com/vlang/v/issues/35421'
+	issue_35687 := 'https://github.com/vlang/v/issues/35687'
 	for id in ids {
 		meta := rule_meta(id) or { panic(err) }
 		assert meta.origin == if id in ['mem-fixed-array-slice-leak', 'mem-loop-defer-hazard',
 			'mem-posix-stat-leak', 'mem-generic-fixed-array-leak', 'mem-narrow-result-leak',
 			'mem-or-discard-codegen-bug', 'mem-spawn-stack-addr-leak', 'mem-struct-ptr-eq-hazard',
 			'mem-interface-box-leak', 'ffi-win-macro-conflict', 'ffi-win-proto-conflict',
-			'build-prod-lto-perf', 'build-sum-alias-hazard']! {
+			'build-prod-lto-perf', 'build-sum-alias-hazard', 'mem-map-delete-exit-leak']! {
 			RuleOrigin.compiler_bug
 		} else if id in ['mem-io-break-hazard', 'mem-vlib-log-leak']! {
 			RuleOrigin.vlib_bug
@@ -666,6 +667,8 @@ fn test_rule_catalogue_origin_metadata() {
 			issue_35004
 		} else if id == 'mem-fixed-array-slice-leak' {
 			issue_35421
+		} else if id == 'mem-map-delete-exit-leak' {
+			issue_35687
 		} else {
 			''
 		}
@@ -680,6 +683,7 @@ fn test_rule_catalogue_origin_metadata() {
 	assert table.contains(issue_33697)
 	assert table.contains(issue_33698)
 	assert table.contains(issue_35421)
+	assert table.contains(issue_35687)
 
 	markdown := format_rules_markdown()
 	defer { unsafe { markdown.free() } }
