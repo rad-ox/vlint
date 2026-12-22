@@ -7,6 +7,7 @@ import arena
 import drift_v
 import os
 import strings
+import time
 import v.pref
 import x.json2
 import vlint.config
@@ -522,12 +523,60 @@ fn test_compare_shared_flag_of_two_recipes_is_one_group() {
 	assert json.contains('"causes":["build"]'), json
 	assert json.contains('"related":[{"role":"affected","file":"Makefile","line":3,')
 	assert json.contains('{"role":"affected","file":"Makefile","line":5,')
-	assert !json.contains('"role":"recipe"')
+	// Each recipe is affected and also takes the flag: listed once in each role.
+	affected := ',"col":1,"end_line":5,"end_col":1,"message":"affected by this build flag"}'
+	recipe := ',"col":4,"end_line":3,"end_col":12,"message":"this v recipe takes -prod from a variable"}'
+	assert json.contains('{"role":"affected","file":"Makefile","line":5' + affected +
+		',{"role":"recipe","file":"Makefile","line":3' + recipe +
+		',{"role":"recipe","file":"Makefile","line":5,'), json
 	sarif := format_sarif(rep)
 	assert sarif.contains('"startLine":1,'), sarif
 	assert sarif.contains('"relatedLocations":[{"id":1,')
-	assert sarif.contains('"startLine":3,') && sarif.contains('"startLine":5,')
-	assert rep.findings[0].related.map(it.line) == [3, 5]
+	for id, line in [3, 5, 3, 5] {
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		location := '{"id":${id + 1},"physicalLocation":{"artifactLocation":{"uri":"Makefile"},"region":{"startLine":${line},'
+		assert sarif.contains(location), sarif
+	}
+	assert !sarif.contains('{"id":5,')
+	related := rep.findings[0].related
+	assert related.map(it.role) == ['affected', 'affected', 'recipe', 'recipe']
+	assert related.map(it.line) == [3, 5, 3, 5]
+}
+
+// Grouping reads each recipe's own lines, so its cost grows with their number.
+fn test_compare_many_recipes_gaining_prod_are_grouped_in_time() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	recipes := 400
+	mut makefile := strings.new_builder(recipes * 32)
+	for i in 0 .. recipes {
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		makefile.writeln('r${i}:\n\tv -prod -o app${i} .')
+	}
+	head := makefile.str()
+	fixture := cmp_pair('build-prod-assert-hazard=warn', {
+		'check.v':    cmp_assert_source
+		'Makefile':   head.replace(' -prod', '')
+		'vlint.toml': cmp_policy('build-prod-assert-hazard=warn', 'build-prod-lto-perf=warn')
+	}, {
+		'check.v':    cmp_assert_source
+		'Makefile':   head
+		'vlint.toml': cmp_policy('build-prod-assert-hazard=warn', 'build-prod-lto-perf=warn')
+	})
+	watch := time.new_stopwatch()
+	rep := cmp_report('many-recipes', fixture, RunOptions{})
+	elapsed := watch.elapsed()
+	assert elapsed < 10 * time.second, elapsed.str()
+	// One assert group and one LTO group on every flag line.
+	assert cmp_counts(rep) == [2 * recipes, 0, 0, 0, 0, 0]
+	assert rep.findings.len == 2 * recipes
+	assert rep.findings.count(it.rule_id == 'build-prod-assert-hazard') == recipes
+	for i, f in rep.findings {
+		assert f.line == 2 * (i / 2) + 2
+		assert f.related.map(it.role) == ['affected']
+	}
 }
 
 fn test_compare_build_file_diagnostics_are_grouped_by_their_flag() {
