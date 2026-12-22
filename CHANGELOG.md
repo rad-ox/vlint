@@ -2,6 +2,13 @@
 
 User-visible changes, newest release first.
 
+## 0.4.1 — 2026-12-22
+
+- Add `mem-map-delete-exit-leak` (`memory_collections`, V 0.5.3 `-gc none`, `compiler_bug`, `error`, [vlang/v#35687](https://github.com/vlang/v/issues/35687)): when a `for k, v in m` body deletes from `m`, V iterates over a copy of the map and frees it only after the loop. The rule flags each `return`, `!`/`?` propagation, and labelled jump that leaves the loop and leaks the copy.
+- Fix a `mem-push-free-uaf` false positive on an immutable `item := flag.str()`: `bool.str()` returns a literal, so freeing it is a no-op. `mut` bindings are still reported.
+- Correct the advice of `mem-map-keys-alloc`: iterating a map directly clones each string key, so without GC each key must be released with `unsafe { k.free() }` unless an arena owns it.
+- Tests: the `--compare-to` time limit no longer fails on loaded machines.
+
 ## 0.4.0 — 2026-12-22
 
 No new rules (91). Without the new flags, text, JSON, SARIF, and GitHub output, exit codes, and baseline files are unchanged.
