@@ -2,6 +2,22 @@
 
 User-visible changes, newest release first.
 
+## 0.5.0 — 2026-12-22
+
+No new rules (92). Ordinary lint output, exit codes, and baseline files are unchanged.
+
+- Add `vlint fix`. `--diff` previews and never writes; `--apply` writes automatic fixes only.
+  - The only automatic fix deletes a line that holds nothing but a `vlint:allow` directive that is stale in `[profile]` and in every `[[matrix]]` entry.
+  - For `mem-copy-zero-len-bug`, replacing `cap` with `len` is a suggestion and is never applied.
+  - The result is linted in memory before anything is written. Files are replaced atomically and keep their permissions and line endings. An input that does not parse or changed since it was linted fails with the new code `VL-E007` and exit `2`.
+- Add `[[matrix]]` policy entries (`gc_none`, `v_version`, `prod`) and `--matrix`: each finding is reported once, with the entries that show it and the entries where its rule was not checked.
+- Add `--stdin-path <file>`: lint an unsaved editor buffer read from stdin, with context from disk.
+- Add `vlint v-diff <from> <to>`: list the enabled rules that stop or start applying between two V versions, with their upstream issues.
+- Fix per-rule totals in `scripts/ab_corpus.sh` with a single run: a rule reported as both `warn` and `error` lost one of its counts and could hide a regression in the summary.
+- README: document the three rules that `--trace` explains and correct the count of `-gc none` rules.
+
+Known limits: `vlint fix` keeps a stale directive that directly follows a C function declaration without a body. `--compare-to` can take tens of seconds on a build file with hundreds of `-prod` lines or variable references that all change at once.
+
 ## 0.4.1 — 2026-12-22
 
 - Add `mem-map-delete-exit-leak` (`memory_collections`, V 0.5.3 `-gc none`, `compiler_bug`, `error`, [vlang/v#35687](https://github.com/vlang/v/issues/35687)): when a `for k, v in m` body deletes from `m`, V iterates over a copy of the map and frees it only after the loop. The rule flags each `return`, `!`/`?` propagation, and labelled jump that leaves the loop and leaks the copy.
