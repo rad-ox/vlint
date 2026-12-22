@@ -187,6 +187,7 @@ fn (mut c LifetimeChecker) function_body(decl &MemFlatNode, mut mc MemoryChecker
 			facts[uint(param)] = lifetime_borrowed
 		}
 	}
+	c.trace_begin_function()
 	c.scope(decl.stmts, mut facts, mut mc)
 }
 
@@ -482,6 +483,8 @@ fn (c &LifetimeChecker) append_type(expr &MemFlatNode, facts map[uint]u16) strin
 }
 
 fn (mut c LifetimeChecker) assignment(stmt &MemFlatNode, mut facts map[uint]u16, pol config.Policy) {
+	sources := c.trace_sources(stmt)
+	defer { unsafe { sources.free() } }
 	for i, lhs in stmt.lefts {
 		rhs := if stmt.lefts.len == stmt.rights.len { stmt.rights[i] } else { c.tree.empty }
 		if lhs.kind == .index_expr {
@@ -524,7 +527,7 @@ fn (mut c LifetimeChecker) assignment(stmt &MemFlatNode, mut facts map[uint]u16,
 				}
 			}
 		}
-		c.trace_assign(stmt, lhs, rhs, key, state, facts)
+		c.trace_assign(stmt, lhs, rhs, key, state, facts, sources[i] or { lifetime_unknown_origin })
 		set_lifetime_fact(mut facts, key, state)
 	}
 }

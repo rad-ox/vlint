@@ -10,6 +10,7 @@ import vlint.rules
 // Branches, loops with breaks, deferred and fallible exits, local destinations,
 // map stores and enough stores and frees to grow every trace array and map.
 const push_free_lifetime_source = 'module demo
+fn earlier(flag bool) int { if flag { return 1 } else { return 2 } }
 fn mixed(src string, mut out []string, mut m map[int]string, n int) ! {
 	mut item := src.clone()
 	defer { unsafe { item.free() } }
@@ -40,6 +41,7 @@ fn many(src string, mut out []string) {
 	b := src.clone()
 	c := src.clone()
 	d := src.clone()
+	e, f := unsafe { a }, src[1..]
 	out << a
 	out << b
 	out << c

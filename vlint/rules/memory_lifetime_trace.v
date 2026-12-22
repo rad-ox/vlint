@@ -152,6 +152,17 @@ fn clone_lifetime_path(path &LifetimePath) &LifetimePath {
 	}
 }
 
+// trace_begin_function starts on a reached path without the facts of the previous
+// function; the sites and frees stay file-wide.
+fn (mut c LifetimeChecker) trace_begin_function() {
+	if isnil(c.trace) {
+		return
+	}
+	c.trace_continue_with(&LifetimePath{
+		reached: true
+	})
+}
+
 // trace_fork saves a copy of the current path before the checker walks an arm.
 fn (c &LifetimeChecker) trace_fork() &LifetimePath {
 	return if isnil(c.trace) { unsafe { nil } } else { clone_lifetime_path(c.trace.path) }
@@ -246,20 +257,42 @@ fn (mut c LifetimeChecker) trace_store(rhs &MemFlatNode, site &MemFlatNode) {
 	}
 }
 
+// unwrap_lifetime_value looks through parentheses and single-expression unsafe blocks.
+fn unwrap_lifetime_value(raw &MemFlatNode) &MemFlatNode {
+	mut value := unwrap_par_expr(raw)
+	for value.is_unsafe && value.stmts.len == 1 && value.stmts[0].kind == .expr_stmt {
+		value = unwrap_par_expr(value.stmts[0].expr)
+	}
+	return value
+}
+
+// trace_sources reads the origins behind assigned identifiers before any destination
+// of the statement changes, so paired assignments see the old values.
+fn (c &LifetimeChecker) trace_sources(stmt &MemFlatNode) []u32 {
+	if isnil(c.trace) || stmt.op !in [.decl_assign, .assign] {
+		return []u32{}
+	}
+	mut sources := []u32{len: stmt.rights.len, init: lifetime_unknown_origin}
+	for i, rhs in stmt.rights {
+		value := unwrap_lifetime_value(rhs)
+		if value.kind == .ident {
+			sources[i] = c.trace.path.origins[lifetime_binding(value)] or { lifetime_unknown_origin }
+		}
+	}
+	return sources
+}
+
 // trace_assign runs before the facts take the new state of an assigned binding.
-fn (mut c LifetimeChecker) trace_assign(stmt &MemFlatNode, lhs &MemFlatNode, rhs &MemFlatNode, key uint, state u16, facts map[uint]u16) {
+fn (mut c LifetimeChecker) trace_assign(stmt &MemFlatNode, lhs &MemFlatNode, rhs &MemFlatNode, key uint, state u16, facts map[uint]u16, source u32) {
 	if isnil(c.trace) || key == 0 {
 		return
 	}
-	value := unwrap_par_expr(rhs)
+	value := unwrap_lifetime_value(rhs)
 	mut origin := lifetime_unknown_origin
 	if stmt.op == .decl_assign || stmt.op == .assign {
 		if value.kind == .ident {
-			// Moving an owned string keeps the place where it was copied.
-			source := lifetime_binding(value)
-			if stmt.lefts.len == 1 && facts[source] & lifetime_owned_string != 0 {
-				origin = c.trace.path.origins[source] or { lifetime_unknown_origin }
-			}
+			// Moving a value keeps the place where it was copied.
+			origin = source
 		} else if c.is_own_copy(value, state, facts) {
 			origin = c.trace.leaf(.origin, lhs)
 		}
@@ -273,16 +306,57 @@ fn (mut c LifetimeChecker) trace_assign(stmt &MemFlatNode, lhs &MemFlatNode, rhs
 	}
 }
 
+// is_own_copy accepts only expressions known to give the value its own backing. It
+// is stricter than has_owned_string, which also trusts unresolved method names, and
+// it ignores whether the elements of a copied array stay shared.
 fn (c &LifetimeChecker) is_own_copy(value &MemFlatNode, state u16, facts map[uint]u16) bool {
-	if c.has_owned_string(value, facts) {
-		return true
+	match value.kind {
+		.string_inter_literal {
+			return true
+		}
+		.infix_expr {
+			return value.op == .plus && c.tree.memory_expr_type(value, 12).idx() == 'string'
+		}
+		.index_expr {
+			return value.index.kind == .range_expr
+				&& c.tree.memory_expr_type(value.left, 12).idx() == 'string'
+		}
+		.call_expr {}
+		else {
+			return false
+		}
 	}
-	if value.kind != .call_expr {
+
+	if !value.is_method {
+		// Constructors that the policy declares to own their result.
+		return state & lifetime_slice == lifetime_owned
+	}
+	receiver := c.tree.memory_expr_type(value.left, 12)
+	if receiver.idx() != ''
+		&& memory_decl_return(c.tree.root.stmts, value, receiver.idx()).idx() != '' {
 		return false
 	}
-	return state & lifetime_slice == lifetime_owned || (value.is_method && value.args.len == 0
-		&& value.name in ['bytes', 'runes']
-		&& c.tree.memory_expr_type(value.left, 12).idx() == 'string')
+	is_string := receiver.idx() == 'string'
+	return match value.name {
+		'clone' {
+			is_string || facts[lifetime_binding(value.left)] & lifetime_slice != 0
+				|| c.tree.sym(receiver).kind in [.array, .map]
+		}
+		// Other receivers, such as bool.str(), may return a literal.
+		'str', 'to_lower', 'to_upper', 'replace', 'bytes', 'runes', 'split', 'split_into_lines',
+		'fields' {
+			is_string
+		}
+		'bytestr' {
+			receiver.idx() == '[]u8'
+		}
+		'keys' {
+			state & lifetime_slice == lifetime_owned
+		}
+		else {
+			false
+		}
+	}
 }
 
 // trace_free records the sites behind one visit of a free. Deferred frees are

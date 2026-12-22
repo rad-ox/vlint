@@ -274,6 +274,124 @@ fn pick(src string, mut out []string, upper bool) {
 ', ['10 owned-copy origin:5 origin:7 retained:9'])
 }
 
+fn test_push_free_trace_starts_each_function_on_a_reached_path() {
+	assert_push_free_steps('module demo
+fn earlier(flag bool) int { if flag { return 1 } else { return 2 } }
+fn collect(src string, mut a []string, mut b []string) {
+	item := src.clone()
+	if src.len > 1 {
+		a << item
+	} else {
+		b << item
+	}
+	unsafe { item.free() }
+}
+', ['10 owned-copy origin:4 retained:6 retained:8'])
+}
+
+fn test_push_free_trace_claims_no_copy_from_a_method_name() {
+	assert_push_free_steps('module demo
+struct Entry {
+	name string
+}
+fn (e Entry) str() string {
+	return e.name
+}
+fn (e Entry) clone() Entry {
+	return e
+}
+fn add_flag(src bool, mut out []string) {
+	item := src.str()
+	out << item
+	unsafe { item.free() }
+}
+fn add_entry(e Entry, mut out []string) {
+	item := e.str()
+	out << item
+	unsafe { item.free() }
+}
+fn add_same(e Entry, mut out []Entry) {
+	item := e.clone()
+	out << item
+	unsafe { item.free() }
+}
+fn add_number(src int, mut out []string) {
+	item := src.str()
+	out << item
+	unsafe { item.free() }
+}
+fn add_unresolved(mut out []string) {
+	item := lookup().to_lower()
+	out << item
+	unsafe { item.free() }
+}
+', ['14 unknown-origin retained:13', '19 unknown-origin retained:18', '24 unknown-origin retained:23',
+		'29 unknown-origin retained:28', '34 unknown-origin retained:33'])
+}
+
+fn test_push_free_trace_copies_the_value_even_when_elements_stay_shared() {
+	assert_push_free_steps('module demo
+fn nested(src []string, mut rows [][]string) {
+	item := src.clone()
+	rows << item
+	unsafe { item.free() }
+}
+fn numbers(src []int, mut rows [][]int) {
+	item := src.clone()
+	rows << item
+	unsafe { item.free() }
+}
+fn wrapped(src []string, mut rows [][]string) {
+	item := unsafe { src.clone() }
+	rows << item
+	unsafe { item.free() }
+}
+fn tail(src string, mut out []string) {
+	item := src[1..]
+	out << item
+	unsafe { item.free() }
+}
+', ['5 owned-copy origin:3 retained:4', '10 owned-copy origin:8 retained:9',
+		'15 owned-copy origin:13 retained:14', '20 owned-copy origin:18 retained:19'])
+}
+
+fn test_push_free_trace_carries_the_origin_across_moves() {
+	assert_push_free_steps('module demo
+fn grow(src string, mut out []string) {
+	mut x := src.clone()
+	x += src
+	a := x
+	out << a
+	unsafe { a.free() }
+}
+fn raw(src string, mut out [][]u8) {
+	x := src.bytes()
+	a := x
+	out << a
+	unsafe { a.free() }
+}
+fn paired(src string, mut out []string) {
+	x := src.clone()
+	y := src.clone()
+	a, b := x, y
+	out << a
+	out << b
+	unsafe { a.free() }
+	unsafe { b.free() }
+}
+fn swapped(mut x string, src string, mut out []string) {
+	mut y := src.clone()
+	x, y = y, x
+	out << x
+	out << y
+	unsafe { x.free() }
+	unsafe { y.free() }
+}
+', ['7 owned-copy origin:4 retained:6', '13 owned-copy origin:10 retained:12',
+		'21 owned-copy origin:16 retained:19', '22 owned-copy origin:17 retained:20',
+		'29 owned-copy origin:25 retained:27', '30 unknown-origin retained:28'])
+}
+
 fn push_free_module(part string) string {
 	return 'module demo\n' + part.all_before("\n'") + '\n'
 }
