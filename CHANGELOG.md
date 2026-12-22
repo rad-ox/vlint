@@ -2,6 +2,25 @@
 
 User-visible changes, newest release first.
 
+## 0.4.0 — 2026-12-22
+
+No new rules (91). Without the new flags, text, JSON, SARIF, and GitHub output, exit codes, and baseline files are unchanged.
+
+- Fix a panic on build files with CRLF line endings and a blank line when `build-fast-math-fp-conflict` or `build-prod-lto-perf` is enabled (both are in the `gc-none-v053` template). vlint exited with `1` and no report, which CI could mistake for lint findings.
+- Add `--trace`: findings carry a `reason` and related locations in text, JSON, SARIF (`relatedLocations`, and `codeFlows` for ordered steps), and GitHub output.
+  - `build-prod-assert-hazard` points to the build line that sets `-prod` and to the recipe that takes it from a variable.
+  - `mem-push-free-uaf` lists the copy, each store, and the free in source order, or reports `unknown-origin`.
+  - `ffi-tos-c-call-hazard` points to the statement that created the view.
+  - `trace_limits` names what the analysis could not resolve: make functions that mention `-prod`, and recipes that name a `.sh` or `.vsh` script.
+- Add `--compare-to <base_dir>`: lint two checkouts with the same binary and report only what the change introduces.
+  - New findings state their cause (`code`, `build`, or both). Findings caused by a build change are grouped on the build line, so they appear in a pull request diff.
+  - Effects of policy or suppression changes are reported as `policy` and do not fail the comparison. Existing, resolved, and hidden findings appear only in the counts.
+  - An unparseable tree on either side fails with the new error code `VL-E006` and exit `2`.
+- Corpus harness: add a manifest pinned to commit SHAs, `--runs <N>` with p50/p95 and peak RSS, and a list of the findings that changed between two binaries.
+- `make lsan` now runs every `vlint/engine/*lifetime_test.v`.
+
+Known limits: the `external-script` note is missing for a lone brace inside a make function in an inline recipe header, and for `.RECIPEPREFIX` reset before the first target. When a recipe line prints `-prod` before running `v -prod`, `--compare-to` can report the column of the printed text.
+
 ## 0.3.11 — 2026-12-21
 
 - Fix heap-use-after-free in `build_platform_rules_test.v` and `build_vlib_shadow_rules_test.v` where capturing closures passed to `drift_v.run_drift_case` were allocated after `scratch.push()`, causing `closure_live_set` entries to be freed with the local scratch arena (`mremap_chunk(): invalid pointer` on glibc/Ubuntu 24.04).

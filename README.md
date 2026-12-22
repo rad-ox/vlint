@@ -472,7 +472,7 @@ These targets do not require the DRIFT CLI:
 | `make install` | Install the release binary to `$PREFIX/bin` (`$HOME/.local/bin` by default). |
 | `make fmt` / `make vet` | Verify V formatting / require no vet diagnostics. |
 | `make test-unit` | Run standalone CLI, invariant, lifetime, rule, and bridge tests without DRIFT. |
-| `make test-ci` | Run `drift check` and the full 22-file V suite using DRIFT Free/Core (`drift show`). |
+| `make test-ci` | Run `drift check` and the full V suite using DRIFT Free/Core (`drift show`). |
 | `make lsan` | Run the lifetime test with leak, address, and undefined-behavior sanitizers. |
 | `make self-lint` | Lint this repository with its own policy. |
 | `make bridge-provenance` | Verify the vendored bridge checksums. |
