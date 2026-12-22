@@ -151,7 +151,12 @@ fn write_sarif_result(mut out strings.Builder, f config.Finding) {
 	write_json_str(mut out, if f.severity == .warn { 'warning' } else { 'error' })
 	out.write_string(',"message":{"text":')
 	write_sarif_message(mut out, f)
-	out.write_string('},"locations":[{')
+	out.write_u8(`}`)
+	if f.status != .unset {
+		out.write_string(',"baselineState":')
+		out.write_string(if f.status == .policy { '"unchanged"' } else { '"new"' })
+	}
+	out.write_string(',"locations":[{')
 	write_sarif_physical_location(mut out, f.file, f.line, f.col, f.effective_end_line(),
 		f.effective_end_col())
 	out.write_string('}]')
@@ -221,10 +226,14 @@ pub fn format_text(rep RunReport) string {
 		out.write_string(f.rule_id)
 		out.write_string('] ')
 		out.write_string(f.message)
+		write_text_status(mut out, f)
 		out.write_u8(`\n`)
 		write_text_related(mut out, f)
 	}
 	write_text_limits(mut out, rep.trace_limits)
+	if rep.compared {
+		write_text_counts(mut out, rep.compare)
+	}
 	return copy_builder(mut out)
 }
 
@@ -283,6 +292,11 @@ pub fn format_json(rep RunReport) string {
 		buf.write_decimal(i64(f.effective_end_col()))
 		if rep.traced {
 			write_json_finding_trace(mut buf, f)
+		} else if f.grouped {
+			write_json_related(mut buf, f.related)
+		}
+		if f.status != .unset {
+			write_json_status(mut buf, f)
 		}
 		buf.write_u8(`}`)
 	}
@@ -290,8 +304,108 @@ pub fn format_json(rep RunReport) string {
 	if rep.traced {
 		write_json_limits(mut buf, rep.trace_limits)
 	}
+	if rep.compared {
+		write_json_counts(mut buf, rep.compare)
+	}
 	buf.write_string(',"schema_version":1}')
 	return copy_builder(mut buf)
+}
+
+fn write_text_status(mut out strings.Builder, f config.Finding) {
+	match f.status {
+		.unset {}
+		.added {
+			out.write_string(' (new')
+			if f.cause_build && f.cause_code {
+				out.write_string(': build, code')
+			} else if f.cause_build {
+				out.write_string(': build')
+			} else if f.cause_code {
+				out.write_string(': code')
+			}
+			out.write_u8(`)`)
+		}
+		.policy {
+			out.write_string(' (policy)')
+		}
+		.uncertain {
+			out.write_string(' (uncertain)')
+		}
+	}
+}
+
+fn write_json_status(mut buf strings.Builder, f config.Finding) {
+	buf.write_string(',"status":')
+	write_json_str(mut buf, f.status.str())
+	if f.status != .added {
+		return
+	}
+	buf.write_string(',"causes":[')
+	if f.cause_build {
+		buf.write_string('"build"')
+	}
+	if f.cause_code {
+		buf.write_string(if f.cause_build { ',"code"' } else { '"code"' })
+	}
+	buf.write_u8(`]`)
+}
+
+// write_json_related writes the related member of a build group in an untraced report.
+fn write_json_related(mut buf strings.Builder, related []config.RelatedLocation) {
+	buf.write_string(',"related":[')
+	for i, loc in related {
+		if i > 0 {
+			buf.write_u8(`,`)
+		}
+		buf.write_string('{"role":')
+		write_json_str(mut buf, loc.role)
+		buf.write_string(',"file":')
+		write_json_str(mut buf, loc.file)
+		buf.write_string(',"line":')
+		buf.write_decimal(i64(loc.line))
+		buf.write_string(',"col":')
+		buf.write_decimal(i64(loc.col))
+		buf.write_string(',"end_line":')
+		buf.write_decimal(i64(loc.end_line))
+		buf.write_string(',"end_col":')
+		buf.write_decimal(i64(loc.end_col))
+		buf.write_string(',"message":')
+		write_json_str(mut buf, loc.message)
+		buf.write_u8(`}`)
+	}
+	buf.write_u8(`]`)
+}
+
+fn write_text_counts(mut out strings.Builder, counts CompareCounts) {
+	out.write_string('compare: ')
+	out.write_decimal(i64(counts.added))
+	out.write_string(' new, ')
+	out.write_decimal(i64(counts.policy))
+	out.write_string(' policy, ')
+	out.write_decimal(i64(counts.uncertain))
+	out.write_string(' uncertain, ')
+	out.write_decimal(i64(counts.existing))
+	out.write_string(' existing, ')
+	out.write_decimal(i64(counts.resolved))
+	out.write_string(' resolved, ')
+	out.write_decimal(i64(counts.hidden))
+	out.write_string(' hidden\n')
+}
+
+fn write_json_counts(mut buf strings.Builder, counts CompareCounts) {
+	buf.write_string(',"compare":{"new":')
+	buf.write_decimal(i64(counts.added))
+	buf.write_string(',"policy":')
+	buf.write_decimal(i64(counts.policy))
+	buf.write_string(',"uncertain":')
+	buf.write_decimal(i64(counts.uncertain))
+	buf.write_string(',"existing":')
+	buf.write_decimal(i64(counts.existing))
+	buf.write_string(',"resolved":')
+	buf.write_decimal(i64(counts.resolved))
+	buf.write_string(',"hidden":')
+	buf.write_decimal(i64(counts.hidden))
+	buf.write_u8(`}`)
 }
 
 fn severity_rank(s config.Severity) int {

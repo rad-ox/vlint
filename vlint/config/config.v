@@ -262,6 +262,24 @@ pub:
 	message string
 }
 
+// CompareStatus says how a directory comparison saw a finding; ordinary lint leaves it unset.
+pub enum CompareStatus {
+	unset
+	added
+	policy
+	uncertain
+}
+
+// str returns the report spelling of the status.
+pub fn (s CompareStatus) str() string {
+	return match s {
+		.unset { '' }
+		.added { 'new' }
+		.policy { 'policy' }
+		.uncertain { 'uncertain' }
+	}
+}
+
 pub struct Finding {
 pub:
 	file            string
@@ -276,6 +294,10 @@ pub:
 	reason          string
 	related         []RelatedLocation
 	related_ordered bool // Formatters treat related as an ordered sequence of steps.
+	status          CompareStatus
+	cause_build     bool // A new finding disappears with the base build files.
+	cause_code      bool // A new finding is absent from the base code.
+	grouped         bool // One build line standing for the related affected locations.
 }
 
 // clone_related returns an independent copy that owns the array and every string.

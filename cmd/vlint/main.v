@@ -46,6 +46,7 @@ mut:
 	check_suppressions bool
 	fail_on_warn       bool
 	trace              bool
+	compare_to         string
 	template           string
 	out                string
 }
@@ -70,6 +71,7 @@ Options (values accept --flag=value or --flag value):
   --check-suppressions    Report stale inline suppressions
   --fail-on-warn          Exit 1 if any residual warnings remain
   --trace                 Explain findings (not with --summary or baseline maintenance)
+  --compare-to <base_dir>  Lint base_dir too and report what root_dir introduces
   --baseline <path>        Override the lint baseline
   --write-baseline <path>  Atomically record current findings
   --check-baseline <path>  Report stale baseline entries without writing
@@ -110,7 +112,8 @@ fn parse_cli(args []string) !CliArgs {
 		eq := arg.index_u8(`=`)
 		name := if eq >= 0 { unsafe { arg.substr_unsafe(0, eq) } } else { arg }
 		if name in ['--config', '--format', '--files', '--files-from', '--baseline', '--write-baseline',
-			'--check-baseline', '--prune-baseline', '--jobs', '--template', '--out', '--explain']! {
+			'--check-baseline', '--prune-baseline', '--jobs', '--template', '--out', '--explain',
+			'--compare-to']! {
 			mut value := ''
 			if eq >= 0 {
 				value = unsafe { arg.substr_unsafe(eq + 1, arg.len) }
@@ -198,6 +201,7 @@ fn (mut cli CliArgs) set_value(name string, value string) ! {
 		'--prune-baseline' { cli.prune_baseline = value }
 		'--jobs' { cli.max_jobs = parse_jobs(value)! }
 		'--template' { cli.template = value }
+		'--compare-to' { cli.compare_to = value }
 		'--out' { cli.out = value }
 		'--explain' {
 			cli.set_command(.explain)!
@@ -260,9 +264,14 @@ fn (cli CliArgs) validate() ! {
 	if baseline_modes != 0 && (cli.files.len > 0 || cli.manifest != '') {
 		return error('VL-E003: --files and --files-from cannot be combined with baseline maintenance')
 	}
+	if cli.compare_to != '' && (cli.files.len > 0 || cli.manifest != '' || cli.summary
+		|| cli.baseline != '' || baseline_modes != 0 || cli.check_suppressions) {
+		return error('VL-E003: --compare-to cannot be combined with --files, --files-from, --summary, --baseline, baseline maintenance, or --check-suppressions')
+	}
 	if cli.command !in [.lint, .help] && (baseline_modes != 0 || cli.baseline != ''
 		|| cli.files.len > 0 || cli.manifest != '' || cli.summary || cli.format != 'text'
-		|| cli.max_jobs != 0 || cli.check_suppressions || cli.fail_on_warn || cli.trace) {
+		|| cli.max_jobs != 0 || cli.check_suppressions || cli.fail_on_warn || cli.trace
+		|| cli.compare_to != '') {
 		return error('VL-E003: lint options cannot be combined with this command')
 	}
 	if cli.cfg != '' && cli.command !in [.lint, .help, .check_config, .explain_path] {
@@ -495,7 +504,10 @@ fn run_lint(cli CliArgs, root string, cfg string) int {
 		println('pruned ${cli.prune_baseline}: kept ${kept}, removed ${removed}')
 		return 0
 	}
-	rep := if cli.check_baseline != '' {
+	rep := if cli.compare_to != '' {
+		// Without --config each side reads its own vlint.toml.
+		engine.run_compare(cli.compare_to, root, cli.cfg, opts)
+	} else if cli.check_baseline != '' {
 		engine.check_baseline_on_dir(root, cfg, cli.check_baseline, opts)
 	} else if cli.files.len > 0 || cli.manifest != '' {
 		targets := cli.target_files() or { return cli_error(err) }

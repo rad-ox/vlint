@@ -1,0 +1,648 @@
+module engine
+
+// Every contract case runs on two real directories below .build/ and observes the
+// real formatter output. The V sources repeat the ones in scenarios_test.v and
+// golden_test.v, which V does not compile into this file.
+import arena
+import drift_v
+import os
+import strings
+import v.pref
+import x.json2
+import vlint.config
+
+const cmp_loop_source = 'module demo\nfn work(xs []string) int {\n\tmut n := 0\n\tfor s in xs {\n\t\tn += s.split(",").len\n\t}\n\treturn n\n}\n'
+
+const cmp_again_source = 'fn again(xs []string) int {\n\tmut n := 0\n\tfor s in xs {\n\t\tn += s.split(",").len\n\t}\n\treturn n\n}\n'
+
+const cmp_assert_source = 'module demo\nfn check(n int) {\n\tassert n > 0\n}\n'
+
+const cmp_two_asserts_source = 'module demo\nfn first(n int) {\n\tassert n > 0\n}\n\nfn second(n int) {\n\tassert n > 0\n}\n'
+
+const cmp_flag_source = 'module demo\n#flag -O2\n'
+
+const cmp_dev_makefile = 'release:\n\tv -o app .\n'
+
+const cmp_prod_makefile = 'release:\n\tv -prod -o app .\n'
+
+fn cmp_clean_loop_source() string {
+	return cmp_loop_source.replace('n += s.split(",").len', 'n += s.len')
+}
+
+fn cmp_allowed_loop_source() string {
+	return cmp_loop_source.replace('\t\tn +=',
+		'\t\t// vlint:allow(mem-loop-alloc): cold path\n\t\tn +=')
+}
+
+// cmp_policy returns a vlint.toml enabling the given `rule=severity` entries.
+fn cmp_policy(rules ...string) string {
+	mut text := strings.new_builder(256)
+	defer { unsafe { text.free() } }
+	text.write_string('version = 2\n[profile]\ngc_none = true\n[paths]\ninclude = ["**/*.v"]\nbuild_files = ["Makefile"]\n')
+	for section in ['build', 'ffi', 'mem'] {
+		mut titled := false
+		for rule in rules {
+			if rule.all_before('-') != section {
+				continue
+			}
+			if !titled {
+				text.writeln(if section == 'mem' {
+					'[rules.memory]'
+				} else {
+					'[rules.' + section + ']'
+				})
+				titled = true
+			}
+			text.write_string(rule.all_before('='))
+			text.write_string(' = "')
+			text.write_string(rule.all_after('='))
+			text.writeln('"')
+		}
+	}
+	return text.str()
+}
+
+struct CmpFixture {
+mut:
+	base    map[string]string
+	head    map[string]string
+	no_base bool
+}
+
+// cmp_pair builds two sides that share one policy.
+fn cmp_pair(rule string, base map[string]string, head map[string]string) CmpFixture {
+	policy := cmp_policy(rule)
+	mut fixture := CmpFixture{
+		base: base.clone()
+		head: head.clone()
+	}
+	if 'vlint.toml' !in base {
+		fixture.base['vlint.toml'] = policy
+	}
+	if 'vlint.toml' !in head {
+		fixture.head['vlint.toml'] = policy
+	}
+	return fixture
+}
+
+// cmp_fixture returns the trees behind one contract source name.
+fn cmp_fixture(source string) !CmpFixture {
+	prod_rule := 'build-prod-assert-hazard=warn'
+	loop_rule := 'mem-loop-alloc=error'
+	loop_off := 'mem-loop-alloc=off'
+	loop := {
+		'work.v': cmp_loop_source
+	}
+	clean := {
+		'work.v': cmp_clean_loop_source()
+	}
+	return match source {
+		'makefile-gains-prod-with-two-asserts' {
+			cmp_pair(prod_rule, {
+				'src/order.v': cmp_two_asserts_source
+				'Makefile':    cmp_dev_makefile
+			}, {
+				'src/order.v': cmp_two_asserts_source
+				'Makefile':    cmp_prod_makefile
+			})
+		}
+		'assert-and-prod-added-together' {
+			cmp_pair(prod_rule, {
+				'check.v':  'module demo\nfn check(n int) {\n\t_ := n\n}\n'
+				'Makefile': cmp_dev_makefile
+			}, {
+				'check.v':  cmp_assert_source
+				'Makefile': cmp_prod_makefile
+			})
+		}
+		'loop-alloc-added' {
+			cmp_pair(loop_rule, clean, loop)
+		}
+		'finding-moved-down' {
+			cmp_pair(loop_rule, loop, {
+				'work.v': cmp_loop_source.replace('module demo\n',
+					'module demo\n\n// work counts fields.\n\n')
+			})
+		}
+		'file-renamed' {
+			cmp_pair(loop_rule, {
+				'old/work.v': cmp_loop_source
+			}, {
+				'new/work.v': cmp_loop_source
+			})
+		}
+		'duplicate-line-in-second-function' {
+			cmp_pair(loop_rule, loop, {
+				'work.v': cmp_loop_source + cmp_again_source
+			})
+		}
+		'flag-directive-in-different-file' {
+			cmp_pair('ffi-c-flag-hazard=error', {
+				'flag.v': cmp_flag_source
+			}, {
+				'link.v': cmp_flag_source
+			})
+		}
+		'rule-enabled-on-unchanged-code' {
+			cmp_pair(loop_rule, {
+				'work.v':     cmp_loop_source
+				'vlint.toml': cmp_policy(loop_off)
+			}, loop)
+		}
+		'rule-enabled-and-violation-added' {
+			cmp_pair(loop_rule, {
+				'work.v':     cmp_clean_loop_source()
+				'vlint.toml': cmp_policy(loop_off)
+			}, loop)
+		}
+		'inline-allow-removed' {
+			cmp_pair(loop_rule, {
+				'work.v': cmp_allowed_loop_source()
+			}, loop)
+		}
+		'inline-allow-added' {
+			cmp_pair(loop_rule, loop, {
+				'work.v': cmp_allowed_loop_source()
+			})
+		}
+		'rule-turned-off' {
+			cmp_pair(loop_rule, loop, {
+				'work.v':     cmp_loop_source
+				'vlint.toml': cmp_policy(loop_off)
+			})
+		}
+		'finding-fixed' {
+			cmp_pair(loop_rule, loop, clean)
+		}
+		'base-does-not-parse' {
+			cmp_pair(loop_rule, {
+				'work.v': cmp_loop_source + 'fn broken( {\n'
+			}, loop)
+		}
+		'head-does-not-parse' {
+			cmp_pair(loop_rule, loop, {
+				'work.v': cmp_loop_source + 'fn broken( {\n'
+			})
+		}
+		'base-directory-missing' {
+			CmpFixture{
+				...cmp_pair(loop_rule, loop, loop)
+				no_base: true
+			}
+		}
+		else {
+			error('unknown fixture source ${source}')
+		}
+	}
+}
+
+fn cmp_write_tree(dir string, files map[string]string) ! {
+	for path, content in files {
+		full := os.join_path(dir, path)
+		os.mkdir_all(os.dir(full))!
+		os.write_file(full, content)!
+	}
+}
+
+// cmp_trees writes both sides below .build/ and returns their parent directory.
+fn cmp_trees(name string, fixture CmpFixture) !string {
+	root := os.join_path(os.getwd(), '.build', 'vlint-compare-${os.getpid()}', name)
+	if os.exists(root) {
+		os.rmdir_all(root)!
+	}
+	cmp_write_tree(os.join_path(root, 'head'), fixture.head)!
+	if !fixture.no_base {
+		cmp_write_tree(os.join_path(root, 'base'), fixture.base)!
+	}
+	return root
+}
+
+fn cmp_run(root string, opts RunOptions) RunReport {
+	return run_compare(os.join_path(root, 'base'), os.join_path(root, 'head'), '', opts)
+}
+
+fn observe_compare_case(mut ctx drift_v.DriftContext, case_id string) ! {
+	operation := ctx.when_str(case_id, 'operation')!
+	source := ctx.when_str(case_id, 'source')!
+	format := ctx.when_str(case_id, 'format')!
+	assert operation == 'lint-compare'
+	assert format in ['json', 'sarif']
+	root := cmp_trees(case_id, cmp_fixture(source)!)!
+	defer { os.rmdir_all(root) or {} }
+	rep := cmp_run(root, RunOptions{})
+	mut payload := if format == 'sarif' { format_sarif(rep) } else { format_json(rep) }
+	failed := rep.error_code != ''
+	if failed {
+		// A failed comparison declares writes = []: it must carry no comparison section.
+		assert !payload.contains('"compare":')
+		assert rep.findings.len == 0
+		payload = payload[..payload.len - 1] + ',"_frame":{"LINT_REPORT#compare":{"writes":0}}}'
+	}
+	ctx.check_projection(case_id, payload)!
+	if ctx.in_mutation {
+		return
+	}
+	// DRIFT observations reserve "$" keys, so the SARIF schema key is escaped.
+	observed := json2.decode[json2.Any](payload.replace(r'"$schema":', r'"$$schema":'))!
+	if failed {
+		ctx.record_observation_with_writes(case_id, observed, []string{})
+	} else {
+		ctx.record_observation(case_id, observed)
+	}
+}
+
+fn run_compare_case(case_id string, test_name string) {
+	// V registers closures in a process-wide map, so create this one outside the arena.
+	body := fn [case_id] (mut ctx drift_v.DriftContext) ! {
+		observe_compare_case(mut ctx, case_id)!
+	}
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	res := drift_v.run_drift_case(drift_v.RunOptions{
+		contract: 'vlint-engine-compare'
+		test:     'vlint.engine.compare_test#${test_name}'
+		cases:    [case_id]
+		level:    'unit'
+	}, body) or { panic(err) }
+	assert res == 'passed'
+}
+
+fn test_compare_build_change_yields_one_result_on_the_build_line() {
+	run_compare_case('build-change-yields-one-result-on-the-build-line',
+		'test_compare_build_change_yields_one_result_on_the_build_line')
+}
+
+fn test_compare_build_change_sarif_anchors_on_the_build_line() {
+	run_compare_case('build-change-sarif-anchors-on-the-build-line',
+		'test_compare_build_change_sarif_anchors_on_the_build_line')
+}
+
+fn test_compare_assert_and_prod_added_together_name_both_causes() {
+	run_compare_case('assert-and-prod-added-together-name-both-causes',
+		'test_compare_assert_and_prod_added_together_name_both_causes')
+}
+
+fn test_compare_new_error_in_code_exits_one() {
+	run_compare_case('new-error-in-code-exits-one', 'test_compare_new_error_in_code_exits_one')
+}
+
+fn test_compare_moved_line_is_existing() {
+	run_compare_case('moved-line-is-existing', 'test_compare_moved_line_is_existing')
+}
+
+fn test_compare_renamed_file_is_existing() {
+	run_compare_case('renamed-file-is-existing', 'test_compare_renamed_file_is_existing')
+}
+
+fn test_compare_same_line_in_another_function_is_new() {
+	run_compare_case('same-line-in-another-function-is-new',
+		'test_compare_same_line_in_another_function_is_new')
+}
+
+fn test_compare_module_level_match_in_another_file_is_uncertain() {
+	run_compare_case('module-level-match-in-another-file-is-uncertain',
+		'test_compare_module_level_match_in_another_file_is_uncertain')
+}
+
+fn test_compare_enabled_rule_on_old_code_is_policy() {
+	run_compare_case('enabled-rule-on-old-code-is-policy',
+		'test_compare_enabled_rule_on_old_code_is_policy')
+}
+
+fn test_compare_enabled_rule_on_new_code_is_new() {
+	run_compare_case('enabled-rule-on-new-code-is-new',
+		'test_compare_enabled_rule_on_new_code_is_new')
+}
+
+fn test_compare_removed_suppression_is_policy() {
+	run_compare_case('removed-suppression-is-policy', 'test_compare_removed_suppression_is_policy')
+}
+
+fn test_compare_added_suppression_is_hidden_not_resolved() {
+	run_compare_case('added-suppression-is-hidden-not-resolved',
+		'test_compare_added_suppression_is_hidden_not_resolved')
+}
+
+fn test_compare_disabled_rule_is_hidden_not_resolved() {
+	run_compare_case('disabled-rule-is-hidden-not-resolved',
+		'test_compare_disabled_rule_is_hidden_not_resolved')
+}
+
+fn test_compare_fixed_finding_is_resolved() {
+	run_compare_case('fixed-finding-is-resolved', 'test_compare_fixed_finding_is_resolved')
+}
+
+fn test_compare_parse_error_in_base_fails_closed() {
+	run_compare_case('parse-error-in-base-fails-closed',
+		'test_compare_parse_error_in_base_fails_closed')
+}
+
+fn test_compare_parse_error_in_head_fails_closed() {
+	run_compare_case('parse-error-in-head-fails-closed',
+		'test_compare_parse_error_in_head_fails_closed')
+}
+
+fn test_compare_missing_base_directory_fails_closed() {
+	run_compare_case('missing-base-directory-fails-closed',
+		'test_compare_missing_base_directory_fails_closed')
+}
+
+// cmp_report writes the trees and compares them; the caller holds an arena.
+fn cmp_report(name string, fixture CmpFixture, opts RunOptions) RunReport {
+	root := cmp_trees(name, fixture) or { panic(err) }
+	defer { os.rmdir_all(root) or {} }
+	return cmp_run(root, opts)
+}
+
+fn cmp_counts(rep RunReport) []int {
+	c := rep.compare
+	return [c.added, c.policy, c.uncertain, c.existing, c.resolved, c.hidden]
+}
+
+fn test_compare_second_identical_line_in_one_function_is_one_new() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	twice := cmp_loop_source.replace('\t\tn += s.split(",").len\n',
+		'\t\tn += s.split(",").len\n\t\tn += s.split(",").len\n')
+	rep := cmp_report('identical-lines', cmp_pair('mem-loop-alloc=error', {
+		'work.v': cmp_loop_source
+	}, {
+		'work.v': twice
+	}), RunOptions{})
+	assert cmp_counts(rep) == [1, 0, 0, 1, 0, 0], format_text(rep)
+	assert rep.exit_code == 1
+	assert rep.findings.len == 1
+	assert rep.findings[0].cause_code
+	assert !rep.findings[0].cause_build
+}
+
+// A suppressed occurrence must not absorb a new active one with the same key.
+fn test_compare_new_line_beside_a_suppressed_one_is_new() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	allowed := cmp_allowed_loop_source()
+	head := allowed.replace('\tfor s in xs {\n',
+		'\tfor s in xs {\n\t\tn += s.split(",").len\n\t\tn += 0\n')
+	rep := cmp_report('suppressed-twin', cmp_pair('mem-loop-alloc=error', {
+		'work.v': allowed
+	}, {
+		'work.v': head
+	}), RunOptions{})
+	assert cmp_counts(rep) == [1, 0, 0, 0, 0, 0], format_text(rep)
+	assert rep.findings[0].line == 5
+	assert rep.suppressed_count == 1
+}
+
+fn test_compare_baseline_of_each_side_silences_its_findings() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	policy := cmp_policy('mem-loop-alloc=error') + '[baseline]\npath = "baseline.jsonl"\n'
+	row := '{"file":"work.v","rule_id":"mem-loop-alloc","fingerprint":"' +
+		config.make_fingerprint('work.v', 'mem-loop-alloc', 'n += s.split(",").len') + '"}\n'
+	recorded := {
+		'work.v':         cmp_loop_source
+		'vlint.toml':     policy
+		'baseline.jsonl': row
+	}
+	plain := {
+		'work.v':     cmp_loop_source
+		'vlint.toml': policy
+	}
+	added := cmp_report('baseline-removed', cmp_pair('mem-loop-alloc=error', recorded, plain),
+		RunOptions{})
+	assert cmp_counts(added) == [0, 1, 0, 0, 0, 0], format_text(added)
+	assert added.exit_code == 0
+	recorded_now := cmp_report('baseline-added', cmp_pair('mem-loop-alloc=error', plain,
+		recorded), RunOptions{})
+	assert cmp_counts(recorded_now) == [0, 0, 0, 0, 0, 1], format_text(recorded_now)
+	assert recorded_now.baseline_suppressed_count == 1
+}
+
+// The rule is enabled and the build gains -prod in one change: the code is old.
+fn test_compare_rule_and_build_changed_together_name_only_the_build() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	rep := cmp_report('rule-and-build', cmp_pair('build-prod-assert-hazard=error', {
+		'check.v':    cmp_assert_source
+		'Makefile':   cmp_dev_makefile
+		'vlint.toml': cmp_policy('build-prod-assert-hazard=off')
+	}, {
+		'check.v':  cmp_assert_source
+		'Makefile': cmp_prod_makefile
+	}), RunOptions{})
+	assert cmp_counts(rep) == [1, 0, 0, 0, 0, 0], format_text(rep)
+	assert rep.exit_code == 1
+	assert rep.findings[0].cause_build
+	assert !rep.findings[0].cause_code
+}
+
+fn test_compare_groups_by_build_line_and_lists_the_recipe() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	fixture := cmp_pair('build-prod-assert-hazard=warn', {
+		'order.v':  cmp_two_asserts_source
+		'Makefile': cmp_dev_makefile
+	}, {
+		'order.v':  cmp_two_asserts_source
+		'Makefile': 'FLAGS = -prod\nrelease:\n\tv $(FLAGS) -o app .\nbench:\n\tv -prod -o bench .\n'
+	})
+	plain := cmp_report('two-build-lines', fixture, RunOptions{})
+	assert cmp_counts(plain) == [2, 0, 0, 0, 0, 0], format_text(plain)
+	assert plain.findings.map(it.line) == [1, 5]
+	for f in plain.findings {
+		assert f.related.map(it.role) == ['affected', 'affected', 'recipe']
+		assert f.related[2].line == 3
+		assert f.reason == 'build-file'
+	}
+	assert format_json(plain).contains('"related":[{"role":"affected","file":"order.v","line":3,')
+	assert !format_json(plain).contains('"reason"')
+	assert format_text(plain).ends_with('\ncompare: 2 new, 0 policy, 0 uncertain, 0 existing, 0 resolved, 0 hidden\n')
+
+	traced := cmp_report('two-build-lines', fixture, RunOptions{
+		trace:        true
+		fail_on_warn: true
+	})
+	assert cmp_counts(traced) == cmp_counts(plain)
+	assert traced.exit_code == 1
+	assert format_json(traced).contains('"reason":"build-file","related":[')
+}
+
+fn test_compare_output_without_trace_has_no_trace_of_other_findings() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	// The rule is enabled on old code that already builds with -prod: a traced
+	// finding that is not grouped.
+	fixture := cmp_pair('build-prod-assert-hazard=warn', {
+		'check.v':    cmp_assert_source
+		'Makefile':   cmp_prod_makefile
+		'vlint.toml': cmp_policy('build-prod-assert-hazard=off')
+	}, {
+		'check.v':  cmp_assert_source
+		'Makefile': cmp_prod_makefile
+	})
+	plain := cmp_report('policy-trace', fixture, RunOptions{})
+	assert cmp_counts(plain) == [0, 1, 0, 0, 0, 0], format_text(plain)
+	assert !format_json(plain).contains('related')
+	assert !format_text(plain).contains('Makefile')
+	assert format_sarif(plain).contains('"baselineState":"unchanged"')
+	traced := cmp_report('policy-trace', fixture, RunOptions{
+		trace: true
+	})
+	assert cmp_counts(traced) == cmp_counts(plain)
+	assert traced.findings[0].related.len == 1
+}
+
+fn test_compare_shared_config_replaces_both_side_policies() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	root := cmp_trees('shared-config', cmp_fixture('rule-enabled-on-unchanged-code') or {
+		panic(err)
+	}) or { panic(err) }
+	defer { os.rmdir_all(root) or {} }
+	rep := run_compare(os.join_path(root, 'base'), os.join_path(root, 'head'), os.join_path(root,
+		'head', 'vlint.toml'), RunOptions{})
+	assert cmp_counts(rep) == [0, 0, 0, 1, 0, 0], format_text(rep)
+	missing := run_compare(os.join_path(root, 'base'), os.join_path(root, 'head'), os.join_path(root,
+		'none.toml'), RunOptions{})
+	assert missing.exit_code == 2
+	assert missing.error_code == 'VL-E001'
+}
+
+fn test_compare_parse_failure_names_side_file_and_line() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	for side in ['base', 'head'] {
+		// vlint:allow(mem-loop-alloc): two sides, released with the test arena
+		rep := cmp_report('parse-message', cmp_fixture('${side}-does-not-parse') or { panic(err) },
+			RunOptions{})
+		// vlint:allow(mem-loop-alloc): two sides, released with the test arena
+		assert rep.error_message.starts_with('VL-E006: cannot compare, the ${side} side has a parse or directive error at work.v:9: ')
+		assert rep.findings.len == 0
+	}
+}
+
+fn test_compare_output_is_identical_with_one_and_four_jobs() {
+	// make test targets export VJOBS=1, which would silently keep both runs on one worker.
+	previous_jobs := os.getenv('VJOBS')
+	// vlint:allow(build-test-global-hazard): runtime.nr_jobs reads only the process environment
+	os.setenv('VJOBS', '4', true)
+	// vlint:allow(build-test-global-hazard): restores the caller's VJOBS value
+	defer { os.setenv('VJOBS', previous_jobs, true) }
+
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	mut base := map[string]string{}
+	mut head := map[string]string{}
+	for dir in ['alpha', 'beta', 'delta', 'gamma'] {
+		base[os.join_path(dir, 'a.v')] = cmp_loop_source
+		base[os.join_path(dir, 'b.v')] = cmp_two_asserts_source
+		base[os.join_path(dir, 'c.v')] = cmp_allowed_loop_source()
+		base[os.join_path(dir, 'moved.v')] = cmp_flag_source + cmp_loop_source.all_after('module demo\n')
+		head[os.join_path(dir, 'a.v')] = cmp_loop_source + cmp_again_source
+		head[os.join_path(dir, 'b.v')] = cmp_two_asserts_source
+		head[os.join_path(dir, 'c.v')] = cmp_loop_source
+		head[os.join_path(dir, 'renamed.v')] = cmp_flag_source + cmp_loop_source.all_after('module demo\n')
+	}
+	base['Makefile'] = cmp_dev_makefile
+	head['Makefile'] = cmp_prod_makefile
+	rules := cmp_policy('mem-loop-alloc=error', 'ffi-c-flag-hazard=warn',
+		'build-prod-assert-hazard=warn')
+	base['vlint.toml'] = rules
+	head['vlint.toml'] = rules
+	mut paths := head.keys().filter(it.ends_with('.v'))
+	paths.sort()
+	mut shards, _ := lint_shards(paths, head, false, 4)
+	assert shards.len == 4
+	for mut shard in shards {
+		shard.free()
+	}
+	fixture := CmpFixture{
+		base: base
+		head: head
+	}
+	serial := cmp_report('jobs', fixture, RunOptions{
+		max_jobs: 1
+	})
+	parallel := cmp_report('jobs', fixture, RunOptions{
+		max_jobs: 4
+	})
+	assert serial.compare.added > 0 && serial.compare.existing > 0 && serial.compare.uncertain > 0
+		&& serial.compare.policy > 0, format_text(serial)
+	assert format_json(parallel) == format_json(serial)
+	assert format_text(parallel) == format_text(serial)
+	assert format_sarif(parallel) == format_sarif(serial)
+	assert format_github(parallel) == format_github(serial)
+}
+
+fn test_compare_function_spans_cover_methods_closures_and_comptime_branches() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	mut prefs := pref.new_preferences()
+	prefs.is_fmt = true
+	prefs.preserve_comptime_conditionals = true
+	source := 'module demo
+fn C.puts(s &char) i32
+
+struct Box {}
+
+fn (b Box) open(n int) int {
+	f := fn (x int) int {
+		return x
+	}
+	return f(n)
+}
+
+$if linux {
+	fn linux_only() {
+	}
+}
+
+const limit = 3
+'
+	spans := function_spans(prefs, '', 'spans.v', source)
+	assert spans.map('${it.name}:${it.first}-${it.last}') == ['Box.open:6-11', 'linux_only:14-15']
+}
+
+// The trace limit is a note about the head build, printed only when tracing.
+fn test_compare_prints_trace_limits_only_with_trace() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	fixture := cmp_pair('mem-loop-alloc=error', {
+		'work.v':   cmp_loop_source
+		'Makefile': 'build:\n\t./build.sh\n'
+	}, {
+		'work.v':   cmp_loop_source
+		'Makefile': 'build:\n\t./build.sh\n'
+	})
+	plain := cmp_report('limits', fixture, RunOptions{})
+	assert format_text(plain) == 'compare: 0 new, 0 policy, 0 uncertain, 1 existing, 0 resolved, 0 hidden\n'
+	assert !format_json(plain).contains('trace_limits')
+	traced := cmp_report('limits', fixture, RunOptions{
+		trace: true
+	})
+	assert format_text(traced).contains('trace-limit [external-script]')
+}
