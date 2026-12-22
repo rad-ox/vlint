@@ -111,3 +111,62 @@ fn test_trace_flag_parses_and_rejects_modes_without_findings() {
 		assert run_cli(bad_args) == 2
 	}
 }
+
+fn test_compare_to_rejects_conflicting_modes() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+
+	cli := parse_cli(['--compare-to', 'base', '--trace', '--fail-on-warn', '--format', 'sarif',
+		'--config=vlint.toml', '--jobs', '2', '.']) or { panic(err) }
+	assert cli.compare_to == 'base'
+	for bad_args in [['--compare-to', 'base', '--files', 'a.v'],
+		['--compare-to', 'base', '--files-from', 'list'], ['--compare-to', 'base', '--summary'],
+		['--compare-to', 'base', '--baseline', 'b.jsonl'],
+		['--compare-to', 'base', '--write-baseline', 'b.jsonl'],
+		['--compare-to', 'base', '--check-baseline', 'b.jsonl'],
+		['--compare-to', 'base', '--prune-baseline', 'b.jsonl'],
+		['--compare-to', 'base', '--check-suppressions'], ['check-config', '--compare-to', 'base'],
+		['--list-rules', '--compare-to', 'base'], ['--compare-to'], ['--compare-to=']] {
+		if _ := parse_cli(bad_args) {
+			assert false, bad_args.str()
+		} else {
+			assert err.msg().starts_with('VL-E003:'), bad_args.str()
+			unsafe { err.free() }
+		}
+		assert run_cli(bad_args) == 2
+	}
+}
+
+fn test_run_cli_compare_to_exit_codes() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+
+	root := os.join_path(os.getwd(), '.build', 'vlint-cli-compare-${os.getpid()}')
+	base := os.join_path(root, 'base')
+	head := os.join_path(root, 'head')
+	os.mkdir_all(base) or { panic(err) }
+	os.mkdir_all(head) or { panic(err) }
+	defer { os.rmdir_all(root) or { panic(err) } }
+	policy := 'version = 2\n[profile]\ngc_none = true\n[paths]\ninclude = ["**/*.v"]\n[rules.memory]\nmem-loop-alloc = "warn"\n'
+	clean := 'module demo\nfn ok(a int) int { return a }\n'
+	for dir in [base, head] {
+		os.write_file(os.join_path(dir, 'vlint.toml'), policy) or { panic(err) }
+		os.write_file(os.join_path(dir, 'work.v'), clean) or { panic(err) }
+	}
+	assert run_cli(['--compare-to', base, head]) == 0
+	os.write_file(os.join_path(head, 'work.v'),
+		'module demo\nfn work(xs []string) int {\n\tmut n := 0\n\tfor s in xs {\n\t\tn += s.split(",").len\n\t}\n\treturn n\n}\n') or {
+		panic(err)
+	}
+	for format in ['text', 'json', 'github', 'sarif']! {
+		assert run_cli(['--compare-to', base, '--format', format, head]) == 0
+		assert run_cli(['--compare-to', base, '--format', format, '--fail-on-warn', head]) == 1
+	}
+	assert run_cli(['--compare-to', os.join_path(root, 'none'), head]) == 2
+	os.write_file(os.join_path(base, 'work.v'), 'module demo\nfn broken( {\n') or { panic(err) }
+	assert run_cli(['--compare-to', base, head]) == 2
+}

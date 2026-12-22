@@ -117,6 +117,7 @@ The default root is the current directory. Value-taking flags accept both
 | `--check-suppressions` | Report applicable inline suppressions that no longer match a diagnostic. |
 | `--fail-on-warn` | Opt-in CLI switch: exit `1` when residual warnings remain after baseline and inline suppressions, without altering diagnostic severities in `text`, `json`, `github`, or `sarif` reports. |
 | `--trace` | Explain findings and list build recipes the analysis cannot resolve; see [tracing findings](#tracing-findings). Cannot be combined with `--summary` or baseline maintenance. |
+| `--compare-to <base_dir>` | Lint `base_dir` too and report only what `root_dir` introduces; see [comparing with a base](#comparing-with-a-base). Cannot be combined with `--files`, `--files-from`, `--summary`, `--baseline`, baseline maintenance, or `--check-suppressions`. |
 | `--baseline <file.jsonl>` | Override the policy's lint baseline. |
 | `--write-baseline <file.jsonl>` | Atomically record current findings, ignoring any existing baseline. Does not replace the file if any `VL000` diagnostic is present. |
 | `--check-baseline <file.jsonl>` | Report stale baseline entries in the selected output format without writing. Returns `1` for stale entries; check for new debt separately with ordinary lint. |
@@ -176,6 +177,38 @@ Makefile:4: trace-limit [external-script] the recipe names a script that is not 
   append them to the annotation message. Trace limits appear only in text and
   JSON.
 
+### Comparing with a base
+
+`vlint --compare-to <base_dir> [root_dir]` lints both directories with the same
+binary. Each side uses its own `vlint.toml` and baseline; `--config` applies one
+policy to both. The report holds only these findings, each with a `status`:
+
+| Status | Meaning |
+| --- | --- |
+| `new` | Introduced by the change. `causes` names `build` (absent with the base build files), `code` (absent from the base code), or both. |
+| `policy` | Already in the base code: the policy, an inline suppression, or the baseline now lets it through. |
+| `uncertain` | Outside any function and matched only by rule and line text to a file that exists on one side. |
+
+Findings are matched by file, rule, line text, and enclosing function, so moving
+a line does not make it new. The same rule, line text, and function also match
+between a removed file and an added one, such as a rename.
+
+- The counts also include `existing`, `resolved`, and `hidden` findings.
+  `hidden` means silenced or disabled by the change while the code remains. The
+  text report ends with these counts; JSON adds them as `compare`.
+- A change to a build file yields one result per build line and rule, placed on
+  that line, with the affected source locations as related locations. They
+  appear without `--trace`; other explanations still need it.
+- To bound that work, at most 8 batches of flag lines are tried per build file
+  and flag, and a finding whose flag line falls outside them is still reported as
+  `new` with cause `build`, at its own location and ungrouped.
+- SARIF sets `baselineState` to `new` for `new` and `uncertain` results and to
+  `unchanged` for `policy` results.
+- The exit code is `1` when a `new` or `uncertain` finding is an error, or also
+  a warning with `--fail-on-warn`; `2` on operational failure; otherwise `0`.
+- A parse or directive error (`VL000`) on either side stops the comparison with
+  `VL-E006`. A missing `base_dir` is `VL-E003`.
+
 ### Rule and policy inspection
 
 - `--list-rules` prints one bare rule ID per line. `--verbose` (`-v`) adds
@@ -201,7 +234,7 @@ Makefile:4: trace-limit [external-script] the recipe names a script that is not 
 | --- | --- |
 | `0` | Clean lint (or warn-only lint without `--fail-on-warn`), or successful inspection/maintenance. |
 | `1` | Error diagnostics, residual warnings under `--fail-on-warn`, stale baseline entries, or zero `check-config` matches. |
-| `2` | Operational or integrity failure: `VL-E001` policy unavailable, `VL-E002` unknown rule, `VL-E003` invalid arguments/policy/input, `VL-E004` unreadable lint input, or `VL-E005` baseline integrity or maintenance failure. |
+| `2` | Operational or integrity failure: `VL-E001` policy unavailable, `VL-E002` unknown rule, `VL-E003` invalid arguments/policy/input, `VL-E004` unreadable lint input, `VL-E005` baseline integrity or maintenance failure, or `VL-E006` a `VL000` diagnostic stopped a `--compare-to` run. |
 
 An ordinary V parse or invalid suppression diagnostic is `VL000`. Baseline
 maintenance refuses to trust a scan containing `VL000` and exits `2`.
@@ -348,6 +381,49 @@ jobs:
 The upload still runs when lint finds errors, without masking the lint step's
 failure. SARIF rule properties include `origin` for non-`code_invariant` rules
 and `upstream_issue` when a verified link is available.
+
+### Pull request comparison
+
+This job reports only what a pull request introduces. On `pull_request` events
+the checkout is the merge commit, so its first parent is the base. Keep the base
+worktree outside the linted directory, otherwise its files are linted as part of
+the head. The base needs its own `vlint.toml`; add `--config vlint.toml` to use
+the head policy for both sides.
+
+```yaml
+jobs:
+  lint-changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: git worktree add --detach "$RUNNER_TEMP/base" HEAD^1
+      - run: make toolchain && make build PROD=1
+      - id: lint
+        shell: bash
+        run: |
+          status=0
+          .build/vlint --compare-to "$RUNNER_TEMP/base" --format sarif . > vlint.sarif || status=$?
+          if [[ "$status" -le 1 ]]; then
+            echo 'upload=true' >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
+      - if: ${{ !cancelled() && steps.lint.outputs.upload == 'true' }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: vlint.sarif
+          category: vlint-compare
+```
+
+Comparison SARIF is for pull requests only. It omits existing findings, so it
+must not replace the full upload on the default branch: code scanning would
+treat the omitted alerts as fixed.
 
 ## Corpus benchmarking
 

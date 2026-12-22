@@ -23,6 +23,10 @@ pub:
 	baseline_suppressed_count int
 	traced                    bool                // JSON reports carry the trace members.
 	trace_limits              []config.TraceLimit // Build inputs the trace could not resolve.
+	compared                  bool                // Reports of run_compare carry statuses and counts.
+	compare                   CompareCounts
+mut:
+	silenced []config.Finding // Suppressed and baselined findings, kept for comparison.
 }
 
 pub struct RunOptions {
@@ -31,6 +35,8 @@ pub:
 	check_suppressions bool // Report motivated inline directives that match no finding.
 	fail_on_warn       bool // Exit 1 when residual warnings remain after baseline and suppressions.
 	trace              bool // Explain findings without changing which are reported.
+mut:
+	keep_silenced bool // Return suppressed and baselined findings to the comparison.
 }
 
 fn fail_report(code string, message string) RunReport {
@@ -121,6 +127,25 @@ fn policy_failure(err IError) RunReport {
 
 fn run_dir_policy(root string, pol config.Policy, baseline_override string, ignore_baseline bool, opts RunOptions) RunReport {
 	mut v_sources := map[string]string{}
+	if report := load_v_sources(root, pol, mut v_sources) {
+		return report
+	}
+	mut build_sources := map[string]string{}
+	if report := load_build_sources(root, pol, mut build_sources) {
+		return report
+	}
+
+	baseline_jsonl := if ignore_baseline {
+		''
+	} else {
+		load_baseline_text(root, pol, baseline_override)
+	}
+	return run_on_root_filtered(root, pol, v_sources, build_sources, baseline_jsonl, false,
+		map[string]bool{}, opts)
+}
+
+// load_v_sources reads every V file under root that the policy selects.
+fn load_v_sources(root string, pol config.Policy, mut v_sources map[string]string) ?RunReport {
 	mut rel_files := []string{cap: 64}
 	if report := collect_rel_files(root, '', pol, mut rel_files) {
 		return report
@@ -131,8 +156,11 @@ fn run_dir_policy(root string, pol config.Policy, baseline_override string, igno
 		txt := read_lint_input(full) or { return unreadable_os_input(full, err) }
 		v_sources[rel] = txt
 	}
+	return none
+}
 
-	mut build_sources := map[string]string{}
+// load_build_sources reads the policy build files that exist under root.
+fn load_build_sources(root string, pol config.Policy, mut build_sources map[string]string) ?RunReport {
 	for bf in pol.build_files {
 		full := os.join_path(root, bf)
 		exists := input_exists(full) or { return unreadable_os_input(full, err) }
@@ -141,14 +169,7 @@ fn run_dir_policy(root string, pol config.Policy, baseline_override string, igno
 			build_sources[bf] = txt
 		}
 	}
-
-	baseline_jsonl := if ignore_baseline {
-		''
-	} else {
-		load_baseline_text(root, pol, baseline_override)
-	}
-	return run_on_root_filtered(root, pol, v_sources, build_sources, baseline_jsonl, false,
-		map[string]bool{}, opts)
+	return none
 }
 
 // run_on_files lints selected target files using same-directory policy-eligible sibling context.
@@ -298,10 +319,16 @@ fn retain_report(scope &arena.Arena, report RunReport) RunReport {
 	for f in report.findings {
 		findings << retain_finding(scope, f)
 	}
+	mut silenced := []config.Finding{cap: report.silenced.len}
+	for f in report.silenced {
+		silenced << retain_finding(scope, f)
+	}
 	return RunReport{
 		...report
+		error_code:    retain_lint_string(scope, report.error_code)
 		error_message: retain_lint_string(scope, report.error_message)
 		findings:      findings
+		silenced:      silenced
 		trace_limits:  retain_trace_limits(report.trace_limits)
 	}
 }
@@ -371,7 +398,7 @@ fn run_lint_batch(root string, pol config.Policy, v_sources map[string]string, b
 	}
 
 	report := finalize_findings(raw_findings, allows_by_file, baseline_jsonl, filter_targets,
-		target_set, pol, opts.check_suppressions, opts.fail_on_warn, parse_failed_files)
+		target_set, pol, opts, parse_failed_files)
 	return RunReport{
 		...report
 		traced:       opts.trace
@@ -911,7 +938,9 @@ fn (mut shard LintShard) lint(root string, v_sources map[string]string, prefs &p
 	return out
 }
 
-fn finalize_findings(raw_findings []config.Finding, allows_by_file map[string][]InlineAllow, baseline_jsonl string, filter_targets bool, target_set map[string]bool, pol config.Policy, check_suppressions bool, fail_on_warn bool, parse_failed_files map[string]bool) RunReport {
+fn finalize_findings(raw_findings []config.Finding, allows_by_file map[string][]InlineAllow, baseline_jsonl string, filter_targets bool, target_set map[string]bool, pol config.Policy, opts RunOptions, parse_failed_files map[string]bool) RunReport {
+	check_suppressions := opts.check_suppressions
+	mut silenced := []config.Finding{cap: if opts.keep_silenced { raw_findings.len } else { 0 }}
 	mut baseline_counts := parse_baseline_jsonl(baseline_jsonl)
 	defer { unsafe { baseline_counts.free() } }
 	mut active := []config.Finding{cap: raw_findings.len}
@@ -930,8 +959,12 @@ fn finalize_findings(raw_findings []config.Finding, allows_by_file map[string][]
 		}
 		if f.rule_id != 'VL000'
 			&& match_inline_suppressions(allows_by_file[f.file], f, check_suppressions, mut matched) {
-			unsafe { f.fingerprint.free() }
-			f.free_trace()
+			if opts.keep_silenced {
+				silenced << f
+			} else {
+				unsafe { f.fingerprint.free() }
+				f.free_trace()
+			}
 			suppressed_count++
 			continue
 		}
@@ -943,8 +976,15 @@ fn finalize_findings(raw_findings []config.Finding, allows_by_file map[string][]
 			}
 			unsafe { key.free() }
 			if remaining > 0 {
-				unsafe { f.fingerprint.free() }
-				f.free_trace()
+				if opts.keep_silenced {
+					silenced << config.Finding{
+						...f
+						baselined: true
+					}
+				} else {
+					unsafe { f.fingerprint.free() }
+					f.free_trace()
+				}
 				baseline_suppressed_count++
 				continue
 			}
@@ -971,7 +1011,7 @@ fn finalize_findings(raw_findings []config.Finding, allows_by_file map[string][]
 
 	mut has_failure := false
 	for f in active {
-		if f.severity == .error || (fail_on_warn && f.severity == .warn) {
+		if f.severity == .error || (opts.fail_on_warn && f.severity == .warn) {
 			has_failure = true
 			break
 		}
@@ -981,6 +1021,7 @@ fn finalize_findings(raw_findings []config.Finding, allows_by_file map[string][]
 		ok:                        !has_failure
 		error_code:                ''
 		findings:                  active
+		silenced:                  silenced
 		suppressed_count:          suppressed_count
 		baseline_suppressed_count: baseline_suppressed_count
 	}
