@@ -29,7 +29,7 @@ enum Command {
 // Options that take a value, as --flag=value or --flag value.
 const value_options = ['--config', '--format', '--files', '--files-from', '--baseline',
 	'--write-baseline', '--check-baseline', '--prune-baseline', '--jobs', '--template', '--out',
-	'--explain', '--compare-to']!
+	'--explain', '--compare-to', '--stdin-path']!
 
 struct CliArgs {
 mut:
@@ -43,6 +43,7 @@ mut:
 	markdown           bool
 	files              []string
 	manifest           string
+	stdin_path         string
 	null_delimited     bool
 	baseline           string
 	write_baseline     string
@@ -76,6 +77,7 @@ Options (values accept --flag=value or --flag value):
   --files <p1,p2,...>      Select files by comma-separated path (repeatable)
   --files-from <path|->    Select files from newline-delimited data or stdin
   --null, -0              Read --files-from paths delimited by NUL
+  --stdin-path <file>     Lint stdin in place of <file>, as --files <file> would
   --jobs <N>               Cap lint workers at a positive integer
   --check-suppressions    Report stale inline suppressions
   --fail-on-warn          Exit 1 if any residual warnings remain
@@ -216,6 +218,12 @@ fn (mut cli CliArgs) set_value(name string, value string) ! {
 			}
 			cli.manifest = value
 		}
+		'--stdin-path' {
+			if cli.stdin_path != '' {
+				return error('VL-E003: --stdin-path may only be specified once')
+			}
+			cli.stdin_path = value
+		}
 		'--baseline' { cli.baseline = value }
 		'--write-baseline' { cli.write_baseline = value }
 		'--check-baseline' { cli.check_baseline = value }
@@ -276,6 +284,10 @@ fn (cli CliArgs) validate() ! {
 	if baseline_modes > 1 {
 		return error('VL-E003: --write-baseline, --check-baseline, and --prune-baseline are mutually exclusive')
 	}
+	if cli.stdin_path != '' && (cli.files.len > 0 || cli.manifest != '' || cli.compare_to != ''
+		|| baseline_modes != 0) {
+		return error('VL-E003: --stdin-path cannot be combined with --files, --files-from, --compare-to, or baseline maintenance')
+	}
 	if baseline_modes != 0 && cli.trace {
 		return error('VL-E003: --trace cannot be combined with baseline maintenance')
 	}
@@ -301,7 +313,7 @@ fn (cli CliArgs) validate() ! {
 		|| cli.files.len > 0 || cli.manifest != '' || cli.summary
 		|| (cli.format != 'text' && cli.command != .v_diff)
 		|| cli.max_jobs != 0 || cli.check_suppressions || cli.fail_on_warn || cli.trace
-		|| cli.compare_to != '') {
+		|| cli.compare_to != '' || cli.stdin_path != '') {
 		return error('VL-E003: lint options cannot be combined with this command')
 	}
 	if cli.cfg != '' && cli.command !in [.lint, .help, .check_config, .explain_path, .v_diff] {
@@ -379,11 +391,14 @@ fn read_manifest(file os.File) !string {
 	mut chunk := []u8{len: 4096}
 	for {
 		n := file.read(mut chunk) or {
-			if err is os.Eof {
-				unsafe { err.free() }
-				break
+			// Testing in a variable keeps err from being smartcast: free() on a smartcast
+			// value releases a pointer read from the Eof value instead of the error box.
+			eof := err is os.Eof
+			if !eof {
+				return err
 			}
-			return err
+			unsafe { err.free() }
+			break
 		}
 		if n == 0 {
 			break
@@ -393,15 +408,19 @@ fn read_manifest(file os.File) !string {
 	return out.str()
 }
 
+fn load_stdin() !string {
+	$if windows {
+		// The CRT's default text mode can alter CRLF in a source or a NUL-delimited path.
+		if C._setmode(0, C._O_BINARY) < 0 {
+			return error('cannot set stdin to binary mode')
+		}
+	}
+	return read_manifest(os.stdin())
+}
+
 fn load_manifest(path string) !string {
 	if path == '-' {
-		$if windows {
-			// The CRT's default text mode can alter a NUL-delimited path.
-			if C._setmode(0, C._O_BINARY) < 0 {
-				return error('cannot set stdin to binary mode')
-			}
-		}
-		return read_manifest(os.stdin())
+		return load_stdin()
 	}
 	check_manifest_file(path)!
 	mut file := os.open(path)!
@@ -606,6 +625,13 @@ fn run_lint(cli CliArgs, root string, cfg string) int {
 	} else if cli.files.len > 0 || cli.manifest != '' {
 		targets := cli.target_files() or { return cli_error(err) }
 		engine.run_on_files_with_options(root, cfg, cli.baseline, targets, opts)
+	} else if cli.stdin_path != '' {
+		content := load_stdin() or {
+			eprintln('VL-E004: cannot read stdin: ${err.msg()}')
+			unsafe { err.free() }
+			return 2
+		}
+		engine.run_on_buffer_with_options(root, cfg, cli.baseline, cli.stdin_path, content, opts)
 	} else {
 		engine.run_on_dir_with_options(root, cfg, cli.baseline, opts)
 	}

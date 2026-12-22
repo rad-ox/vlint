@@ -114,11 +114,12 @@ The default root is the current directory. Value-taking flags accept both
 | `--files <p1,p2,...>` | Check named files. Repeatable; commas delimit paths and surrounding spaces/tabs are trimmed. Use a manifest for filenames containing commas. |
 | `--files-from <path\|->` | Read paths from a regular file or stdin (`-`); specify at most once. Newline-delimited by default: ignore empty lines and strip a trailing CR from each line. An unreadable or empty manifest is an error. |
 | `--null`, `-0` | With `--files-from`, use NUL separators instead, preserving spaces, commas, and embedded newlines in path entries. Empty entries are invalid; a final separator is allowed. |
+| `--stdin-path <file>` | Lint the source read from stdin in place of `<file>`; see [editor integration](#editor-integration). Cannot be combined with `--files`, `--files-from`, `--compare-to`, or baseline maintenance. |
 | `--jobs <N>` | Cap lint workers at a positive integer; omit for automatic sizing. |
 | `--check-suppressions` | Report applicable inline suppressions that no longer match a diagnostic. |
 | `--fail-on-warn` | Opt-in CLI switch: exit `1` when residual warnings remain after baseline and inline suppressions, without altering diagnostic severities in `text`, `json`, `github`, or `sarif` reports. |
 | `--trace` | Explain findings and list build recipes the analysis cannot resolve; see [tracing findings](#tracing-findings). Cannot be combined with `--summary` or baseline maintenance. |
-| `--compare-to <base_dir>` | Lint `base_dir` too and report only what `root_dir` introduces; see [comparing with a base](#comparing-with-a-base). Cannot be combined with `--files`, `--files-from`, `--summary`, `--baseline`, baseline maintenance, or `--check-suppressions`. |
+| `--compare-to <base_dir>` | Lint `base_dir` too and report only what `root_dir` introduces; see [comparing with a base](#comparing-with-a-base). Cannot be combined with `--files`, `--files-from`, `--stdin-path`, `--summary`, `--baseline`, baseline maintenance, or `--check-suppressions`. |
 | `--baseline <file.jsonl>` | Override the policy's lint baseline. |
 | `--write-baseline <file.jsonl>` | Atomically record current findings, ignoring any existing baseline. Does not replace the file if any `VL000` diagnostic is present. |
 | `--check-baseline <file.jsonl>` | Report stale baseline entries in the selected output format without writing. Returns `1` for stale entries; check for new debt separately with ordinary lint. |
@@ -137,6 +138,33 @@ git diff --cached --name-only -z --diff-filter=ACM -- '*.v' |
 This command fails with `VL-E003` if there are no selected paths. It reads the
 files on disk, not their staged bytes; use the [pre-commit hook](#pre-commit-hook)
 to lint the index.
+
+### Editor integration
+
+`--stdin-path <file>` checks an unsaved buffer without writing it. Run it from
+the project root, or pass the root as the last argument, and send the buffer on
+stdin:
+
+```sh
+vlint --stdin-path src/main.v --format json . < buffer.v
+```
+
+The result is what `--files src/main.v` would report if the file held the
+buffer: sibling V sources and configured build files are read from disk. The
+file may be new, but its directory must exist. The path is absolute or relative
+to the root and must resolve inside it, also through symlinks. A configured
+build file is accepted too, and a path that the policy excludes gives an empty,
+clean report.
+
+An editor needs these JSON fields:
+
+| Field | Meaning |
+| --- | --- |
+| `exit_code`, `error_code` | `0` or `1` with an empty `error_code` for a completed lint; `2` with a `VL-E…` code when nothing was checked. |
+| `diagnostics[].file` | Path relative to the root, with symlinks resolved. |
+| `diagnostics[].line`, `col`, `end_line`, `end_col` | 1-based range; a finding without a span ends where it starts. |
+| `diagnostics[].severity` | `error` or `warn`. |
+| `diagnostics[].rule_id`, `message` | What to show; `vlint explain <rule_id>` describes a rule (not `VL000`, a parse or directive error). |
 
 ### Tracing findings
 
@@ -363,7 +391,8 @@ exception. `--check-suppressions` reports stale directives for applicable rules.
    commit the smaller baseline. Pruning never adds findings.
 
 Maintenance requires a full-tree scan. The three modes are mutually exclusive
-and cannot be combined with `--baseline`, `--files`, or `--files-from`.
+and cannot be combined with `--baseline`, `--files`, `--files-from`, or
+`--stdin-path`.
 Relative baseline read paths are resolved from the lint root; `--write-baseline`
 writes to the supplied path relative to the current directory.
 
