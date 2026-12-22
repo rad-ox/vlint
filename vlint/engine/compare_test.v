@@ -625,7 +625,7 @@ fn test_compare_many_recipes_gaining_prod_are_grouped_in_time() {
 	watch := time.new_stopwatch()
 	rep := cmp_report('many-recipes', fixture, RunOptions{})
 	elapsed := watch.elapsed()
-	assert elapsed < 10 * time.second, elapsed.str()
+	assert elapsed < cmp_time_limit(), elapsed.str()
 	// One assert group and one LTO group on every flag line.
 	assert cmp_counts(rep) == [2 * recipes, 0, 0, 0, 0, 0]
 	assert rep.findings.len == 2 * recipes
@@ -665,7 +665,7 @@ fn test_compare_shared_assignment_block_is_grouped_in_time() {
 	watch := time.new_stopwatch()
 	rep := cmp_report('shared-block', fixture, RunOptions{})
 	elapsed := watch.elapsed()
-	assert elapsed < 10 * time.second, elapsed.str()
+	assert elapsed < cmp_time_limit(), elapsed.str()
 	assert cmp_counts(rep) == [2 * recipes, 0, 0, 0, 0, 0]
 	assert rep.findings.len == 2 * recipes
 	for i, f in rep.findings {
@@ -690,7 +690,7 @@ fn cmp_timed_rebuild(name string, base string, head string) RunReport {
 	watch := time.new_stopwatch()
 	rep := cmp_report(name, fixture, RunOptions{})
 	elapsed := watch.elapsed()
-	assert elapsed < 10 * time.second, elapsed.str()
+	assert elapsed < cmp_time_limit(), elapsed.str()
 	return rep
 }
 
@@ -1176,4 +1176,10 @@ fn test_compare_prints_trace_limits_only_with_trace() {
 		trace: true
 	})
 	assert format_text(traced).contains('trace-limit [external-script]')
+}
+
+// cmp_time_limit is generous on purpose. Sanitizer builds are unoptimized and
+// instrumented; make sanitize and make lsan export ASAN_OPTIONS for them.
+fn cmp_time_limit() time.Duration {
+	return if os.getenv('ASAN_OPTIONS') == '' { 10 * time.second } else { 60 * time.second }
 }
