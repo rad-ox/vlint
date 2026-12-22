@@ -1,0 +1,48 @@
+drift = "0.3"
+profile = "vlint-review@1"
+
+[schema.when]
+operation = { type = "string" }
+source = { type = "string" }
+baseline = { type = "string" }
+format = { type = "string" }
+
+[schema.then]
+exit_code = { type = "int", ptr = "/exit_code" }
+ok = { type = "bool", ptr = "/ok" }
+error_code = { type = "string", ptr = "/error_code" }
+rule_ids = { type = "array", ptr = "/rule_ids" }
+diagnostic_count = { type = "int", ptr = "/diagnostic_count" }
+baseline_suppressed_count = { type = "int", ptr = "/baseline_suppressed_count" }
+first_diagnostic = { type = "map", ptr = "/diagnostics/0" }
+primary_file = { type = "string", ptr = "/diagnostics/0/file" }
+primary_line = { type = "int", ptr = "/diagnostics/0/line" }
+reason = { type = "string", ptr = "/diagnostics/0/reason" }
+related = { type = "array", ptr = "/diagnostics/0/related" }
+related_first_role = { type = "string", ptr = "/diagnostics/0/related/0/role" }
+related_first_file = { type = "string", ptr = "/diagnostics/0/related/0/file" }
+related_first_line = { type = "int", ptr = "/diagnostics/0/related/0/line" }
+related_second_role = { type = "string", ptr = "/diagnostics/0/related/1/role" }
+related_second_file = { type = "string", ptr = "/diagnostics/0/related/1/file" }
+related_second_line = { type = "int", ptr = "/diagnostics/0/related/1/line" }
+trace_limits = { type = "array", ptr = "/trace_limits" }
+limit_first_code = { type = "string", ptr = "/trace_limits/0/code" }
+limit_first_file = { type = "string", ptr = "/trace_limits/0/file" }
+limit_first_line = { type = "int", ptr = "/trace_limits/0/line" }
+status = { type = "string", ptr = "/diagnostics/0/status" }
+causes = { type = "array", ptr = "/diagnostics/0/causes" }
+new_count = { type = "int", ptr = "/compare/new" }
+policy_count = { type = "int", ptr = "/compare/policy" }
+uncertain_count = { type = "int", ptr = "/compare/uncertain" }
+existing_count = { type = "int", ptr = "/compare/existing" }
+resolved_count = { type = "int", ptr = "/compare/resolved" }
+hidden_count = { type = "int", ptr = "/compare/hidden" }
+sarif_results = { type = "array", ptr = "/runs/0/results" }
+sarif_first_result = { type = "map", ptr = "/runs/0/results/0" }
+sarif_primary_uri = { type = "string", ptr = "/runs/0/results/0/locations/0/physicalLocation/artifactLocation/uri" }
+sarif_primary_line = { type = "int", ptr = "/runs/0/results/0/locations/0/physicalLocation/region/startLine" }
+sarif_baseline_state = { type = "string", ptr = "/runs/0/results/0/baselineState" }
+sarif_related = { type = "array", ptr = "/runs/0/results/0/relatedLocations" }
+sarif_related_uri = { type = "string", ptr = "/runs/0/results/0/relatedLocations/0/physicalLocation/artifactLocation/uri" }
+sarif_related_line = { type = "int", ptr = "/runs/0/results/0/relatedLocations/0/physicalLocation/region/startLine" }
+sarif_flow = { type = "array", ptr = "/runs/0/results/0/codeFlows/0/threadFlows/0/locations" }

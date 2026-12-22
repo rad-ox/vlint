@@ -1,0 +1,263 @@
+drift = "0.3"
+id = "vlint-engine-compare"
+intent = "With --compare-to <base_dir>, lint both trees with one binary and report only what the change introduces: new findings with their code or build cause, policy effects, and uncertain matches, while existing, resolved, and hidden findings stay in the counts."
+
+[use]
+profile = "vlint-review@1"
+
+[scope]
+surface = "vlint.engine.compare"
+writes = ["LINT_REPORT#compare"]
+reads = ["POLICY_MODEL", "V_SOURCE", "BUILD_SOURCE", "BASELINE_FILE", "LINT_REPORT#trace"]
+indirect = "none"
+out = ["LINT_REPORT#compare"]
+
+[bind]
+code = ["vlint/engine/compare.v"]
+
+[cases.build-change-yields-one-result-on-the-build-line]
+at = ["unit"]
+when.operation = "lint-compare"
+when.source = "makefile-gains-prod-with-two-asserts"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = ["build-prod-assert-hazard"]
+then.diagnostic_count = 1
+then.primary_file = "Makefile"
+then.primary_line = 2
+then.status = "new"
+then.causes = ["build"]
+then.related = { len = { min = 2, max = 2 } }
+then.related_first_role = "affected"
+then.related_first_file = "src/order.v"
+then.related_first_line = 3
+then.related_second_line = 7
+then.new_count = 1
+then.existing_count = 0
+
+[cases.build-change-sarif-anchors-on-the-build-line]
+at = ["unit"]
+when.operation = "lint-compare"
+when.source = "makefile-gains-prod-with-two-asserts"
+when.format = "sarif"
+then.sarif_results = { len = { min = 1, max = 1 } }
+then.sarif_primary_uri = "Makefile"
+then.sarif_primary_line = 2
+then.sarif_baseline_state = "new"
+then.sarif_related = { len = { min = 2, max = 2 } }
+then.sarif_related_uri = "src/order.v"
+then.sarif_related_line = 3
+
+[cases.assert-and-prod-added-together-name-both-causes]
+at = ["unit"]
+when.operation = "lint-compare"
+when.source = "assert-and-prod-added-together"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 1
+then.primary_file = "Makefile"
+then.causes = ["build", "code"]
+then.new_count = 1
+
+[cases.new-error-in-code-exits-one]
+at = ["unit"]
+when.operation = "lint-compare"
+when.source = "loop-alloc-added"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.diagnostic_count = 1
+then.status = "new"
+then.causes = ["code"]
+then.new_count = 1
+
+[cases.moved-line-is-existing]
+at = ["unit"]
+when.operation = "lint-compare"
+when.source = "finding-moved-down"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+then.existing_count = 1
+then.new_count = 0
+
+[cases.renamed-file-is-existing]
+at = ["unit"]
+when.operation = "lint-compare"
+when.source = "file-renamed"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+then.existing_count = 1
+then.new_count = 0
+then.resolved_count = 0
+
+[cases.same-line-in-another-function-is-new]
+at = ["unit"]
+when.operation = "lint-compare"
+when.source = "duplicate-line-in-second-function"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.diagnostic_count = 1
+then.primary_line = 12
+then.status = "new"
+then.existing_count = 1
+then.new_count = 1
+
+[cases.module-level-match-in-another-file-is-uncertain]
+at = ["unit"]
+when.operation = "lint-compare"
+when.source = "flag-directive-in-different-file"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.diagnostic_count = 1
+then.status = "uncertain"
+then.uncertain_count = 1
+then.new_count = 0
+
+[cases.enabled-rule-on-old-code-is-policy]
+at = ["unit"]
+when.operation = "lint-compare"
+when.source = "rule-enabled-on-unchanged-code"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 1
+then.status = "policy"
+then.policy_count = 1
+then.new_count = 0
+
+[cases.enabled-rule-on-new-code-is-new]
+at = ["unit"]
+when.operation = "lint-compare"
+when.source = "rule-enabled-and-violation-added"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.diagnostic_count = 1
+then.status = "new"
+then.policy_count = 0
+then.new_count = 1
+
+[cases.removed-suppression-is-policy]
+at = ["unit"]
+when.operation = "lint-compare"
+when.source = "inline-allow-removed"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 1
+then.status = "policy"
+then.policy_count = 1
+then.new_count = 0
+
+[cases.added-suppression-is-hidden-not-resolved]
+at = ["unit"]
+when.operation = "lint-compare"
+when.source = "inline-allow-added"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+then.hidden_count = 1
+then.resolved_count = 0
+
+[cases.disabled-rule-is-hidden-not-resolved]
+at = ["unit"]
+when.operation = "lint-compare"
+when.source = "rule-turned-off"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+then.hidden_count = 1
+then.resolved_count = 0
+
+[cases.fixed-finding-is-resolved]
+at = ["unit"]
+when.operation = "lint-compare"
+when.source = "finding-fixed"
+when.format = "json"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+then.resolved_count = 1
+then.hidden_count = 0
+
+[cases.parse-error-in-base-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "lint-compare"
+when.source = "base-does-not-parse"
+when.format = "json"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E006"
+
+[cases.parse-error-in-head-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "lint-compare"
+when.source = "head-does-not-parse"
+when.format = "json"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E006"
+
+[cases.missing-base-directory-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "lint-compare"
+when.source = "base-directory-missing"
+when.format = "json"
+then.exit_code = 2
+then.ok = false
+then.error_code = "VL-E003"
+
+[decisions.compare-input]
+kind = "choice"
+ask = "What does the comparison read as its base?"
+pick = "base-directory"
+cases = ["build-change-yields-one-result-on-the-build-line", "missing-base-directory-fails-closed"]
+evidence = "observed"
+why = "Choose base-directory because one binary can replay old build and policy on new code to name the cause; trade-off is that CI must keep a second checkout."
+revisit_if = "a full lint of a target repository takes more than 5 seconds"
+options.base-directory = { does = "Lint a second checkout given by --compare-to with the same binary.", complexity = "2/4", effort_h = 0.75, risk = "2/4", undo = "easy" }
+options.json-report = { does = "Read a saved JSON report of the base; cannot replay build or policy changes.", complexity = "3/4", effort_h = 1.0, risk = "3/4", undo = "costly" }
+
+[decisions.build-finding-anchor]
+kind = "choice"
+ask = "Where does the comparison place findings caused by a build change?"
+pick = "build-line"
+cases = [
+  "build-change-yields-one-result-on-the-build-line",
+  "build-change-sarif-anchors-on-the-build-line",
+]
+evidence = "observed"
+why = "Choose build-line because GitHub shows a pull request alert only when its lines are in the diff; trade-off is a different location than the ordinary lint report."
+revisit_if = "code scanning shows alerts outside the pull request diff"
+options.build-line = { does = "One result per build line and rule, with affected V lines as related locations.", complexity = "2/4", effort_h = 0.25, risk = "2/4", undo = "easy" }
+options.source-line = { does = "One result per affected V line, with the build line as a related location.", complexity = "1/4", effort_h = 0.1, risk = "3/4", undo = "easy" }
+
+[decisions.policy-effect-exit]
+kind = "choice"
+ask = "Should findings that appear only because of a policy or suppression change fail the comparison?"
+pick = "report-only"
+cases = ["enabled-rule-on-old-code-is-policy", "removed-suppression-is-policy"]
+evidence = "inferred"
+why = "Choose report-only because enabling a rule on old code should not block the change that enables it; trade-off is that ordinary lint stays the gate for that debt."
+revisit_if = "a repository uses the comparison as its only lint gate"
+options.report-only = { does = "Report them with status policy; only new and uncertain errors exit 1.", complexity = "1/4", effort_h = 0.1, risk = "2/4", undo = "easy" }
+options.fail-by-severity = { does = "Treat them like new findings; enabling an error rule on old code exits 1.", complexity = "1/4", effort_h = 0.1, risk = "2/4", undo = "easy" }
+
+[approval]
+behavior_ref = "dr2b:27ad963beda7"
+assurance_ref = "dr2a:65597ed17dfb"
+by = "Lukasz Radkiewicz"
+at = 2026-12-22T08:35:50Z

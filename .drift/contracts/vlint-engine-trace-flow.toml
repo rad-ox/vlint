@@ -1,0 +1,113 @@
+drift = "0.3"
+id = "vlint-engine-trace-flow"
+intent = "With --trace, show the ordered copy, retention, and release steps behind mem-push-free-uaf and the view creation behind ffi-tos-c-call-hazard, and say when the origin of a value is unknown."
+
+[use]
+profile = "vlint-review@1"
+
+[scope]
+surface = "vlint.engine.trace_flow"
+writes = ["LINT_REPORT#trace-flow"]
+reads = [
+  "POLICY_MODEL", "V_SOURCE", "LINT_REPORT#trace", "RULE_FINDINGS#ffi",
+  "RULE_FINDINGS#memory-lifetime",
+]
+indirect = "none"
+out = ["LINT_REPORT#trace-flow"]
+
+[bind]
+code = ["vlint/rules/memory_lifetime_trace.v", "vlint/rules/ffi_tos_trace.v"]
+
+[cases.push-free-trace-orders-copy-and-retention]
+at = ["unit"]
+when.operation = "lint-trace"
+when.source = "copy-push-free"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-push-free-uaf"] }
+then.diagnostic_count = 1
+then.primary_line = 6
+then.reason = "owned-copy"
+then.related = { len = { min = 2, max = 2 } }
+then.related_first_role = "origin"
+then.related_first_line = 4
+then.related_second_role = "retained"
+then.related_second_line = 5
+
+[cases.push-free-trace-lists-both-branches-in-source-order]
+at = ["unit"]
+when.operation = "lint-trace"
+when.source = "copy-push-in-two-branches-free"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.diagnostic_count = 1
+then.primary_line = 9
+then.related = { len = { min = 3, max = 3 } }
+then.related_first_line = 3
+then.related_second_line = 5
+
+[cases.push-free-trace-says-parameter-origin-is-unknown]
+at = ["unit"]
+when.operation = "lint-trace"
+when.source = "parameter-push-free"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.diagnostic_count = 1
+then.reason = "unknown-origin"
+then.related = { len = { min = 1, max = 1 } }
+then.related_first_role = "retained"
+then.related_first_line = 3
+
+[cases.push-free-sarif-uses-an-ordered-code-flow]
+at = ["unit"]
+when.operation = "lint-trace"
+when.source = "copy-push-free"
+when.format = "sarif"
+then.sarif_results = { len = { min = 1, max = 1 } }
+then.sarif_primary_line = 6
+then.sarif_flow = { len = { min = 3, max = 3 } }
+
+[cases.tos-trace-links-view-creation]
+at = ["unit"]
+when.operation = "lint-trace"
+when.source = "tos-view-in-variable"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["ffi-tos-c-call-hazard"] }
+then.diagnostic_count = 1
+then.primary_line = 6
+then.reason = "tos-view"
+then.related = { len = { min = 1, max = 1 } }
+then.related_first_role = "origin"
+then.related_first_line = 5
+
+[cases.tos-trace-omits-origin-for-inline-view]
+at = ["unit"]
+when.operation = "lint-trace"
+when.source = "tos-view-inline"
+when.format = "json"
+then.exit_code = 1
+then.ok = false
+then.diagnostic_count = 1
+then.reason = "tos-view"
+then.related = { len = { min = 0, max = 0 } }
+
+[cases.tos-sarif-has-no-code-flow]
+at = ["unit"]
+when.operation = "lint-trace"
+when.source = "tos-view-in-variable"
+when.format = "sarif"
+then.sarif_results = { len = { min = 1, max = 1 } }
+then.sarif_related = { len = { min = 1, max = 1 } }
+then.sarif_related_line = 5
+then.sarif_first_result = { keys = { forbid = ["codeFlows"] } }
+
+[approval]
+behavior_ref = "dr2b:279224863052"
+assurance_ref = "dr2a:d3ac83b3fc83"
+by = "Lukasz Radkiewicz"
+at = 2026-12-22T08:35:50Z
