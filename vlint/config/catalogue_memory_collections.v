@@ -64,6 +64,12 @@ const memory_collections_catalogue = [
 		origin:  .code_invariant
 	},
 	RuleMeta{
+		...describe_rule('mem-probe-loop-hazard', memory_collections_family, 'correctness', 'medium',
+			false, 'all', 'A for {} or for cond {} loop that probes an array with a wrapping index (& mask or % n) and no bound on the slots visited never ends when the table is full and the key is absent. A load factor guaranteed elsewhere cannot be seen, so the rule is off in templates.',
+			'Bound the loop by the slot count, e.g. for _ in 0 .. slots, or leave it after that many probes.')
+		template_severity: .off
+	},
+	RuleMeta{
 		...describe_rule('mem-map-delete-exit-leak', memory_collections_family, 'correctness', 'high',
 			true, '0.5.3', 'A for-in loop that deletes from the map it iterates runs over a copy of the map, and return, ! or ? propagation, or a labelled jump out of the loop leaks the copy under V 0.5.3 -gc none.',
 			'Record the result, break, and return after the loop, or collect the keys and delete after the loop.')

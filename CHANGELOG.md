@@ -2,6 +2,10 @@
 
 User-visible changes, newest release first.
 
+## Unreleased
+
+- Add `mem-probe-loop-hazard` (`memory_collections`, all V versions, GC or `-gc none`): a `for {}` or `for cond {}` loop that advances an index with `(i + step) & mask` or `(i + step) % n`, reads an array element with it, and has no bound on the slots visited never ends when the table is full and the key is absent. A load factor guaranteed elsewhere cannot be seen, so the rule is `off` in templates; enable it in `[rules.memory]`.
+
 ## 0.5.0 — 2026-12-22
 
 No new rules (92). Ordinary lint output, exit codes, and baseline files are unchanged.

@@ -16,12 +16,16 @@ fn check_collections_memory_rules(tree &MemFlatTree, mut mc MemoryChecker, layou
 	conditional_map_destroy_sev := mc.gc_none_severity('mem-conditional-map-destroy-leak')
 	nonowning_container_sev := mc.gc_none_severity('mem-nonowning-container-leak')
 	map_delete_exit_sev := mc.gc_none_severity('mem-map-delete-exit-leak')
+	probe_loop_sev := mc.severity('mem-probe-loop-hazard')
 	if generic_fixed_array_sev == .off && iterator_receiver_sev == .off && narrow_result_sev == .off
 		&& or_discard_sev == .off && vcalloc_sev == .off && unsigned_add_sev == .off
 		&& unsigned_mul_sev == .off && struct_reset_map_sev == .off
 		&& conditional_map_destroy_sev == .off && nonowning_container_sev == .off
-		&& map_delete_exit_sev == .off {
+		&& map_delete_exit_sev == .off && probe_loop_sev == .off {
 		return
+	}
+	if probe_loop_sev != .off {
+		check_probe_loops(tree, probe_loop_sev, mut mc)
 	}
 	if map_delete_exit_sev != .off {
 		check_map_delete_exit_leaks(tree, map_delete_exit_sev, mut mc, layouts)
@@ -1062,4 +1066,628 @@ fn check_unsigned_mul_node(raw &MemFlatNode, sev config.Severity, mut mc MemoryC
 		}
 		else {}
 	}
+}
+
+// mem-probe-loop-hazard: a `for {}` / `for cond {}` loop that advances an index with
+// `i = (i + step) & mask` (or `% n`), reads an array element with it and has no bound on the
+// number of slots visited.
+struct ProbeWalk {
+mut:
+	kids     []&MemFlatNode // child stack shared by both traversals
+	advances []&MemFlatNode // wrapped index targets of the open loops
+	label    string         // label of the loop about to be visited
+}
+
+// ProbeLoop holds what one candidate loop does, keyed by variable path (`i`, `q.head`).
+struct ProbeLoop {
+	label string
+mut:
+	advanced      map[string]bool // wrapped by the loop itself, not by a nested one
+	wrapped       map[string]bool
+	reads         map[string]bool // used to read an array element
+	declared      map[string]bool
+	counted       map[string]bool // ++, --, compound assignment or `x = x + e`
+	refreshed     map[string]bool // count-named variable assigned a new value
+	assigned      map[string]bool
+	mutated       map[string]bool // appended to, passed as mut or changed by a method
+	field_changed map[string]bool
+	cond_vars     map[string]bool // boolean flags the loop condition tests
+	inner_labels  map[string]bool
+	conds         []&MemFlatNode // loop condition and conditions that lead out of the loop
+	depth         int
+	reads_input   bool
+}
+
+fn (mut s ProbeLoop) free() {
+	unsafe {
+		s.advanced.free()
+		s.wrapped.free()
+		s.reads.free()
+		s.declared.free()
+		s.counted.free()
+		s.refreshed.free()
+		s.assigned.free()
+		s.mutated.free()
+		s.field_changed.free()
+		s.cond_vars.free()
+		s.inner_labels.free()
+		s.conds.free()
+	}
+}
+
+fn check_probe_loops(tree &MemFlatTree, sev config.Severity, mut mc MemoryChecker) {
+	mut w := ProbeWalk{
+		kids:     []&MemFlatNode{cap: 64}
+		advances: []&MemFlatNode{cap: 8}
+	}
+	unsafe {
+		w.kids.flags.set(.noslices)
+		w.advances.flags.set(.noslices)
+	}
+	defer {
+		unsafe {
+			w.kids.free()
+			w.advances.free()
+		}
+	}
+	for stmt in tree.root.stmts {
+		find_probe_loops(tree, stmt, sev, mut w, mut mc)
+	}
+}
+
+// probe_children pushes each child of n once; the flat tree aliases some of them
+// (unsafe block expr, comptime branches, or-block statements, identifier initializers).
+fn probe_children(tree &MemFlatTree, n &MemFlatNode, mut kids []&MemFlatNode) {
+	if n.kind == .ident {
+		return
+	}
+	if n.kind !in [.block, .unsafe_expr] {
+		probe_push(tree, n.expr, mut kids)
+	}
+	for child in [n.left, n.right, n.cond, n.index, n.low, n.high, n.extra, n.init, n.inc, n.arg,
+		n.cap_expr, n.len_expr, n.init_expr, n.update_expr]! {
+		probe_push(tree, child, mut kids)
+	}
+	for list in [n.lefts, n.rights, n.exprs, n.args, n.init_fields, n.keys, n.vals, n.fwidth_exprs,
+		n.precision_exprs]! {
+		for child in list {
+			probe_push(tree, child, mut kids)
+		}
+	}
+	if n.kind in [.if_expr, .match_expr, .select_expr] {
+		for child in n.branches {
+			probe_push(tree, child, mut kids)
+		}
+	}
+	// An or_expr node repeats the statements of the or-block its operand carries.
+	if n.kind != .or_expr {
+		for child in n.stmts {
+			probe_push(tree, child, mut kids)
+		}
+	}
+	for child in n.or_block.stmts {
+		probe_push(tree, child, mut kids)
+	}
+}
+
+fn probe_push(tree &MemFlatTree, child &MemFlatNode, mut kids []&MemFlatNode) {
+	if !isnil(child) && voidptr(child) != voidptr(tree.empty) {
+		kids << unsafe { child }
+	}
+}
+
+fn find_probe_loops(tree &MemFlatTree, n &MemFlatNode, sev config.Severity, mut w ProbeWalk, mut mc MemoryChecker) {
+	label := w.label
+	w.label = ''
+	if n.kind == .assign_stmt && n.op == .assign && n.lefts.len == n.rights.len {
+		for i, lhs in n.lefts {
+			if is_probe_advance(lhs, n.rights[i]) {
+				w.advances << unsafe { lhs }
+			}
+		}
+	}
+	advance_mark := w.advances.len
+	mark := w.kids.len
+	probe_children(tree, n, mut w.kids)
+	end := w.kids.len
+	for i in mark .. end {
+		child := w.kids[i]
+		if i > mark && w.kids[i - 1].kind == .goto_label {
+			w.label = w.kids[i - 1].name
+		}
+		find_probe_loops(tree, child, sev, mut w, mut mc)
+	}
+	w.kids.trim(mark)
+	if n.kind == .for_stmt && w.advances.len > advance_mark {
+		check_probe_loop(tree, n, label, advance_mark, sev, mut w, mut mc)
+	}
+	// Advances belong to the innermost loop and never leave a function literal.
+	if n.kind in [.for_stmt, .for_c_stmt, .for_in_stmt, .anon_fn] {
+		w.advances.trim(advance_mark)
+	}
+}
+
+fn check_probe_loop(tree &MemFlatTree, n &MemFlatNode, label string, advance_mark int, sev config.Severity, mut w ProbeWalk, mut mc MemoryChecker) {
+	mut s := ProbeLoop{
+		label: label
+		conds: []&MemFlatNode{cap: 8}
+	}
+	unsafe { s.conds.flags.set(.noslices) }
+	defer { s.free() }
+	for i in advance_mark .. w.advances.len {
+		probe_mark(mut s.advanced, w.advances[i])
+	}
+	if n.has_cond {
+		s.conds << unsafe { n.cond }
+		s.mark_vars(tree, n.cond, mut s.cond_vars, mut w)
+		scan_probe_loop(tree, n.cond, mut s, mut w)
+	}
+	for stmt in n.stmts {
+		scan_probe_loop(tree, stmt, mut s, mut w)
+	}
+	if s.reads_input {
+		return
+	}
+	mut probes := false
+	for i in advance_mark .. w.advances.len {
+		key := probe_path_key(w.advances[i])
+		probes = probes || s.reads[key]
+		unsafe { key.free() }
+	}
+	if !probes {
+		return
+	}
+	for cond in s.conds {
+		if s.cond_bounds(cond) {
+			return
+		}
+	}
+	mc.emit('mem-probe-loop-hazard', sev, n.pos.line_nr, n.pos.col,
+		'wrapping probe loop has no bound on the slots visited and never ends when the table is full and the key is absent; bound the loop by the slot count')
+}
+
+// scan_probe_loop records what the subtree does and reports whether it can leave the loop.
+fn scan_probe_loop(tree &MemFlatTree, n &MemFlatNode, mut s ProbeLoop, mut w ProbeWalk) bool {
+	mut leaves := false
+	match n.kind {
+		.anon_fn, .lambda_expr {
+			return false
+		}
+		.return_stmt, .goto_stmt {
+			leaves = true
+		}
+		.branch_stmt {
+			if n.label == '' {
+				return n.op == .key_break && s.depth == 0
+			}
+			return !s.inner_labels[n.label] && (n.op == .key_break || n.label != s.label)
+		}
+		.goto_label {
+			s.inner_labels[n.name] = true
+		}
+		.select_expr {
+			s.reads_input = true
+		}
+		.prefix_expr {
+			// `<-` has no token in the flat tree; a spread `...` keeps its text.
+			if n.op == .unknown && n.val == '' {
+				s.reads_input = true
+			}
+		}
+		.call_expr {
+			leaves = !n.is_method && n.name in ['panic', 'exit']!
+			s.scan_call(n)
+		}
+		.index_expr {
+			if n.index.kind != .range_expr {
+				s.mark_vars(tree, n.index, mut s.reads, mut w)
+			}
+		}
+		.expr_stmt {
+			if n.expr.kind == .infix_expr && n.expr.op == .left_shift {
+				probe_mark(mut s.mutated, n.expr.left)
+			}
+		}
+		.postfix_expr {
+			if n.op in [.inc, .dec] {
+				s.mark_counted(n.expr)
+			}
+		}
+		.assign_stmt {
+			return s.scan_assign(tree, n, mut w)
+		}
+		.if_guard_expr {
+			for v in n.vars {
+				probe_mark(mut s.declared, v)
+			}
+		}
+		.if_expr {
+			for b in n.branches {
+				if scan_probe_children(tree, b, mut s, mut w) {
+					leaves = true
+				}
+			}
+			if leaves {
+				for b in n.branches {
+					if voidptr(b.cond) != voidptr(tree.empty) {
+						s.conds << unsafe { b.cond }
+					}
+				}
+			}
+			return leaves
+		}
+		.match_expr {
+			leaves = scan_probe_children(tree, n, mut s, mut w)
+			if leaves {
+				s.conds << unsafe { n }
+			}
+			return leaves
+		}
+		.for_stmt, .for_c_stmt, .for_in_stmt {
+			if n.val_var != '' {
+				s.declared[n.val_var] = true
+			}
+			if n.key_var != '' {
+				s.declared[n.key_var] = true
+			}
+			s.depth++
+			leaves = scan_probe_children(tree, n, mut s, mut w)
+			s.depth--
+			return leaves
+		}
+		else {}
+	}
+
+	children := scan_probe_children(tree, n, mut s, mut w)
+	return leaves || children
+}
+
+fn scan_probe_children(tree &MemFlatTree, n &MemFlatNode, mut s ProbeLoop, mut w ProbeWalk) bool {
+	mark := w.kids.len
+	probe_children(tree, n, mut w.kids)
+	end := w.kids.len
+	mut leaves := false
+	for i in mark .. end {
+		child := w.kids[i]
+		if scan_probe_loop(tree, child, mut s, mut w) {
+			leaves = true
+		}
+	}
+	w.kids.trim(mark)
+	return leaves
+}
+
+fn (mut s ProbeLoop) scan_call(n &MemFlatNode) {
+	if probe_name_has_word(n.name, ['read', 'reads', 'readline', 'readv', 'pread', 'recv', 'recvfrom',
+		'recvmsg', 'receive', 'wait', 'waitpid']!) {
+		s.reads_input = true
+	}
+	if n.is_method && probe_name_has_word(n.name, ['add', 'advance', 'append', 'clear', 'consume',
+		'delete', 'dequeue', 'drain', 'drop', 'enqueue', 'insert', 'next', 'pop', 'prepend', 'push',
+		'remove', 'shift', 'take', 'trim', 'unshift']!) {
+		probe_mark(mut s.mutated, n.left)
+	}
+	for arg in n.args {
+		if arg.expr.is_mut {
+			probe_mark(mut s.mutated, arg.expr)
+		}
+	}
+}
+
+fn (mut s ProbeLoop) scan_assign(tree &MemFlatTree, n &MemFlatNode, mut w ProbeWalk) bool {
+	mut leaves := false
+	for i, lhs in n.lefts {
+		if n.op == .decl_assign {
+			probe_mark(mut s.declared, lhs)
+			continue
+		}
+		if n.op != .assign {
+			s.mark_counted(lhs)
+		} else {
+			rhs := if n.lefts.len == n.rights.len { n.rights[i] } else { tree.empty }
+			s.mark_assigned(lhs, rhs)
+			// Setting or clearing a flag of the loop condition leads out of the loop.
+			if probe_operand(rhs).kind == .bool_literal {
+				key := probe_path_key(lhs)
+				leaves = leaves || s.cond_vars[key]
+				unsafe { key.free() }
+			}
+		}
+		// A plain store to `t[i]` does not read the element.
+		if n.op == .assign && lhs.kind == .index_expr {
+			scan_probe_loop(tree, lhs.left, mut s, mut w)
+			scan_probe_loop(tree, lhs.index, mut s, mut w)
+		} else {
+			scan_probe_loop(tree, lhs, mut s, mut w)
+		}
+	}
+	for rhs in n.rights {
+		if scan_probe_loop(tree, rhs, mut s, mut w) {
+			leaves = true
+		}
+	}
+	return leaves
+}
+
+fn (mut s ProbeLoop) mark_assigned(lhs &MemFlatNode, rhs &MemFlatNode) {
+	if is_probe_advance(lhs, rhs) {
+		probe_mark(mut s.wrapped, lhs)
+		return
+	}
+	value := probe_operand(rhs)
+	if value.kind == .infix_expr && value.op in [.plus, .minus]
+		&& (probe_same_path(lhs, value.left) || probe_same_path(lhs, value.right)) {
+		s.mark_counted(lhs)
+		return
+	}
+	probe_mark(mut s.assigned, lhs)
+	if value.kind == .index_expr && value.index.kind == .range_expr
+		&& probe_same_path(lhs, value.left) {
+		probe_mark(mut s.mutated, lhs)
+	}
+	// A new element or field value is not a count; only a call can refresh one.
+	if value.kind == .call_expr && is_probe_count_name(probe_leaf_name(lhs)) {
+		probe_mark(mut s.refreshed, lhs)
+	}
+}
+
+fn (mut s ProbeLoop) mark_counted(target &MemFlatNode) {
+	probe_mark(mut s.counted, target)
+	n := probe_operand(target)
+	if n.kind == .selector_expr {
+		probe_mark(mut s.field_changed, n.expr)
+	}
+}
+
+// mark_vars records the variables of an expression; nested element reads are
+// visited on their own.
+fn (mut s ProbeLoop) mark_vars(tree &MemFlatTree, raw &MemFlatNode, mut set map[string]bool, mut w ProbeWalk) {
+	n := probe_operand(raw)
+	if n.kind == .ident || n.kind == .selector_expr {
+		probe_mark(mut set, n)
+		return
+	}
+	if n.kind == .index_expr {
+		return
+	}
+	mark := w.kids.len
+	probe_children(tree, n, mut w.kids)
+	end := w.kids.len
+	for i in mark .. end {
+		child := w.kids[i]
+		s.mark_vars(tree, child, mut set, mut w)
+	}
+	w.kids.trim(mark)
+}
+
+// cond_bounds reports whether a condition that leads out of the loop bounds it: the index
+// is compared with a saved start, or a count or length that changes in the loop is tested.
+fn (s &ProbeLoop) cond_bounds(raw &MemFlatNode) bool {
+	n := probe_operand(raw)
+	if n.kind == .match_expr {
+		for b in n.branches {
+			for value in b.exprs {
+				if s.compares_start(n.cond, value) || s.cond_bounds(value) {
+					return true
+				}
+			}
+		}
+		return s.has_changing_count(n.cond)
+	}
+	if n.kind == .prefix_expr && n.op == .not {
+		return s.cond_bounds(n.right)
+	}
+	if n.kind == .infix_expr {
+		if n.op in [.and, .logical_or] {
+			return s.cond_bounds(n.left) || s.cond_bounds(n.right)
+		}
+		if n.op !in [.eq, .ne, .lt, .le, .gt, .ge] {
+			return false
+		}
+		if n.op in [.eq, .ne] && (s.compares_start(n.left, n.right)
+			|| s.compares_start(n.right, n.left)) {
+			return true
+		}
+		return s.has_changing_count(n.left) || s.has_changing_count(n.right)
+	}
+	return n.kind == .call_expr && s.has_changing_count(n)
+}
+
+fn (s &ProbeLoop) compares_start(index &MemFlatNode, other &MemFlatNode) bool {
+	key := probe_path_key(index)
+	defer { unsafe { key.free() } }
+	return key != '' && s.advanced[key] && !probe_same_path(index, other)
+		&& s.start_kind(other) == .variable
+}
+
+enum ProbeStart {
+	varying
+	literal
+	variable
+}
+
+// start_kind classifies an expression that could hold the saved start index.
+fn (s &ProbeLoop) start_kind(raw &MemFlatNode) ProbeStart {
+	n := probe_operand(raw)
+	if n.kind == .integer_literal {
+		return .literal
+	}
+	if n.kind == .infix_expr && n.op in [.plus, .minus, .amp, .mod] {
+		left := s.start_kind(n.left)
+		right := s.start_kind(n.right)
+		if left == .varying || right == .varying {
+			return .varying
+		}
+		return if left == .variable || right == .variable { .variable } else { .literal }
+	}
+	key := probe_path_key(n)
+	defer { unsafe { key.free() } }
+	if key == '' || s.declared[probe_root_name(n)] || s.assigned[key] || s.counted[key]
+		|| probe_leaf_name(n) == 'len' {
+		return .varying
+	}
+	return .variable
+}
+
+fn (s &ProbeLoop) has_changing_count(raw &MemFlatNode) bool {
+	n := probe_operand(raw)
+	if n.kind == .infix_expr {
+		return s.has_changing_count(n.left) || s.has_changing_count(n.right)
+	}
+	if n.kind == .call_expr {
+		if !n.is_method || n.name !in ['available', 'count', 'empty', 'is_empty', 'len', 'length',
+			'pending', 'remaining', 'size']! {
+			return false
+		}
+		base := probe_path_key(n.left)
+		defer { unsafe { base.free() } }
+		return base != '' && !s.declared[probe_root_name(n.left)]
+			&& (s.mutated[base] || s.field_changed[base])
+	}
+	key := probe_path_key(n)
+	defer { unsafe { key.free() } }
+	if key == '' || s.declared[probe_root_name(n)] || s.wrapped[key] {
+		return false
+	}
+	if s.counted[key] || s.refreshed[key] {
+		return true
+	}
+	if n.kind != .selector_expr {
+		return false
+	}
+	base := probe_path_key(n.expr)
+	defer { unsafe { base.free() } }
+	return is_probe_count_name(n.field_name) && s.mutated[base]
+}
+
+fn is_probe_count_name(name string) bool {
+	return name in ['available', 'avail', 'cnt', 'count', 'fill', 'left', 'len', 'length', 'n',
+		'pending', 'queued', 'remaining', 'size', 'used']!
+}
+
+// probe_name_has_word matches the snake_case or CamelCase words of a function name.
+fn probe_name_has_word[T](name string, words T) bool {
+	mut start := name.len - 1
+	for start >= 0 && name[start] != `.` {
+		start--
+	}
+	start++
+	for i := start + 1; i <= name.len; i++ {
+		if i < name.len && name[i] != `_` && !(name[i].is_capital() && !name[i - 1].is_capital()) {
+			continue
+		}
+		for word in words {
+			if word.len == i - start && word[0] == (name[start] | 0x20) {
+				mut same := true
+				for k in 1 .. word.len {
+					same = same && word[k] == name[start + k]
+				}
+				if same {
+					return true
+				}
+			}
+		}
+		start = if i < name.len && name[i] == `_` { i + 1 } else { i }
+	}
+	return false
+}
+
+// probe_operand strips parentheses, conversions and single-expression unsafe blocks.
+fn probe_operand(raw &MemFlatNode) &MemFlatNode {
+	mut n := unsafe { raw }
+	for {
+		if n.kind in [.par_expr, .cast_expr] {
+			n = n.expr
+		} else if (n.kind == .unsafe_expr || (n.kind == .block && n.is_unsafe)) && n.stmts.len == 1
+			&& n.stmts[0].kind == .expr_stmt {
+			n = n.stmts[0].expr
+		} else {
+			break
+		}
+	}
+	return n
+}
+
+// probe_path_key returns an owned `a.b.c` key for a variable or field chain, or ''.
+fn probe_path_key(raw &MemFlatNode) string {
+	n := probe_operand(raw)
+	if n.kind == .ident {
+		return n.name.clone()
+	}
+	if n.kind != .selector_expr {
+		return ''
+	}
+	base := probe_path_key(n.expr)
+	if base == '' {
+		return ''
+	}
+	key := base + '.' + n.field_name
+	unsafe { base.free() }
+	return key
+}
+
+fn probe_mark(mut set map[string]bool, target &MemFlatNode) {
+	key := probe_path_key(target)
+	if key != '' {
+		set[key] = true
+	}
+	unsafe { key.free() }
+}
+
+fn probe_same_path(a &MemFlatNode, b &MemFlatNode) bool {
+	x := probe_operand(a)
+	y := probe_operand(b)
+	if x.kind == .ident {
+		return y.kind == .ident && x.name == y.name
+	}
+	return x.kind == .selector_expr && y.kind == .selector_expr && x.field_name == y.field_name
+		&& probe_same_path(x.expr, y.expr)
+}
+
+fn probe_root_name(raw &MemFlatNode) string {
+	mut n := probe_operand(raw)
+	for n.kind == .selector_expr {
+		n = probe_operand(n.expr)
+	}
+	return if n.kind == .ident { n.name } else { '' }
+}
+
+fn probe_leaf_name(raw &MemFlatNode) string {
+	n := probe_operand(raw)
+	return if n.kind == .selector_expr { n.field_name } else { n.name }
+}
+
+// is_probe_advance matches `i = (i + step) & mask` and `i = (i + step) % n`.
+fn is_probe_advance(lhs &MemFlatNode, rhs &MemFlatNode) bool {
+	target := probe_operand(lhs)
+	if target.kind != .ident && target.kind != .selector_expr {
+		return false
+	}
+	n := probe_operand(rhs)
+	if n.kind != .infix_expr {
+		return false
+	}
+	if n.op == .mod {
+		return is_probe_step(target, n.left)
+	}
+	return n.op == .amp && (is_probe_step(target, n.left) || is_probe_step(target, n.right))
+}
+
+fn is_probe_step(target &MemFlatNode, raw &MemFlatNode) bool {
+	n := probe_operand(raw)
+	if n.kind != .infix_expr {
+		return false
+	}
+	if n.op == .minus {
+		return is_probe_step(target, n.left)
+	}
+	return n.op == .plus && (probe_sum_has(target, n.left) || probe_sum_has(target, n.right))
+}
+
+fn probe_sum_has(target &MemFlatNode, raw &MemFlatNode) bool {
+	n := probe_operand(raw)
+	if n.kind == .infix_expr && n.op in [.plus, .minus] {
+		return probe_sum_has(target, n.left) || (n.op == .plus && probe_sum_has(target, n.right))
+	}
+	return probe_same_path(target, n)
 }

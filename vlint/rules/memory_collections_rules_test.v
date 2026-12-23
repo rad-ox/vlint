@@ -13,6 +13,228 @@ fn collections_fixture_src(name string) !string {
 		'mem-narrow-result-leak_prefix_not_bad.v' {
 			narrow_result_negated_propagate_src
 		}
+		'mem-probe-loop-hazard_bad.v' {
+			'module demo
+fn lookup(t []int, keys []int, key int, hash int, mask int) int {
+	mut idx := hash & mask
+	for {
+		slot := t[idx]
+		if slot < 0 {
+			return -1
+		}
+		if keys[slot] == key {
+			return slot
+		}
+		idx = (idx + 1) & mask
+	}
+	return -1
+}
+fn insert(mut t []int, v int, n int) {
+	mut i := v % n
+	for {
+		if t[i] == 0 {
+			t[i] = v
+			return
+		}
+		i = (i + 1) % n
+	}
+}
+fn skip(t []int, hash int, mask int) int {
+	mut i := hash & mask
+	for t[i] != 0 {
+		i = (i + 1) & mask
+	}
+	return i
+}
+'
+		}
+		'mem-probe-loop-hazard_good.v' {
+			'module demo
+struct Table {
+mut:
+	slots []int
+	mask  int
+}
+fn ranged(t []int, key int, mask int) int {
+	mut i := key & mask
+	for _ in 0 .. t.len {
+		if t[i] == key {
+			return i
+		}
+		i = (i + 1) & mask
+	}
+	return -1
+}
+fn c_style(t []int, key int, mask int) int {
+	mut i := key & mask
+	for n := 0; n <= mask; n++ {
+		if t[i] == key {
+			return i
+		}
+		i = (i + 1) & mask
+	}
+	return -1
+}
+fn counted_exit(t []int, key int, mask int) int {
+	mut i := key & mask
+	mut probes := 0
+	for {
+		if t[i] == key {
+			return i
+		}
+		probes++
+		if probes > mask {
+			break
+		}
+		i = (i + 1) & mask
+	}
+	return -1
+}
+fn counted_cond(t []int, mask int) int {
+	mut i := 0
+	mut probes := 0
+	for probes < t.len && t[i] != 0 {
+		probes += 1
+		i = (i + 1) % t.len
+	}
+	return i
+}
+fn counted_down(t []int, key int, mask int) int {
+	mut i := key & mask
+	mut budget := t.len
+	for {
+		if t[i] == key {
+			return i
+		}
+		budget--
+		if budget == 0 {
+			return -1
+		}
+		i = (i + 1) & mask
+	}
+	return -1
+}
+fn (tb &Table) from_start(key int) int {
+	start := key & tb.mask
+	mut i := start
+	for {
+		if tb.slots[i] == key {
+			return i
+		}
+		i = (i + 1) & tb.mask
+		if i == start {
+			break
+		}
+	}
+	return -1
+}
+fn (tb &Table) until_start(key int) int {
+	mut i := key & tb.mask
+	for tb.slots[i] != key && i != ((key - 1) & tb.mask) {
+		i = (i + 1) & tb.mask
+	}
+	return i
+}
+'
+		}
+		'mem-probe-loop-hazard_ring.v' {
+			'module demo
+struct Ring {
+mut:
+	buf   []int
+	head  int
+	tail  int
+	count int
+	mask  int
+}
+fn (mut r Ring) drain() int {
+	mut sum := 0
+	for r.count > 0 {
+		sum += r.buf[r.head]
+		r.head = (r.head + 1) & r.mask
+		r.count--
+	}
+	return sum
+}
+fn (mut r Ring) drain_to_tail() int {
+	mut sum := 0
+	for r.head != r.tail {
+		sum += r.buf[r.head]
+		r.head = (r.head + 1) & r.mask
+	}
+	return sum
+}
+fn (mut r Ring) take(want int) []int {
+	mut out := []int{cap: want}
+	for out.len < want {
+		out << r.buf[r.head]
+		r.head = (r.head + 1) % r.buf.len
+	}
+	return out
+}
+fn (mut r Ring) pop_until_empty() {
+	for {
+		if r.count == 0 {
+			break
+		}
+		println(r.buf[r.head])
+		r.head = (r.head + 1) & r.mask
+		r.count -= 1
+	}
+}
+fn (mut r Ring) pop() int {
+	return 0
+}
+fn consume(mut q Ring, mut jobs []int) {
+	mut i := 0
+	for !q.is_empty() {
+		println(jobs[i])
+		i = (i + 1) % jobs.len
+		q.pop()
+	}
+	for jobs.len > 0 {
+		println(jobs[i])
+		i = (i + 1) % jobs.len
+		jobs.delete(i)
+	}
+}
+fn bfs(mut queue []int, start int, n int) {
+	mut head := 0
+	mut tail := 1
+	queue[0] = start
+	for head != tail {
+		node := queue[head]
+		head = (head + 1) % n
+		if node > 0 {
+			queue[tail] = node - 1
+			tail = (tail + 1) % n
+		}
+	}
+}
+fn event_loop(mut r Ring, fd int) {
+	for {
+		C.read(fd, &r.buf[r.head], 1)
+		r.head = (r.head + 1) & r.mask
+		println(r.buf[r.head])
+	}
+}
+fn receive_loop(events chan int, mut log []int) {
+	mut i := 0
+	for {
+		log[i] += <-events
+		i = (i + 1) & 63
+	}
+}
+fn wait_loop(mut r Ring) {
+	mut i := 0
+	for {
+		r.wait_for_event()
+		println(r.buf[i])
+		i = (i + 1) & r.mask
+	}
+}
+'
+		}
 		'mem-generic-fixed-array-leak_bad.v' {
 			'module demo
 struct SmallBox[T] {
@@ -620,6 +842,7 @@ fn run_memory_collections_case(case_id string, test_name string, check_contains 
 				'mem-conditional-map-destroy-leak': config.Severity.error
 				'mem-nonowning-container-leak':     config.Severity.error
 				'mem-map-delete-exit-leak':         config.Severity.error
+				'mem-probe-loop-hazard':            config.Severity.warn
 			}
 			v_version:            version
 			v_range:              range
@@ -2250,4 +2473,281 @@ fn drain_nested(mut o Outer, mut other Elsewhere) int {
 	}
 	got.sort()
 	assert got == want, 'got ${got} want ${want}'
+}
+
+fn test_probe_loop_hazard_flags_unbounded_wrapping_probe() {
+	run_memory_collections_case('mem-probe-loop-hazard-flags-unbounded-wrapping-probe',
+		'test_probe_loop_hazard_flags_unbounded_wrapping_probe', true)
+}
+
+fn test_probe_loop_hazard_allows_counted_or_start_index_bounded_probe() {
+	run_memory_collections_case('mem-probe-loop-hazard-allows-counted-or-start-index-bounded-probe',
+		'test_probe_loop_hazard_allows_counted_or_start_index_bounded_probe', false)
+}
+
+fn test_probe_loop_hazard_ignores_ring_buffer_and_event_loops() {
+	run_memory_collections_case('mem-probe-loop-hazard-ignores-ring-buffer-and-event-loops',
+		'test_probe_loop_hazard_ignores_ring_buffer_and_event_loops', false)
+}
+
+fn test_probe_loop_hazard_applies_with_gc_enabled() {
+	run_memory_collections_case('mem-probe-loop-hazard-applies-with-gc-enabled',
+		'test_probe_loop_hazard_applies_with_gc_enabled', true)
+}
+
+// assert_probe_loops lints src and compares the lines marked `// probe` with the findings.
+fn assert_probe_loops(src string) {
+	mut scratch := arena.new(chunk_size: 4 * 1024 * 1024)
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	payload := flat.begin_payload_scope()
+	defer { flat.end_payload_scope(payload) }
+	mut p := parser.Parser.new(&pref.Preferences{
+		is_fmt:                         true
+		preserve_comptime_conditionals: true
+	})
+	file := p.parse_text('demo.v', src)
+	assert p.diagnostics.len == 0, '${p.diagnostics}'
+	policy := config.Policy{
+		version: 2
+		rules:   {
+			'mem-probe-loop-hazard': config.Severity.warn
+		}
+	}
+	findings := check_memory_rules('demo.v', src, file, policy)
+	mut want := []int{cap: 64}
+	for i, line in src.split_into_lines() {
+		if line.ends_with('// probe') {
+			want << i + 1
+		}
+	}
+	mut got := []int{cap: 64}
+	for f in findings {
+		assert f.rule_id == 'mem-probe-loop-hazard'
+		got << f.line
+	}
+	got.sort()
+	assert got == want, 'got ${got} want ${want}\n${src}'
+}
+
+fn test_probe_loop_hazard_keeps_exits_on_slot_or_key() {
+	assert_probe_loops('module demo
+struct Map {
+mut:
+	slots []int
+	keys  []string
+	mask  u32
+	count int
+}
+fn (m &Map) eq(slot int, key string) bool {
+	return m.keys[slot] == key
+}
+fn (m &Map) find(key string, hash u32) int {
+	mut i := hash & m.mask
+	mut slot := -1
+	for { // probe
+		slot = m.slots[int(i)]
+		if slot < 0 {
+			break
+		}
+		if m.eq(slot, key) && m.keys[slot].len == key.len {
+			return slot
+		}
+		i = u32((i + u32(1)) & m.mask)
+	}
+	return -1
+}
+fn (mut m Map) put(v int) {
+	mut i := v % m.slots.len
+	for m.slots[i] != 0 && m.slots[i] != v { // probe
+		unsafe {
+			i = (1 + i) % m.slots.len
+		}
+	}
+	m.slots[i] = v
+	m.count++
+}
+fn quadratic(t []int, mask int) int {
+	mut i := 0
+	mut step := 0
+	for { // probe
+		if t[i] == 0 {
+			return i
+		}
+		step++
+		i = (i + step) & mask
+	}
+	return 0
+}
+')
+}
+
+fn test_probe_loop_hazard_reports_the_innermost_loop_once() {
+	assert_probe_loops('module demo
+fn fill(mut t []int, mut u []int, items []int, mask int) {
+	for item in items {
+		mut i := item & mask
+		for { // probe
+			if t[i] == 0 || u[i] == 0 {
+				break
+			}
+			i = (i + 1) & mask
+			i = (i + 1) & mask
+		}
+		t[i] = item
+	}
+	mut j := 0
+	for j < 8 {
+		mut k := j & mask
+		outer: for { // probe
+			for x in items {
+				if x == t[k] {
+					break
+				}
+				if x == 0 {
+					continue outer
+				}
+			}
+			k = (k + 1) & mask
+		}
+		j++
+	}
+	f := fn [t, mask] () {
+		mut i := 0
+		for t[i] != 0 { // probe
+			i = (i + 1) & mask
+		}
+	}
+	f()
+}
+')
+}
+
+fn test_probe_loop_hazard_needs_a_wrapping_read_and_a_real_bound() {
+	assert_probe_loops('module demo
+fn run(mut t []int, mask int, key int) {
+	mut i := 0
+	for {
+		t[i] = key
+		i = (i + 1) & mask
+	}
+	for {
+		if t[key] == 0 {
+			return
+		}
+		i = (i + 1) & mask
+	}
+	for {
+		if t[i] == 0 {
+			return
+		}
+		i = (i + 1) & 7 + 1
+	}
+	mut hits := 0
+	for { // probe
+		if t[i] == key {
+			hits++
+		}
+		i = (i + 1) & mask
+	}
+	start := i
+	for { // probe
+		if t[i] == start {
+			return
+		}
+		i = (i + 1) & mask
+	}
+	for { // probe
+		slot := t[i]
+		if slot == i {
+			return
+		}
+		i = (i + 1) & mask
+	}
+	for i < t.len { // probe
+		if t[i] == 0 {
+			return
+		}
+		i = (i + 1) % t.len
+	}
+}
+')
+}
+
+fn test_probe_loop_hazard_follows_field_indexes_match_and_flags() {
+	assert_probe_loops('module demo
+fn run(mut it Iter, t []int, mask int, args []int) {
+	for it.t[it.pos] != 0 { // probe
+		it.pos = (it.pos + 1) & mask
+	}
+	mut i := 0
+	mut probes := 0
+	for { // probe
+		log(...args)
+		x := find(t[i]) or { continue }
+		y := (find(x) or { 0 }) + 1
+		match t[i] {
+			0 { return }
+			else {}
+		}
+		i = int((u32(i) + 1) & u32(mask))
+	}
+	for {
+		probes++
+		match probes {
+			8 { break }
+			else {}
+		}
+		if t[i] == 0 {
+			return
+		}
+		i = (i + 1) & mask
+	}
+	mut done := false
+	for !done {
+		probes++
+		if probes > mask || t[i] == 0 {
+			done = true
+		}
+		i = (i + 1) & mask
+	}
+	mut searching := true
+	for searching { // probe
+		if t[i] == 0 {
+			searching = false
+		}
+		i = (i + 1) & mask
+	}
+}
+')
+}
+
+fn test_probe_loop_hazard_tells_a_shrinking_slice_from_a_loaded_slot() {
+	assert_probe_loops('module demo
+fn run(t []Entry, mut queue []int, mask int, key string) {
+	mut i := 0
+	mut e := Entry{}
+	mut n := 0
+	for { // probe
+		e = t[i]
+		n = t[i].key.len
+		if e.len == 0 || n == 0 || e.is_empty() {
+			return
+		}
+		i = (i + 1) & mask
+	}
+	for queue.len > 0 {
+		println(queue[i])
+		i = (i + 1) & mask
+		queue = queue[1..]
+	}
+	mut pending := 1
+	for pending > 0 {
+		println(queue[i])
+		i = (i + 1) & mask
+		pending = backlog()
+	}
+}
+')
 }
