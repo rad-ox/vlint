@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "vlint-rules-memory-alloc"
-intent = "Detect allocation and ownership hazards in string, array, map and builder operations, including version-aware loop allocations and defer captures, arena-aware buffer leak checks, and direct heap allocations inside *_into functions."
+intent = "Detect allocation and ownership hazards in string, array, map and builder operations, including version-aware loop allocations and defer captures, arena-aware buffer leak checks, and direct heap allocations inside *_into functions, and string interpolations passed directly to print functions outside loops."
 
 [use]
 profile = "vlint-cli@1"
@@ -233,8 +233,59 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.mem-interp-sink-leak-flags-interpolation-passed-to-print-outside-loops]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-interp-sink-leak_bad.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["mem-interp-sink-leak"] }
+then.diagnostic_count = 3
+
+[cases.mem-interp-sink-leak-allows-literals-and-freed-locals]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-interp-sink-leak_good.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-interp-sink-leak-leaves-loops-to-mem-loop-alloc]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-interp-sink-leak_loop.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-interp-sink-leak-skips-panic-and-exit-paths]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-interp-sink-leak_cold.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-interp-sink-leak-respects-gc-default]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-interp-sink-leak_bad.v"
+when.gc_none = false
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
 [approval]
-behavior_ref = "dr2b:19aa680801a2"
+behavior_ref = "dr2b:5b148b2d77dc"
 assurance_ref = "dr2a:5a894b56bf18"
 by = "Lukasz Radkiewicz"
-at = 2026-12-21T13:26:37Z
+at = 2026-12-23T18:49:24Z

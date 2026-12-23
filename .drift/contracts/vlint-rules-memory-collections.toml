@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "vlint-rules-memory-collections"
-intent = "Detect version-pinned compiler defects in generic fixed arrays, iterator receivers, result unwrapping and or-block discards, plus unchecked vcalloc and unsigned addition overflow."
+intent = "Detect version-pinned compiler defects in generic fixed arrays, iterator receivers, result unwrapping and or-block discards, plus unchecked vcalloc and unsigned addition overflow, and wrapping hash-table probe loops with no bound on the number of slots visited."
 
 [use]
 profile = "vlint-cli@1"
@@ -367,8 +367,50 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.mem-probe-loop-hazard-flags-unbounded-wrapping-probe]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-probe-loop-hazard_bad.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["mem-probe-loop-hazard"] }
+then.diagnostic_count = 3
+
+[cases.mem-probe-loop-hazard-allows-counted-or-start-index-bounded-probe]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-probe-loop-hazard_good.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-probe-loop-hazard-ignores-ring-buffer-and-event-loops]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-probe-loop-hazard_ring.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-probe-loop-hazard-applies-with-gc-enabled]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-probe-loop-hazard_bad.v"
+when.gc_none = false
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["mem-probe-loop-hazard"] }
+then.diagnostic_count = 3
+
 [approval]
-behavior_ref = "dr2b:bd5e4f4e7cac"
+behavior_ref = "dr2b:281ed67e49c5"
 assurance_ref = "dr2a:a63a68346a33"
 by = "Lukasz Radkiewicz"
-at = 2026-12-22T15:28:54Z
+at = 2026-12-23T18:49:24Z
