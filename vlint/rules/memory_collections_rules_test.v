@@ -2751,3 +2751,308 @@ fn run(t []Entry, mut queue []int, mask int, key string) {
 }
 ')
 }
+
+fn test_probe_loop_hazard_tracks_the_exit_of_each_branch() {
+	assert_probe_loops('module demo
+fn run(t []int, key int) int {
+	mut i := key % t.len
+	mut probes := 0
+	for { // probe
+		probes++
+		if t[i] == key {
+			return i
+		} else if probes == t.len {
+			println(probes)
+		}
+		i = (i + 1) % t.len
+	}
+	for { // probe
+		probes++
+		match true {
+			t[i] == key { return i }
+			probes == t.len { println(probes) }
+			else {}
+		}
+		i = (i + 1) % t.len
+	}
+	for { // probe
+		probes++
+		match t[i] {
+			key {
+				return i
+			}
+			else {
+				if probes == t.len {
+					println(probes)
+				}
+			}
+		}
+		i = (i + 1) % t.len
+	}
+	for {
+		probes++
+		if t[i] == key {
+			return i
+		} else if probes == t.len {
+			break
+		}
+		i = (i + 1) % t.len
+	}
+	for {
+		probes++
+		match true {
+			t[i] == key { return i }
+			probes == t.len { break }
+			else {}
+		}
+		i = (i + 1) % t.len
+	}
+	for { // probe
+		match t[i] == key {
+			true { return i }
+			else {}
+		}
+		i = (i + 1) % t.len
+	}
+	return -1
+}
+')
+}
+
+fn test_probe_loop_hazard_requires_a_bound_that_leaves_alone() {
+	assert_probe_loops('module demo
+fn run(t []int, key int) int {
+	mut i := key % t.len
+	mut probes := 0
+	for { // probe
+		slot := t[i]
+		probes++
+		if slot < 0 {
+			return -1
+		}
+		if probes > 1 && slot == key {
+			return i
+		}
+		i = (i + 1) % t.len
+	}
+	for probes < t.len || t[i] != 0 { // probe
+		probes++
+		i = (i + 1) % t.len
+	}
+	for { // probe
+		probes++
+		if !(probes < t.len || t[i] != key) {
+			break
+		}
+		i = (i + 1) % t.len
+	}
+	for {
+		probes++
+		if !(probes < t.len && t[i] != key) {
+			break
+		}
+		i = (i + 1) % t.len
+	}
+	for probes < t.len && t[i] != 0 {
+		probes++
+		i = (i + 1) % t.len
+	}
+	for {
+		probes++
+		if probes >= t.len || t[i] == 0 {
+			break
+		}
+		i = (i + 1) % t.len
+	}
+	return -1
+}
+')
+}
+
+fn test_probe_loop_hazard_reads_the_or_block_of_an_identifier() {
+	assert_probe_loops('module demo
+pub fn alt(x ?int, t []int, key int) int {
+	mut i := key % t.len
+	return x or {
+		for t[i] != key { // probe
+			i = (i + 1) % t.len
+		}
+		i
+	}
+}
+')
+}
+
+fn test_probe_loop_hazard_ignores_stores_into_an_element_field() {
+	assert_probe_loops('module demo
+struct Entry {
+mut:
+	key  int
+	uses int
+}
+fn run(mut t []Entry, key int, mask int) {
+	mut i := 0
+	for {
+		t[i].key = key
+		(t[i]).uses = 0
+		i = (i + 1) & mask
+		if i == 0 {
+			break
+		}
+	}
+	for { // probe
+		t[i].uses += 1
+		i = (i + 1) & mask
+	}
+}
+')
+}
+
+fn test_probe_loop_hazard_follows_a_comparison_held_in_a_boolean() {
+	assert_probe_loops('module demo
+fn run(t []int, key int) int {
+	mut i := key % t.len
+	mut probes := 0
+	mut done := false
+	for !done {
+		if t[i] == key {
+			return i
+		}
+		probes++
+		done = probes >= t.len
+		i = (i + 1) % t.len
+	}
+	start := i
+	for {
+		if t[i] == key {
+			return i
+		}
+		i = (i + 1) % t.len
+		full := i == start
+		if full {
+			return -1
+		}
+	}
+	for { // probe
+		if t[i] == key {
+			return i
+		}
+		i = (i + 1) % t.len
+		full := i == start
+		println(full)
+	}
+	mut more := true
+	for more {
+		probes++
+		more = probes < t.len
+		i = (i + 1) % t.len
+		println(t[i])
+	}
+	mut stop := false
+	for !stop { // probe
+		stop = t[i] == key
+		i = (i + 1) % t.len
+	}
+	return -1
+}
+')
+}
+
+fn test_probe_loop_hazard_sees_counts_changed_by_wraps_and_refreshes() {
+	assert_probe_loops('module demo
+struct Ring {
+mut:
+	slots []int
+	head  int
+	tail  int
+}
+fn (q &Ring) len() int {
+	return (q.tail + q.slots.len - q.head) % q.slots.len
+}
+fn (q &Ring) is_empty(at int) bool {
+	return q.slots[at] == 0
+}
+fn drain(mut q Ring) {
+	for q.len() > 0 {
+		println(q.slots[q.head])
+		q.head = (q.head + 1) % q.slots.len
+	}
+	for !q.is_empty(q.head) { // probe
+		println(q.slots[q.head])
+		q.head = (q.head + 1) % q.slots.len
+	}
+	for q.slots.len > 0 { // probe
+		println(q.slots[q.head])
+		q.head = (q.head + 1) % q.slots.len
+	}
+}
+fn run(t []int, mut jobs []int) {
+	mut i := 0
+	mut remaining := jobs.len
+	for remaining > 0 {
+		println(t[i] + jobs.pop())
+		i = (i + 1) % t.len
+		remaining = jobs.len
+	}
+	mut queue := jobs.clone()
+	for queue.len > 0 {
+		println(t[i] + queue[0])
+		i = (i + 1) % t.len
+		queue = queue[1..].clone()
+	}
+	mut width := t[0]
+	for width > 0 { // probe
+		println(t[i])
+		i = (i + 1) % t.len
+		width = jobs.len
+	}
+}
+')
+}
+
+fn test_probe_loop_hazard_treats_fread_as_an_event_loop() {
+	assert_probe_loops('module demo
+fn C.fread(voidptr, uint, uint, &C.FILE) uint
+fn C.read(int, voidptr, usize) int
+fn run(fp &C.FILE, log []int) {
+	mut i := 0
+	mut ch := u8(0)
+	for {
+		if C.fread(&ch, 1, 1, fp) == 0 {
+			break
+		}
+		println(log[i] + ch)
+		i = (i + 1) % log.len
+	}
+	for {
+		if C.read(0, &ch, 1) == 0 {
+			break
+		}
+		println(log[i] + ch)
+		i = (i + 1) % log.len
+	}
+}
+')
+}
+
+fn test_probe_loop_hazard_looks_a_bounded_number_of_loops_down() {
+	depth := 40
+	heads := 'for t[i] != 0 { // probe\n'.repeat(depth)
+	tails := 'i = (i + 1) % t.len\n}\n'.repeat(depth)
+	assert_probe_loops('module demo
+fn run(mut t []int) {
+	mut i := 0
+\${heads}\${tails}}
+'.replace('\${heads}', heads).replace('\${tails}', tails))
+}
+
+fn test_probe_loop_hazard_follows_a_long_field_chain() {
+	path := 'q' + '.next'.repeat(200) + '.head'
+	assert_probe_loops('module demo
+fn run(mut q Node, t []int) {
+	for t[\${path}] != 0 { // probe
+		\${path} = (\${path} + 1) % t.len
+	}
+}
+'.replace('\${path}', path))
+}

@@ -1091,9 +1091,11 @@ mut:
 	assigned      map[string]bool
 	mutated       map[string]bool // appended to, passed as mut or changed by a method
 	field_changed map[string]bool
-	cond_vars     map[string]bool // boolean flags the loop condition tests
 	inner_labels  map[string]bool
-	conds         []&MemFlatNode // loop condition and conditions that lead out of the loop
+	lengths       []&MemFlatNode // pairs: variable, container whose length it was given
+	stops         map[string]u8  // flags of the loop condition: 1 ends it when true, 2 when false
+	followed      map[voidptr]u8 // boolean definitions already evaluated
+	following     bool
 	depth         int
 	reads_input   bool
 }
@@ -1109,9 +1111,10 @@ fn (mut s ProbeLoop) free() {
 		s.assigned.free()
 		s.mutated.free()
 		s.field_changed.free()
-		s.cond_vars.free()
 		s.inner_labels.free()
-		s.conds.free()
+		s.lengths.free()
+		s.stops.free()
+		s.followed.free()
 	}
 }
 
@@ -1138,7 +1141,11 @@ fn check_probe_loops(tree &MemFlatTree, sev config.Severity, mut mc MemoryChecke
 // probe_children pushes each child of n once; the flat tree aliases some of them
 // (unsafe block expr, comptime branches, or-block statements, identifier initializers).
 fn probe_children(tree &MemFlatTree, n &MemFlatNode, mut kids []&MemFlatNode) {
+	// An identifier aliases its initializer as expr, but owns its or-block.
 	if n.kind == .ident {
+		for child in n.or_block.stmts {
+			probe_push(tree, child, mut kids)
+		}
 		return
 	}
 	if n.kind !in [.block, .unsafe_expr] {
@@ -1209,17 +1216,15 @@ fn find_probe_loops(tree &MemFlatTree, n &MemFlatNode, sev config.Severity, mut 
 
 fn check_probe_loop(tree &MemFlatTree, n &MemFlatNode, label string, advance_mark int, sev config.Severity, mut w ProbeWalk, mut mc MemoryChecker) {
 	mut s := ProbeLoop{
-		label: label
-		conds: []&MemFlatNode{cap: 8}
+		label:   label
+		lengths: []&MemFlatNode{cap: 4}
 	}
-	unsafe { s.conds.flags.set(.noslices) }
+	unsafe { s.lengths.flags.set(.noslices) }
 	defer { s.free() }
 	for i in advance_mark .. w.advances.len {
 		probe_mark(mut s.advanced, w.advances[i])
 	}
 	if n.has_cond {
-		s.conds << unsafe { n.cond }
-		s.mark_vars(tree, n.cond, mut s.cond_vars, mut w)
 		scan_probe_loop(tree, n.cond, mut s, mut w)
 	}
 	for stmt in n.stmts {
@@ -1237,8 +1242,21 @@ fn check_probe_loop(tree &MemFlatTree, n &MemFlatNode, label string, advance_mar
 	if !probes {
 		return
 	}
-	for cond in s.conds {
-		if s.cond_bounds(cond) {
+	for i := 0; i < s.lengths.len; i += 2 {
+		key := probe_path_key(s.lengths[i + 1])
+		if s.mutated[key] {
+			probe_mark(mut s.refreshed, s.lengths[i])
+		}
+		unsafe { key.free() }
+	}
+	if n.has_cond {
+		if s.forces(n.cond, false) {
+			return
+		}
+		s.mark_stops(n.cond, false)
+	}
+	for stmt in n.stmts {
+		if s.forced_exit(tree, stmt, mut w) {
 			return
 		}
 	}
@@ -1246,21 +1264,15 @@ fn check_probe_loop(tree &MemFlatTree, n &MemFlatNode, label string, advance_mar
 		'wrapping probe loop has no bound on the slots visited and never ends when the table is full and the key is absent; bound the loop by the slot count')
 }
 
-// scan_probe_loop records what the subtree does and reports whether it can leave the loop.
-fn scan_probe_loop(tree &MemFlatTree, n &MemFlatNode, mut s ProbeLoop, mut w ProbeWalk) bool {
-	mut leaves := false
+// probe_nesting bounds how many nested loops a candidate looks into, so that each
+// subtree is scanned a bounded number of times.
+const probe_nesting = 3
+
+// scan_probe_loop records what the subtree reads and changes.
+fn scan_probe_loop(tree &MemFlatTree, n &MemFlatNode, mut s ProbeLoop, mut w ProbeWalk) {
 	match n.kind {
 		.anon_fn, .lambda_expr {
-			return false
-		}
-		.return_stmt, .goto_stmt {
-			leaves = true
-		}
-		.branch_stmt {
-			if n.label == '' {
-				return n.op == .key_break && s.depth == 0
-			}
-			return !s.inner_labels[n.label] && (n.op == .key_break || n.label != s.label)
+			return
 		}
 		.goto_label {
 			s.inner_labels[n.name] = true
@@ -1275,7 +1287,6 @@ fn scan_probe_loop(tree &MemFlatTree, n &MemFlatNode, mut s ProbeLoop, mut w Pro
 			}
 		}
 		.call_expr {
-			leaves = !n.is_method && n.name in ['panic', 'exit']!
 			s.scan_call(n)
 		}
 		.index_expr {
@@ -1294,34 +1305,13 @@ fn scan_probe_loop(tree &MemFlatTree, n &MemFlatNode, mut s ProbeLoop, mut w Pro
 			}
 		}
 		.assign_stmt {
-			return s.scan_assign(tree, n, mut w)
+			s.scan_assign(tree, n, mut w)
+			return
 		}
 		.if_guard_expr {
 			for v in n.vars {
 				probe_mark(mut s.declared, v)
 			}
-		}
-		.if_expr {
-			for b in n.branches {
-				if scan_probe_children(tree, b, mut s, mut w) {
-					leaves = true
-				}
-			}
-			if leaves {
-				for b in n.branches {
-					if voidptr(b.cond) != voidptr(tree.empty) {
-						s.conds << unsafe { b.cond }
-					}
-				}
-			}
-			return leaves
-		}
-		.match_expr {
-			leaves = scan_probe_children(tree, n, mut s, mut w)
-			if leaves {
-				s.conds << unsafe { n }
-			}
-			return leaves
 		}
 		.for_stmt, .for_c_stmt, .for_in_stmt {
 			if n.val_var != '' {
@@ -1330,36 +1320,179 @@ fn scan_probe_loop(tree &MemFlatTree, n &MemFlatNode, mut s ProbeLoop, mut w Pro
 			if n.key_var != '' {
 				s.declared[n.key_var] = true
 			}
+			if s.depth < probe_nesting {
+				s.depth++
+				scan_probe_children(tree, n, mut s, mut w)
+				s.depth--
+			}
+			return
+		}
+		else {}
+	}
+
+	scan_probe_children(tree, n, mut s, mut w)
+}
+
+fn scan_probe_children(tree &MemFlatTree, n &MemFlatNode, mut s ProbeLoop, mut w ProbeWalk) {
+	mark := w.kids.len
+	probe_children(tree, n, mut w.kids)
+	end := w.kids.len
+	for i in mark .. end {
+		child := w.kids[i]
+		scan_probe_loop(tree, child, mut s, mut w)
+	}
+	w.kids.trim(mark)
+}
+
+// scan_probe_target scans a plain store: `t[i].key = v` uses `i` without reading `t[i]`.
+fn scan_probe_target(tree &MemFlatTree, raw &MemFlatNode, mut s ProbeLoop, mut w ProbeWalk) {
+	n := probe_operand(raw)
+	if n.kind == .selector_expr {
+		scan_probe_target(tree, n.expr, mut s, mut w)
+	} else if n.kind == .index_expr && n.index.kind != .range_expr {
+		scan_probe_target(tree, n.left, mut s, mut w)
+		scan_probe_loop(tree, n.index, mut s, mut w)
+	} else {
+		scan_probe_loop(tree, n, mut s, mut w)
+	}
+}
+
+// forced_exit reports whether running n leaves the loop however the slots and keys
+// compare. An or-block only runs on failure, so it never counts.
+fn (mut s ProbeLoop) forced_exit(tree &MemFlatTree, n &MemFlatNode, mut w ProbeWalk) bool {
+	match n.kind {
+		.anon_fn, .lambda_expr {
+			return false
+		}
+		.return_stmt, .goto_stmt {
+			return true
+		}
+		.branch_stmt {
+			if n.label == '' {
+				return n.op == .key_break && s.depth == 0
+			}
+			return !s.inner_labels[n.label] && (n.op == .key_break || n.label != s.label)
+		}
+		.call_expr {
+			if !n.is_method && n.name in ['panic', 'exit']! {
+				return true
+			}
+		}
+		.if_expr {
+			// From the last branch up: `leaves` covers the path where earlier conditions fail.
+			mut leaves := false
+			for i := n.branches.len - 1; i >= 0; i-- {
+				b := n.branches[i]
+				body := s.any_forced_exit(tree, b.stmts, mut w)
+				if voidptr(b.cond) == voidptr(tree.empty) {
+					leaves = body
+					continue
+				}
+				leaves = (body && s.forces(b.cond, true))
+					|| (leaves && (body || s.forces(b.cond, false)))
+			}
+			return leaves
+		}
+		.match_expr {
+			return s.match_exits(tree, n, mut w)
+		}
+		.assign_stmt {
+			if n.op == .assign && n.lefts.len == n.rights.len {
+				for i, lhs in n.lefts {
+					key := probe_path_key(lhs)
+					stop := s.stops[key]
+					unsafe { key.free() }
+					if (stop & 1 != 0 && s.forces(n.rights[i], true))
+						|| (stop & 2 != 0 && s.forces(n.rights[i], false)) {
+						return true
+					}
+				}
+			}
+		}
+		.for_stmt, .for_c_stmt, .for_in_stmt {
+			if s.depth >= probe_nesting {
+				return false
+			}
 			s.depth++
-			leaves = scan_probe_children(tree, n, mut s, mut w)
+			leaves := s.forced_child(tree, n, mut w)
 			s.depth--
 			return leaves
 		}
 		else {}
 	}
 
-	children := scan_probe_children(tree, n, mut s, mut w)
-	return leaves || children
+	return s.forced_child(tree, n, mut w)
 }
 
-fn scan_probe_children(tree &MemFlatTree, n &MemFlatNode, mut s ProbeLoop, mut w ProbeWalk) bool {
+fn (mut s ProbeLoop) forced_child(tree &MemFlatTree, n &MemFlatNode, mut w ProbeWalk) bool {
 	mark := w.kids.len
 	probe_children(tree, n, mut w.kids)
-	end := w.kids.len
+	// probe_children pushes the or-block last.
+	end := w.kids.len - n.or_block.stmts.len
 	mut leaves := false
 	for i in mark .. end {
 		child := w.kids[i]
-		if scan_probe_loop(tree, child, mut s, mut w) {
+		if s.forced_exit(tree, child, mut w) {
 			leaves = true
+			break
 		}
 	}
 	w.kids.trim(mark)
 	return leaves
 }
 
+fn (mut s ProbeLoop) any_forced_exit(tree &MemFlatTree, stmts []&MemFlatNode, mut w ProbeWalk) bool {
+	for stmt in stmts {
+		if s.forced_exit(tree, stmt, mut w) {
+			return true
+		}
+	}
+	return false
+}
+
+fn (mut s ProbeLoop) match_exits(tree &MemFlatTree, n &MemFlatNode, mut w ProbeWalk) bool {
+	// A counter or the index as subject reaches its branches by itself.
+	mut steered := s.has_changing_count(n.cond)
+	for b in n.branches {
+		for value in b.exprs {
+			steered = steered || s.compares_start(n.cond, value)
+		}
+	}
+	mut leaves := false
+	for i := n.branches.len - 1; i >= 0; i-- {
+		b := n.branches[i]
+		body := s.any_forced_exit(tree, b.stmts, mut w)
+		if steered {
+			leaves = leaves || body
+		} else if i == n.branches.len - 1 {
+			// V matches are exhaustive: the last branch takes what is left.
+			leaves = body
+		} else {
+			mut taken := false
+			mut skipped := true
+			for value in b.exprs {
+				taken = taken || s.forces_value(n.cond, value, true)
+				skipped = skipped && s.forces_value(n.cond, value, false)
+			}
+			leaves = (body && taken) || (leaves && (body || skipped))
+		}
+	}
+	return leaves
+}
+
+// forces_value is forces for the test `subject == value` of a match branch.
+fn (mut s ProbeLoop) forces_value(subject &MemFlatNode, value &MemFlatNode, want bool) bool {
+	x := probe_operand(subject)
+	if x.kind == .bool_literal && x.val == 'true' {
+		return s.forces(value, want)
+	}
+	y := probe_operand(value)
+	return y.kind == .bool_literal && s.forces(x, (y.val == 'true') == want)
+}
+
 fn (mut s ProbeLoop) scan_call(n &MemFlatNode) {
 	if probe_name_has_word(n.name, ['read', 'reads', 'readline', 'readv', 'pread', 'recv', 'recvfrom',
-		'recvmsg', 'receive', 'wait', 'waitpid']!) {
+		'recvmsg', 'receive', 'wait', 'waitpid', 'fread']!) {
 		s.reads_input = true
 	}
 	if n.is_method && probe_name_has_word(n.name, ['add', 'advance', 'append', 'clear', 'consume',
@@ -1374,8 +1507,7 @@ fn (mut s ProbeLoop) scan_call(n &MemFlatNode) {
 	}
 }
 
-fn (mut s ProbeLoop) scan_assign(tree &MemFlatTree, n &MemFlatNode, mut w ProbeWalk) bool {
-	mut leaves := false
+fn (mut s ProbeLoop) scan_assign(tree &MemFlatTree, n &MemFlatNode, mut w ProbeWalk) {
 	for i, lhs in n.lefts {
 		if n.op == .decl_assign {
 			probe_mark(mut s.declared, lhs)
@@ -1383,44 +1515,46 @@ fn (mut s ProbeLoop) scan_assign(tree &MemFlatTree, n &MemFlatNode, mut w ProbeW
 		}
 		if n.op != .assign {
 			s.mark_counted(lhs)
+			scan_probe_loop(tree, lhs, mut s, mut w)
 		} else {
 			rhs := if n.lefts.len == n.rights.len { n.rights[i] } else { tree.empty }
 			s.mark_assigned(lhs, rhs)
-			// Setting or clearing a flag of the loop condition leads out of the loop.
-			if probe_operand(rhs).kind == .bool_literal {
-				key := probe_path_key(lhs)
-				leaves = leaves || s.cond_vars[key]
-				unsafe { key.free() }
-			}
-		}
-		// A plain store to `t[i]` does not read the element.
-		if n.op == .assign && lhs.kind == .index_expr {
-			scan_probe_loop(tree, lhs.left, mut s, mut w)
-			scan_probe_loop(tree, lhs.index, mut s, mut w)
-		} else {
-			scan_probe_loop(tree, lhs, mut s, mut w)
+			scan_probe_target(tree, lhs, mut s, mut w)
 		}
 	}
 	for rhs in n.rights {
-		if scan_probe_loop(tree, rhs, mut s, mut w) {
-			leaves = true
-		}
+		scan_probe_loop(tree, rhs, mut s, mut w)
 	}
-	return leaves
 }
 
 fn (mut s ProbeLoop) mark_assigned(lhs &MemFlatNode, rhs &MemFlatNode) {
 	if is_probe_advance(lhs, rhs) {
 		probe_mark(mut s.wrapped, lhs)
+		// Moving `q.head` changes what `q.len()` answers, not the length of any array.
+		target := probe_operand(lhs)
+		if target.kind == .selector_expr {
+			probe_mark(mut s.field_changed, target.expr)
+		}
 		return
 	}
-	value := probe_operand(rhs)
+	mut value := probe_operand(rhs)
 	if value.kind == .infix_expr && value.op in [.plus, .minus]
 		&& (probe_same_path(lhs, value.left) || probe_same_path(lhs, value.right)) {
 		s.mark_counted(lhs)
 		return
 	}
 	probe_mark(mut s.assigned, lhs)
+	if value.kind == .selector_expr && value.field_name == 'len' {
+		s.lengths << unsafe { lhs }
+		s.lengths << unsafe { value.expr }
+	}
+	// `q = q[1..].clone()` shortens q as `q = q[1..]` does.
+	if value.kind == .call_expr && value.is_method && value.name == 'clone' && value.args.len == 0 {
+		copied := probe_operand(value.left)
+		if copied.kind == .index_expr && copied.index.kind == .range_expr {
+			value = copied
+		}
+	}
 	if value.kind == .index_expr && value.index.kind == .range_expr
 		&& probe_same_path(lhs, value.left) {
 		probe_mark(mut s.mutated, lhs)
@@ -1460,26 +1594,23 @@ fn (mut s ProbeLoop) mark_vars(tree &MemFlatTree, raw &MemFlatNode, mut set map[
 	w.kids.trim(mark)
 }
 
-// cond_bounds reports whether a condition that leads out of the loop bounds it: the index
-// is compared with a saved start, or a count or length that changes in the loop is tested.
-fn (s &ProbeLoop) cond_bounds(raw &MemFlatNode) bool {
+// forces reports whether a bound of the loop drives the condition to `want` however the
+// slots and keys compare: the index meets a saved start, or a changing count is tested.
+fn (mut s ProbeLoop) forces(raw &MemFlatNode, want bool) bool {
 	n := probe_operand(raw)
-	if n.kind == .match_expr {
-		for b in n.branches {
-			for value in b.exprs {
-				if s.compares_start(n.cond, value) || s.cond_bounds(value) {
-					return true
-				}
-			}
-		}
-		return s.has_changing_count(n.cond)
+	if n.kind == .bool_literal {
+		return (n.val == 'true') == want
 	}
 	if n.kind == .prefix_expr && n.op == .not {
-		return s.cond_bounds(n.right)
+		return s.forces(n.right, !want)
 	}
 	if n.kind == .infix_expr {
 		if n.op in [.and, .logical_or] {
-			return s.cond_bounds(n.left) || s.cond_bounds(n.right)
+			// A true `&&` and a false `||` need both operands.
+			if (n.op == .and) == want {
+				return s.forces(n.left, want) && s.forces(n.right, want)
+			}
+			return s.forces(n.left, want) || s.forces(n.right, want)
 		}
 		if n.op !in [.eq, .ne, .lt, .le, .gt, .ge] {
 			return false
@@ -1490,7 +1621,64 @@ fn (s &ProbeLoop) cond_bounds(raw &MemFlatNode) bool {
 		}
 		return s.has_changing_count(n.left) || s.has_changing_count(n.right)
 	}
+	if n.kind == .ident {
+		return s.forces_definition(n, want)
+	}
 	return n.kind == .call_expr && s.has_changing_count(n)
+}
+
+// forces_definition follows one `full := i == start` made in the loop and never reassigned.
+fn (mut s ProbeLoop) forces_definition(n &MemFlatNode, want bool) bool {
+	if s.following || !s.declared[n.name] || s.assigned[n.name] || s.counted[n.name] {
+		return false
+	}
+	def := n.bound_var() or { return false }
+	if isnil(def.expr) {
+		return false
+	}
+	key := voidptr(def)
+	mut known := s.followed[key]
+	if known == 0 {
+		s.following = true
+		known = 4
+		if s.forces(def.expr, true) {
+			known |= 1
+		}
+		if s.forces(def.expr, false) {
+			known |= 2
+		}
+		s.following = false
+		s.followed[key] = known
+	}
+	return known & (if want { u8(1) } else { u8(2) }) != 0
+}
+
+// mark_stops records the flags that alone end the loop condition by making it `want`.
+fn (mut s ProbeLoop) mark_stops(raw &MemFlatNode, want bool) {
+	n := probe_operand(raw)
+	if n.kind == .prefix_expr && n.op == .not {
+		s.mark_stops(n.right, !want)
+		return
+	}
+	if n.kind == .infix_expr {
+		if n.op in [.and, .logical_or] {
+			if (n.op == .and) != want {
+				s.mark_stops(n.left, want)
+				s.mark_stops(n.right, want)
+			}
+		} else if n.op in [.eq, .ne] {
+			literal := probe_operand(n.right)
+			if literal.kind == .bool_literal {
+				s.mark_stops(n.left, ((literal.val == 'true') == (n.op == .eq)) == want)
+			}
+		}
+		return
+	}
+	key := probe_path_key(n)
+	if key != '' {
+		s.stops[key] |= if want { u8(1) } else { u8(2) }
+	}
+	unsafe { key.free() }
 }
 
 fn (s &ProbeLoop) compares_start(index &MemFlatNode, other &MemFlatNode) bool {
@@ -1535,8 +1723,8 @@ fn (s &ProbeLoop) has_changing_count(raw &MemFlatNode) bool {
 		return s.has_changing_count(n.left) || s.has_changing_count(n.right)
 	}
 	if n.kind == .call_expr {
-		if !n.is_method || n.name !in ['available', 'count', 'empty', 'is_empty', 'len', 'length',
-			'pending', 'remaining', 'size']! {
+		if !n.is_method || n.args.len > 0 || n.name !in ['available', 'count', 'empty', 'is_empty',
+			'len', 'length', 'pending', 'remaining', 'size']! {
 			return false
 		}
 		base := probe_path_key(n.left)
@@ -1617,13 +1805,27 @@ fn probe_path_key(raw &MemFlatNode) string {
 	if n.kind != .selector_expr {
 		return ''
 	}
-	base := probe_path_key(n.expr)
-	if base == '' {
+	// One builder for the whole chain keeps the copying linear in its length.
+	mut path := strings.new_builder(32)
+	defer { unsafe { path.free() } }
+	if !probe_write_path(n, mut path) {
 		return ''
 	}
-	key := base + '.' + n.field_name
-	unsafe { base.free() }
-	return key
+	return path.str()
+}
+
+fn probe_write_path(raw &MemFlatNode, mut path strings.Builder) bool {
+	n := probe_operand(raw)
+	if n.kind == .ident {
+		path.write_string(n.name)
+		return n.name != ''
+	}
+	if n.kind != .selector_expr || !probe_write_path(n.expr, mut path) {
+		return false
+	}
+	path.write_u8(`.`)
+	path.write_string(n.field_name)
+	return true
 }
 
 fn probe_mark(mut set map[string]bool, target &MemFlatNode) {
