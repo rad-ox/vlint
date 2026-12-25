@@ -27,6 +27,16 @@ const fix_assert = 'module demo\nfn check(n int) {\n\t// vlint:allow(build-prod-
 
 const fix_copy = 'module demo\nimport arrays\nfn f(src []int) []int {\n\tmut dst := []int{cap: src.len}\n\tarrays.copy(mut dst, src)\n\treturn dst\n}\n'
 
+const fix_range_policy = fix_head + '[rules.memory]\nmem-range-clone-leak = "error"\n'
+
+const fix_key_policy = fix_head + '[rules.memory]\nmem-map-key-clone-leak = "error"\n'
+
+const fix_c_fn = 'module demo\nfn C.demo_fn() int\n'
+
+const fix_range_clone = 'module demo\nfn f(s string) string {\n\treturn s[1..].clone()\n}\n'
+
+const fix_key_clone = 'module demo\nfn f(m map[string]int, k string) int {\n\treturn m[k.clone()]\n}\n'
+
 // fix_tree_root creates a fresh lint root with a policy below .build/ and returns its path.
 fn fix_tree_root(name string, policy string, files map[string]string) !string {
 	root := os.join_path(os.getwd(), '.build', 'vlint-fix-${os.getpid()}', name, 'root')
@@ -154,6 +164,15 @@ fn fix_fixture(source string) !FixFixture {
 		}
 		'stale-directive-only-in-buffer' {
 			one(fix_loop_policy, fix_clean)
+		}
+		'stale-directive-after-bodyless-c-fn' {
+			one(fix_loop_policy, fix_c_fn + fix_allow + fix_clean.all_after('module demo\n'))
+		}
+		'string-range-clone-leak' {
+			one(fix_range_policy, fix_range_clone)
+		}
+		'map-key-clone-leak' {
+			one(fix_key_policy, fix_key_clone)
 		}
 		else {
 			error('unknown fixture source ${source}')
@@ -305,6 +324,21 @@ fn test_directive_used_by_another_matrix_entry_is_kept() {
 
 fn test_diff_reads_the_editor_buffer() {
 	run_fix_case('diff-reads-the-editor-buffer', 'test_diff_reads_the_editor_buffer')
+}
+
+fn test_apply_removes_stale_directive_after_bodyless_c_fn() {
+	run_fix_case('apply-removes-stale-directive-after-bodyless-c-fn',
+		'test_apply_removes_stale_directive_after_bodyless_c_fn')
+}
+
+fn test_range_clone_leak_is_only_suggested() {
+	run_fix_case('range-clone-leak-is-only-suggested',
+		'test_range_clone_leak_is_only_suggested')
+}
+
+fn test_map_key_clone_leak_is_only_suggested() {
+	run_fix_case('map-key-clone-leak-is-only-suggested',
+		'test_map_key_clone_leak_is_only_suggested')
 }
 
 // fix_check applies the fixes to one file and returns the report and the written content.
@@ -702,4 +736,94 @@ fn test_result_with_a_new_finding_is_rejected() {
 
 fn test_old_line_skips_removed_lines() {
 	assert [1, 2, 3, 4].map(old_line([2, 3, 6], it)) == [1, 4, 5, 7]
+}
+
+fn test_directive_after_bodyless_c_fn_is_fixed_only_as_a_real_line_comment() {
+	for name, source in {
+		'string':   fix_c_fn + 'const s = "\n' + fix_allow + '"\n'
+		'block':    fix_c_fn + '/*\n' + fix_allow + '*/\nfn a() {}\n'
+		'mixed':    fix_c_fn + '// TODO vlint:allow(mem-loop-alloc): old\nfn a() {}\n'
+		'trailing': 'module demo\nfn C.demo_fn() int ' + fix_allow
+	} {
+		// vlint:allow(mem-loop-alloc): test scratch, reclaimed at exit
+		rep, after := fix_check('c-fn-kept-${name}', fix_loop_policy, source)
+		assert rep.ok, '${name}: ${rep.error_message}'
+		assert rep.fix_count == 0, name
+		assert after == source, name
+	}
+	for name, ending in {
+		'lf':   '\n'
+		'crlf': '\r\n'
+	} {
+		source := (fix_c_fn + fix_allow + 'fn C.other_fn()\n' + fix_allow.trim_right('\n')).replace('\n',
+			ending)
+		// vlint:allow(mem-loop-alloc): test scratch, reclaimed at exit
+		rep, after := fix_check('c-fn-${name}', fix_loop_policy, source)
+		assert rep.ok, rep.error_message
+		assert rep.fix_count == 2, name
+		assert after == (fix_c_fn + 'fn C.other_fn()').replace('\n', ending), name
+	}
+}
+
+// assert_no_fix_offset lints one file and expects findings, none with a fix offset.
+fn assert_no_fix_offset(name string, policy string, content string, findings int) {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	root := fix_tree_root(name, policy, {
+		'a.v': content
+	}) or { panic(err) }
+	defer { fix_remove(root) }
+	pol := config.load_policy(os.join_path(root, 'vlint.toml')) or { panic(err) }
+	report := lint_variant(FixInputs{
+		root: root
+	}, pol, {
+		'a.v': content
+	}, 1)
+	assert report.error_code == ''
+	assert report.findings.len == findings, '${report.findings}'
+	for f in report.findings {
+		assert f.fix_offset == 0, '${f.line}'
+	}
+}
+
+fn test_clone_behind_blanks_or_comments_is_not_suggested() {
+	source := 'module demo\nfn f(mut m map[string]int, s string, k string) {\n\t_ = s[1..] .clone()\n\t_ = s[1..]. clone()\n\t_ = s[1..].clone ()\n\t_ = s[1..].clone( /* c */ )\n\t_ = s[1..]/* c */.clone()\n\t_ = s[1..] // c\n\t\t.clone()\n\tm[k /* c */.clone()] = 1\n\t_ = k .clone() in m\n}\n'
+	policy := fix_range_policy + 'mem-map-key-clone-leak = "error"\n'
+	assert_no_fix_offset('clone-unsafe', policy, source, 8)
+	rep, after := fix_check('clone-unsafe-apply', policy, source)
+	assert rep.ok
+	assert rep.fixes.len == 0
+	assert after == source
+}
+
+fn test_clone_suggestions_cover_reads_writes_and_membership_and_are_never_applied() {
+	source := 'module demo\nfn f(mut m map[string]int, s string, k string, xs []string) {\n' +
+		fix_allow +
+		'\tm[k.clone()] = 1\n\t_ = m[(xs[0].clone())]\n\t_ = k.clone() in m\n\t_ = k.clone() !in m\n\t_ = (s[1..]).clone()\n\t_ = m[s[1..].clone()]\n}\n'
+	policy := fix_loop_policy +
+		'mem-range-clone-leak = "error"\nmem-map-key-clone-leak = "error"\n'
+	rep, after := fix_check('clone-shapes', policy, source)
+	assert rep.ok, rep.error_message
+	assert rep.fix_count == 1
+	// The range and the key rule report the last clone, which gets one suggestion.
+	assert rep.suggestion_count == 6
+	assert after == source.replace(fix_allow, '')
+	lines := after.split_into_lines()
+	mut at := []int{cap: rep.suggestion_count}
+	for f in rep.fixes {
+		if f.mode != .suggestion {
+			continue
+		}
+		at << f.line
+		assert f.expected == '.clone()'
+		assert f.replacement == ''
+		assert f.reason.contains('.clone()')
+		assert f.end_line == f.line
+		assert f.end_col == f.col + f.expected.len
+		assert lines[f.line - 1][f.col - 1..f.end_col - 1] == f.expected
+	}
+	assert at == [3, 4, 5, 6, 7, 8]
+	assert format_fix_text(rep).contains('a.v:3: suggestion [mem-map-key-clone-leak] replace `.clone()` with ``\n')
 }

@@ -39,20 +39,30 @@ fn test_fix_runs_are_reclaimed() {
 			link.free()
 		}
 	}
-	os.write_file(cfg, 'version = 2\n[profile]\ngc_none = true\n[paths]\ninclude = ["**/*.v"]\n[rules.memory]\nmem-loop-alloc = "error"\nmem-copy-zero-len-bug = "error"\n[[matrix]]\nname = "gc"\ngc_none = false\n[[matrix]]\nname = "manual"\n') or {
+	os.write_file(cfg, 'version = 2\n[profile]\ngc_none = true\n[paths]\ninclude = ["**/*.v"]\n[rules.memory]\nmem-loop-alloc = "error"\nmem-copy-zero-len-bug = "error"\nmem-range-clone-leak = "error"\nmem-map-key-clone-leak = "error"\n[[matrix]]\nname = "gc"\ngc_none = false\n[[matrix]]\nname = "manual"\n') or {
 		panic(err)
 	}
 	stale := 'module demo\nimport arrays\n// vlint:allow(mem-loop-alloc): old\nfn f(src []int) []int {\n\tmut dst := []int{cap: src.len}\n\tarrays.copy(mut dst, src)\n\treturn dst\n}\n'
 	other := 'module demo\r\n// vlint:allow(mem-loop-alloc): old\r\nfn g() {}\r\n// vlint:allow(mem-loop-alloc): old'
+	// A directive after a bodyless C declaration, and clones with and without a suggestion.
+	clones := 'module demo\nfn C.demo_fn() int\n// vlint:allow(mem-loop-alloc): old\nfn h(mut m map[string]int, s string, k string) {\n\tm[k.clone()] = 1\n\t_ = k.clone() in m\n\t_ = m[s[1..].clone()]\n\t_ = s[1..] .clone()\n}\n'
+	extra := root + '/clones.v'
+	defer {
+		unsafe {
+			os.rm(extra) or {}
+			extra.free()
+		}
+	}
 	for _ in 0 .. 4 {
 		os.write_file(source, stale) or { panic(err) }
 		os.write_file(sibling, other) or { panic(err) }
+		os.write_file(extra, clones) or { panic(err) }
 		for apply in [false, true, true]! {
 			rep := run_fix(root, cfg, FixOptions{
 				apply: apply
 			})
 			assert rep.ok
-			assert rep.suggestion_count == 1
+			assert rep.suggestion_count == 4
 			json := format_fix_json(rep)
 			text := format_fix_text(rep)
 			assert json.len > 0 && text.len > 0

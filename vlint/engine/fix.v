@@ -9,6 +9,8 @@ import strings
 import time
 import v.flat
 import v.pref
+import v.scanner
+import v.token
 import vlint.config
 
 #include <errno.h>
@@ -24,6 +26,10 @@ $if !windows {
 }
 
 const copy_zero_len_rule = 'mem-copy-zero-len-bug'
+
+const range_clone_rule = 'mem-range-clone-leak'
+
+const map_key_clone_rule = 'mem-map-key-clone-leak'
 
 const allow_marker = 'vlint:allow('
 
@@ -328,8 +334,12 @@ fn analyze_findings(variant string, findings []config.Finding, inputs FixInputs,
 			continue
 		}
 		found.active[line_key(f.file, f.line)] << f.rule_id
-		if f.rule_id == copy_zero_len_rule && f.fix_offset > 0 {
-			add_suggestion(variant, f, inputs.v_sources[f.file], mut found)
+		if f.fix_offset > 0 {
+			if f.rule_id == copy_zero_len_rule {
+				add_suggestion(variant, f, inputs.v_sources[f.file], 'cap', 'len', mut found)
+			} else if f.rule_id == range_clone_rule || f.rule_id == map_key_clone_rule {
+				add_suggestion(variant, f, inputs.v_sources[f.file], '.clone()', '', mut found)
+			}
 		}
 	}
 	found.counts << counts
@@ -371,9 +381,12 @@ fn check_context(inputs FixInputs) ?FixReport {
 	return none
 }
 
-fn add_suggestion(variant string, f config.Finding, src string, mut found FixAnalysis) {
+// add_suggestion proposes to replace expected at the fix offset of f. Two findings at one
+// offset give one suggestion, as their edits would overlap.
+fn add_suggestion(variant string, f config.Finding, src string, expected string, replacement string, mut found FixAnalysis) {
 	at := f.fix_offset - 1
-	if at > src.len - 3 || unsafe { src.substr_unsafe(at, at + 3) } != 'cap' {
+	if at > src.len - expected.len
+		|| unsafe { src.substr_unsafe(at, at + expected.len) } != expected {
 		return
 	}
 	key := '${f.file}\x00${at}'
@@ -411,10 +424,10 @@ fn add_suggestion(variant string, f config.Finding, src string, mut found FixAna
 		line:        low + 1
 		col:         col
 		end_line:    low + 1
-		end_col:     col + 3
+		end_col:     col + expected.len
 		rule_id:     f.rule_id
-		expected:    'cap'
-		replacement: 'len'
+		expected:    expected
+		replacement: replacement
 		reason:      f.message
 	}
 }
@@ -489,21 +502,36 @@ fn has_second_comment(text string) bool {
 	return false
 }
 
-// comment_offsets returns where the comments of src start, as the parser's scanner sees
-// them: a directive inside a string or a block comment is not one of them.
-fn comment_offsets(path string, src string) map[int]bool {
+// comment_offsets reports which of the wanted offsets, ascending apart from -1, start a
+// comment: a directive inside a string or a block comment does not. It asks the scanner,
+// as the comments of the parser lack the one after a bodyless `fn C.` declaration.
+fn comment_offsets(src string, wanted []int) []bool {
+	mut comments := []bool{len: wanted.len}
+	// The preferences and the scanner do not free what they allocate.
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
 	mut prefs := pref.new_preferences()
-	prefs.is_fmt = true
-	prefs.preserve_comptime_conditionals = true
-	payload := flat.begin_payload_scope()
-	mut p := new_file_parser(prefs, src)
-	a := parse_lint_source(mut p, '', path, src)
-	mut offsets := map[int]bool{}
-	for comment in a.comments {
-		offsets[comment.pos.offset] = true
+	mut s := scanner.new_scanner(prefs, .scan_comments)
+	s.init(token.File.unindexed('', src.len), src)
+	mut next := 0
+	for {
+		tok := s.scan()
+		if tok == .eof {
+			break
+		}
+		if tok != .comment {
+			continue
+		}
+		for next < wanted.len && wanted[next] < s.pos {
+			next++
+		}
+		if next < wanted.len && wanted[next] == s.pos {
+			comments[next] = true
+		}
 	}
-	flat.end_payload_scope(payload)
-	return offsets
+	return comments
 }
 
 // remove_stale_directives adds the automatic fixes of one file and returns its new content.
@@ -535,7 +563,17 @@ fn remove_stale_directives(path string, src string, variants []FixVariant, mut f
 		return none
 	}
 	starts := line_offsets(src)
-	comments := comment_offsets(path, src)
+	// Where the comment of each removable directive starts, or -1.
+	mut at := []int{len: allows.len, init: -1}
+	for i, a in allows {
+		if stale[i] {
+			comment := directive_comment_at(line_text(src, starts, a.line - 1))
+			if comment >= 0 {
+				at[i] = starts[a.line - 1] + comment
+			}
+		}
+	}
+	comments := comment_offsets(src, at)
 	mut removed := []int{cap: candidates}
 	mut chosen := []InlineAllow{cap: candidates}
 	// The rule of the nearest kept directive above, through removed lines only.
@@ -546,17 +584,12 @@ fn remove_stale_directives(path string, src string, variants []FixVariant, mut f
 			above = ''
 		}
 		last_line = a.line
-		mut remove := stale[i]
+		mut remove := comments[i]
 		// Directives on neighbouring lines cover a common line.
 		for neighbour in [a.line - 1, a.line + 1]! {
 			if neighbour in by_line && !stale[by_line[neighbour]] {
 				remove = false
 			}
-		}
-		if remove {
-			text := line_text(src, starts, a.line - 1)
-			comment := directive_comment_at(text)
-			remove = comment >= 0 && starts[a.line - 1] + comment in comments
 		}
 		// A file without a final newline ends unterminated only if the newline before its last
 		// line can go too. After an empty line it cannot, so that directive stays.
