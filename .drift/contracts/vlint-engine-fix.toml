@@ -136,6 +136,46 @@ then.first_line = 2
 then.applied_files = []
 then.file_after = "module demo\nfn a() int {\n\treturn 1\n}\n"
 
+[cases.apply-removes-stale-directive-after-bodyless-c-fn]
+at = ["unit"]
+when.operation = "fix-apply"
+when.source = "stale-directive-after-bodyless-c-fn"
+then.exit_code = 0
+then.ok = true
+then.fix_count = 1
+then.applied_files = ["a.v"]
+then.file_after = "module demo\nfn C.demo_fn() int\nfn a() int {\n\treturn 1\n}\n"
+
+[cases.range-clone-leak-is-only-suggested]
+at = ["unit"]
+writes = []
+when.operation = "fix-apply"
+when.source = "string-range-clone-leak"
+then.exit_code = 0
+then.ok = true
+then.fix_count = 0
+then.suggestion_count = 1
+then.first_mode = "suggestion"
+then.first_rule = "mem-range-clone-leak"
+then.first_expected = ".clone()"
+then.first_replacement = ""
+then.applied_files = []
+
+[cases.map-key-clone-leak-is-only-suggested]
+at = ["unit"]
+writes = []
+when.operation = "fix-apply"
+when.source = "map-key-clone-leak"
+then.exit_code = 0
+then.ok = true
+then.fix_count = 0
+then.suggestion_count = 1
+then.first_mode = "suggestion"
+then.first_rule = "mem-map-key-clone-leak"
+then.first_expected = ".clone()"
+then.first_replacement = ""
+then.applied_files = []
+
 [decisions.fix-diff-exit]
 kind = "choice"
 ask = "What exit code does vlint fix --diff return when automatic fixes are pending?"
@@ -148,7 +188,7 @@ options.always-zero = { does = "Return 0 for a successful preview, with or witho
 options.one-when-pending = { does = "Return 1 when automatic fixes are pending, like a format check.", complexity = "1/4", effort_h = 0.1, risk = "2/4", undo = "easy" }
 
 [approval]
-behavior_ref = "dr2b:4966e0f058a4"
+behavior_ref = "dr2b:9d10986df974"
 assurance_ref = "dr2a:e44869d350d4"
 by = "Lukasz Radkiewicz"
-at = 2026-12-22T18:12:10Z
+at = 2026-12-25T21:49:48Z
