@@ -1,6 +1,10 @@
 module engine
 
+import arena
 import os
+import v.flat
+import v.parser
+import v.pref
 import vlint.config
 import vlint.rules
 
@@ -204,5 +208,136 @@ fn test_build_prod_search_is_reclaimed_without_an_arena() {
 			release_build_analysis(analysis)
 		}
 		unsafe { sources.free() }
+	}
+}
+
+// Parameters, views, shallow clones, guards, borrowed appends, cleared slices and
+// loop element frees across branches, fallbacks and deferred exits.
+const traced_slice_flow_source = 'module demo
+fn borrow(xs []string, a string, pick bool) ! {
+	mut out := xs.clone()
+	defer { unsafe { out.free() } }
+	out << a
+	if pick {
+		out = xs[..1]
+		return
+	}
+	if head := xs[..1] {
+		unsafe { head.free() }
+	}
+	risky() or { out << a }
+	risky()!
+	out.clear()
+	out << a
+	out << a
+	out << a
+	out << a
+}
+fn release(src string, n int) {
+	mut xs := src.split(",")
+	for i, x in xs {
+		if i == 1 {
+			unsafe { x.free() }
+			break
+		} else if i == 2 {
+			unsafe { xs[i].free() }
+			continue
+		}
+		defer { unsafe { x.free() } }
+	}
+	unsafe { xs.free() }
+	xs.clear()
+	for x in xs {
+		unsafe { x.free() }
+	}
+	unsafe { xs.free() }
+}
+fn parameter(xs []string) {
+	unsafe { xs.free() }
+}
+'
+
+fn traced_slice_flow_policy() config.Policy {
+	return config.Policy{
+		version: 2
+		gc_none: true
+		rules:   {
+			'mem-borrowed-slice-uaf': config.Severity.error
+			'mem-elem-deep-free-uaf': config.Severity.error
+		}
+	}
+}
+
+fn test_traced_slice_flows_are_reclaimed_serial_and_parallel() {
+	policy := traced_slice_flow_policy()
+	sources := {
+		'a/check.v': traced_slice_flow_source
+		'b/check.v': traced_slice_flow_source
+	}
+	build := map[string]string{}
+	defer {
+		unsafe {
+			policy.rules.free()
+			sources.free()
+			build.free()
+		}
+	}
+	for jobs in [1, 2, 1, 2] {
+		rep := run_on_memory_with_options(policy, sources, build, '', RunOptions{
+			max_jobs: jobs
+			trace:    true
+		})
+		assert rep.findings.len == 10
+		for f in rep.findings {
+			assert f.reason in ['borrowed-slice', 'elem-deep-free']
+			assert f.related.len > 0
+			assert f.related_ordered
+		}
+		json := format_json(rep)
+		sarif := format_sarif(rep)
+		unsafe {
+			json.free()
+			sarif.free()
+		}
+		release_traced_report(rep)
+	}
+}
+
+// No engine arena around the check: the rule pass has to reclaim its trace itself.
+fn test_traced_slice_flows_are_reclaimed_without_an_arena() {
+	policy := traced_slice_flow_policy()
+	mut inputs := arena.new()
+	defer { inputs.free() }
+	inputs.push()
+	mut p := parser.Parser.new(&pref.Preferences{
+		is_fmt:                         true
+		preserve_comptime_conditionals: true
+	})
+	payload := flat.begin_payload_scope()
+	ast := p.parse_text('check.v', traced_slice_flow_source)
+	sources := {
+		'check.v': traced_slice_flow_source
+	}
+	// The unused cross-file facts are inputs too; only the check runs outside.
+	mut storage := rules.StorageProgram{}
+	plain := rules.FileLintContext{}
+	traced := rules.FileLintContext{
+		trace: true
+	}
+	inputs.pop()
+	defer {
+		flat.end_payload_scope(payload)
+		unsafe { policy.rules.free() }
+	}
+	for trace in [false, true, true] {
+		findings := rules.check_parsed_file('', 'check.v', traced_slice_flow_source, ast,
+			unsafe { nil }, sources, policy, mut storage, if trace { traced } else { plain })
+		assert findings.len == 5
+		for f in findings {
+			assert (f.related.len > 0) == trace
+			f.free_trace()
+			unsafe { f.fingerprint.free() }
+		}
+		unsafe { findings.free() }
 	}
 }
