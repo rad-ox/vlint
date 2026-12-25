@@ -2,6 +2,12 @@
 
 User-visible changes, newest release first.
 
+## 0.5.2 — 2026-12-25
+
+- Add `mem-const-cap-grow-leak` (`memory_core`, all V versions, `-gc none`): a slice initialized with a constant `cap:` and appended with `<<` in a loop without `flags.set(.noslices)` leaks every superseded backing array when it grows past `cap`. Because an outer caller-owned arena cannot be seen locally, the rule is `off` in templates; enable it in `[rules.memory]` for non-arena `-gc none` codebases.
+- Fix `-gc none` leaks and inline-table ownership bugs in `vlint/config/toml.v`: set `.noslices` on growing parser slices (`rules_raw`, `raw_overrides`, `items`, `tbl`, `parts`) and fix `ok` placement in inline-table parsing so malformed inline tables do not leak and empty `rules = {}` tables are not freed prematurely.
+- Hardening & CI: add `make tsan` (ThreadSanitizer on parallel engine shards and CLI), expand `make lsan` (all rules, `--trace`, `--matrix`, `fix`, full policy parsing, and CLI binary), and add `make fuzz` (seeded ASan+LSan+UBSan fuzzer on config, engine, fix, and serial/parallel determinism).
+
 ## 0.5.1 — 2026-12-25
 
 - Add `mem-probe-loop-hazard` (`memory_collections`, all V versions, GC or `-gc none`): a `for {}` or `for cond {}` loop that advances an index with `(i + step) & mask` or `(i + step) % n`, reads an array element with it, and has no bound on the slots visited never ends when the table is full and the key is absent. A load factor guaranteed elsewhere cannot be seen, so the rule is `off` in templates; enable it in `[rules.memory]`.
