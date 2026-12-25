@@ -4,7 +4,7 @@
 # in an explicit manifest file (Mechanism vs Policy: zero hardcoded repo lists).
 #
 # Usage:
-#   scripts/ab_corpus.sh --bin-a <path> --bin-b <path> --manifest <file> --config-a <toml> --config-b <toml> [--work-dir <dir>] [--runs <N>]
+#   scripts/ab_corpus.sh --bin-a <path> --bin-b <path> --manifest <file> --config-a <toml> --config-b <toml> [--work-dir <dir>] [--runs <N>] [--summary-json <path>]
 #
 # Manifest format (one entry per line, '#' comments ignored):
 #   <owner/repo> <commit-sha-or-HEAD>
@@ -22,6 +22,11 @@
 #
 # Findings present on one side only, keyed by (file, rule_id, fingerprint) with
 # multiplicity, are listed and saved to <work-dir>/changed_findings.json.
+#
+# --summary-json <path> also writes, for precision (VP/FP) tracking, the error,
+# warn and total finding counts before (A) and after (B) per rule, per
+# repository and overall, from the same source as the table. A non-empty
+# error_code_before/after marks a repository whose counts are incomplete.
 set -euo pipefail
 
 BIN_A=""
@@ -31,6 +36,7 @@ CFG_A=""
 CFG_B=""
 WORK_DIR="/tmp/vlint-ab-corpus"
 RUNS=1
+SUMMARY_JSON=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -52,8 +58,14 @@ while [ $# -gt 0 ]; do
         exit 2
       fi
       shift 2 ;;
+    --summary-json)
+      if [ $# -lt 2 ] || [ -z "$2" ] || [ -d "$2" ]; then
+        echo "ab_corpus.sh: --summary-json requires a file path" >&2
+        exit 2
+      fi
+      SUMMARY_JSON="$2"; shift 2 ;;
     -h|--help)
-      sed -n '2,24p' "$0"
+      sed -n '2,29p' "$0"
       exit 0
       ;;
     *)
@@ -171,12 +183,12 @@ while read -r slug ref _rest; do
   REPORT_ARGS+=("$slug" "$commit")
 done < "$MANIFEST"
 
-python3 - "$WORK_DIR" "$RUNS" "${REPORT_ARGS[@]}" <<'PY'
+python3 - "$WORK_DIR" "$RUNS" "$SUMMARY_JSON" "${REPORT_ARGS[@]}" <<'PY'
 import json, os, sys
 
-base, runs = sys.argv[1], int(sys.argv[2])
+base, runs, summary_path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 # Only the repositories of this run: the work directory may hold older results.
-commits = dict(zip(sys.argv[3::2], sys.argv[4::2]))
+commits = dict(zip(sys.argv[4::2], sys.argv[5::2]))
 slugs = sorted(commits, key=lambda s: s.replace("/", "__"))
 
 def percentile(samples, p):
@@ -200,14 +212,19 @@ def load(side, slug):
         findings.setdefault(key, []).append(
             {k: it[k] for k in ("line", "col", "severity", "message")})
     # The summary has one row per rule and severity.
-    rules = {}
+    rules, severities = {}, {}
     for it in sdata.get("rules", []):
         rules[it["rule_id"]] = rules.get(it["rule_id"], 0) + it["count"]
+        by_rule = severities.setdefault(it["rule_id"], {})
+        by_rule[it["severity"]] = by_rule.get(it["severity"], 0) + it["count"]
     if runs > 1:
         # Count run 1 itself: summary.json comes from a further, untimed run.
-        summary, rules = rules, {}
+        summary, rules, severities = rules, {}, {}
         for (_, rid, _), occurrences in findings.items():
             rules[rid] = rules.get(rid, 0) + len(occurrences)
+            by_rule = severities.setdefault(rid, {})
+            for o in occurrences:
+                by_rule[o["severity"]] = by_rule.get(o["severity"], 0) + 1
         if summary != rules:
             sys.exit(f"ab_corpus.sh: diagnostics differ between repeated runs of side {side} for {slug}: "
                      f"per-rule counts of {d}/summary.json disagree with run 1 ({d}/full.json)")
@@ -217,6 +234,7 @@ def load(side, slug):
         "p95": percentile(elapsed, 95),
         "rss": max(int(kb) for _, kb in samples) // 1024,
         "rules": rules,
+        "severities": severities,
         "findings": findings,
         "error_code": full.get("error_code", ""),
     }
@@ -291,4 +309,45 @@ with open(path, "w") as out:
     json.dump({"repositories": report}, out, indent=2)
     out.write("\n")
 print(f"saved: {path}")
+
+def counts(by_severity):
+    error, warn = by_severity.get("error", 0), by_severity.get("warn", 0)
+    return {"error": error, "warn": warn, "total": error + warn}
+
+def merged(maps):
+    out = {}
+    for m in maps:
+        for key, n in m.items():
+            out[key] = out.get(key, 0) + n
+    return out
+
+def before_after(a_rules, b_rules):
+    """Total findings and per-rule rows for {rule_id: {severity: count}} maps."""
+    return {
+        "total_findings": {"before": counts(merged(a_rules.values())),
+                           "after": counts(merged(b_rules.values()))},
+        "rules": [{"rule_id": rid, "before": counts(a_rules.get(rid, {})),
+                   "after": counts(b_rules.get(rid, {}))}
+                  for rid in sorted(set(a_rules) | set(b_rules))],
+    }
+
+if summary_path:
+    total_a, total_b, repositories = {}, {}, []
+    for slug in slugs:
+        a, b = results[slug]
+        for total, side in ((total_a, a), (total_b, b)):
+            for rid, by_severity in side["severities"].items():
+                total[rid] = merged((total.get(rid, {}), by_severity))
+        repositories.append({
+            "repo": slug, "commit": commits[slug],
+            "rc_before": int(a["rc"]), "rc_after": int(b["rc"]),
+            "error_code_before": a["error_code"], "error_code_after": b["error_code"],
+            **before_after(a["severities"], b["severities"]),
+        })
+    os.makedirs(os.path.dirname(os.path.abspath(summary_path)), exist_ok=True)
+    with open(summary_path, "w") as out:
+        json.dump({"schema": "vlint-ab-summary/1", "runs": runs,
+                   **before_after(total_a, total_b), "repositories": repositories},
+                  out, indent=2)
+        out.write("\n")
 PY
