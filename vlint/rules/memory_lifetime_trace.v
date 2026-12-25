@@ -2,10 +2,11 @@ module rules
 
 import vlint.config
 
-// --trace bookkeeping for mem-push-free-uaf. The lifetime checker keeps states as
-// bit masks without positions, so the sites are recorded here, on paths that are
-// forked, joined and dropped exactly where the facts are. Every checker hook does
-// nothing when c.trace is nil.
+// --trace bookkeeping for mem-push-free-uaf, mem-borrowed-slice-uaf and
+// mem-elem-deep-free-uaf. The lifetime checker keeps states as bit masks without
+// positions, so the sites are recorded here, on paths that are forked, joined and
+// dropped exactly where the facts are. Every checker hook does nothing when
+// c.trace is nil.
 
 // Set 0 is empty; set 1 stands for a value whose own copy was not seen.
 const lifetime_unknown_origin = u32(1)
@@ -13,21 +14,29 @@ const lifetime_unknown_origin = u32(1)
 const lifetime_origin_message = 'the value receives its own copy here'
 const lifetime_append_message = 'the value is appended here'
 const lifetime_map_message = 'the value is assigned to a map entry here'
+const lifetime_borrow_message = 'borrowed elements enter the slice here'
+const lifetime_parameter_message = 'the caller passes borrowed elements here'
+const lifetime_clone_message = 'the shallow copy shares its elements here'
+const lifetime_borrowed_append_message = 'a borrowed string is appended here'
+const lifetime_element_free_message = 'an element is freed in a loop here'
 
 enum LifetimeSiteKind {
 	empty
 	unknown
 	origin
 	retained
+	borrowed
+	element_free
 	both
 }
 
 // LifetimeSite is a node of a shared, immutable set: a leaf or the union of two sets.
 struct LifetimeSite {
-	kind  LifetimeSiteKind
-	node  &MemFlatNode = unsafe { nil }
-	left  u32
-	right u32
+	kind    LifetimeSiteKind
+	node    &MemFlatNode = unsafe { nil }
+	message string // Borrow sites only; always a literal.
+	left    u32
+	right   u32
 }
 
 @[heap]
@@ -35,6 +44,8 @@ struct LifetimePath {
 mut:
 	origins map[uint]u32 // Binding to set; an absent binding has an unknown origin.
 	stores  map[uint]u32 // Binding to the stores that retain it.
+	borrows map[uint]u32 // Slice binding to the sites that brought borrowed elements.
+	freed   map[uint]u32 // Slice binding to the loop frees of its elements.
 	reached bool
 }
 
@@ -44,7 +55,10 @@ mut:
 	sites []LifetimeSite
 	path  &LifetimePath = unsafe { nil } // The path being walked.
 	exits []&LifetimePath // One per enclosing loop, like LifetimeChecker.loops.
-	frees map[u64]u32     // Free position to the sites of every visit.
+	// Free position to the sites of every visit, one map per rule.
+	frees          map[u64]u32
+	borrowed_frees map[u64]u32
+	deep_frees     map[u64]u32
 }
 
 fn new_lifetime_trace() &LifetimeTrace {
@@ -73,6 +87,8 @@ fn free_lifetime_path(path &LifetimePath) {
 	unsafe {
 		path.origins.free()
 		path.stores.free()
+		path.borrows.free()
+		path.freed.free()
 		free(path)
 	}
 }
@@ -89,6 +105,8 @@ fn free_lifetime_trace(t &LifetimeTrace) {
 		t.exits.free()
 		t.sites.free()
 		t.frees.free()
+		t.borrowed_frees.free()
+		t.deep_frees.free()
 		free(t)
 	}
 }
@@ -125,9 +143,13 @@ fn (mut t LifetimeTrace) merge(into &LifetimePath, from &LifetimePath) {
 		unsafe {
 			dst.origins.free()
 			dst.stores.free()
+			dst.borrows.free()
+			dst.freed.free()
 		}
 		dst.origins = from.origins.clone()
 		dst.stores = from.stores.clone()
+		dst.borrows = from.borrows.clone()
+		dst.freed = from.freed.clone()
 		dst.reached = true
 		return
 	}
@@ -142,25 +164,70 @@ fn (mut t LifetimeTrace) merge(into &LifetimePath, from &LifetimePath) {
 	for key, set in from.stores {
 		dst.stores[key] = t.union_of(dst.stores[key], set)
 	}
+	for key, set in from.borrows {
+		dst.borrows[key] = t.union_of(dst.borrows[key], set)
+	}
+	for key, set in from.freed {
+		dst.freed[key] = t.union_of(dst.freed[key], set)
+	}
 }
 
 fn clone_lifetime_path(path &LifetimePath) &LifetimePath {
 	return &LifetimePath{
 		origins: path.origins.clone()
 		stores:  path.stores.clone()
+		borrows: path.borrows.clone()
+		freed:   path.freed.clone()
 		reached: path.reached
 	}
 }
 
 // trace_begin_function starts on a reached path without the facts of the previous
-// function; the sites and frees stay file-wide.
-fn (mut c LifetimeChecker) trace_begin_function() {
+// function; the sites and frees stay file-wide. []string parameters arrive borrowed.
+fn (mut c LifetimeChecker) trace_begin_function(params []&MemFlatNode) {
 	if isnil(c.trace) {
 		return
 	}
 	c.trace_continue_with(&LifetimePath{
 		reached: true
 	})
+	for param in params {
+		if param.typ.idx() == '[]string' {
+			c.trace_borrow(uint(param), param, lifetime_parameter_message)
+		}
+	}
+}
+
+// trace_borrow records a place where borrowed elements enter a []string.
+fn (mut c LifetimeChecker) trace_borrow(key uint, node &MemFlatNode, message string) {
+	if isnil(c.trace) || c.borrowed_slice_sev == .off || key == 0 {
+		return
+	}
+	c.trace.sites << LifetimeSite{
+		kind:    .borrowed
+		node:    unsafe { node }
+		message: message
+	}
+	leaf := u32(c.trace.sites.len - 1)
+	c.trace.path.borrows[key] = c.trace.union_of(c.trace.path.borrows[key], leaf)
+}
+
+// trace_element_free records a loop free of an element of the slice bound to key.
+fn (mut c LifetimeChecker) trace_element_free(key uint, call &MemFlatNode) {
+	if isnil(c.trace) || key == 0 {
+		return
+	}
+	leaf := c.trace.leaf(.element_free, call)
+	c.trace.path.freed[key] = c.trace.union_of(c.trace.path.freed[key], leaf)
+}
+
+// trace_clear drops the element facts of a cleared slice.
+fn (mut c LifetimeChecker) trace_clear(key uint) {
+	if isnil(c.trace) {
+		return
+	}
+	c.trace.path.borrows.delete(key)
+	c.trace.path.freed.delete(key)
 }
 
 // trace_fork saves a copy of the current path before the checker walks an arm.
@@ -244,6 +311,7 @@ fn (mut c LifetimeChecker) trace_forget(key uint) {
 	}
 	c.trace.path.origins.delete(key)
 	c.trace.path.stores.delete(key)
+	c.trace_clear(key)
 }
 
 fn (mut c LifetimeChecker) trace_store(rhs &MemFlatNode, site &MemFlatNode) {
@@ -269,7 +337,7 @@ fn unwrap_lifetime_value(raw &MemFlatNode) &MemFlatNode {
 // trace_sources reads the origins behind assigned identifiers before any destination
 // of the statement changes, so paired assignments see the old values.
 fn (c &LifetimeChecker) trace_sources(stmt &MemFlatNode) []u32 {
-	if isnil(c.trace) || stmt.op !in [.decl_assign, .assign] {
+	if isnil(c.trace) || c.push_free_sev == .off || stmt.op !in [.decl_assign, .assign] {
 		return []u32{}
 	}
 	mut sources := []u32{len: stmt.rights.len, init: lifetime_unknown_origin}
@@ -289,20 +357,32 @@ fn (mut c LifetimeChecker) trace_assign(stmt &MemFlatNode, lhs &MemFlatNode, rhs
 	}
 	value := unwrap_lifetime_value(rhs)
 	mut origin := lifetime_unknown_origin
-	if stmt.op == .decl_assign || stmt.op == .assign {
+	// Read the source facts before the destination, which may be the same, is forgotten.
+	shares := value.kind == .call_expr && value.is_method && value.name == 'clone'
+		&& value.args.len == 0
+		&& facts[lifetime_binding(value.left)] & (lifetime_slice & ~lifetime_empty) != 0
+	// Only mem-push-free-uaf asks whether a value has its own copy.
+	copies := c.push_free_sev != .off
+	if copies && (stmt.op == .decl_assign || stmt.op == .assign) {
 		if value.kind == .ident {
 			// Moving a value keeps the place where it was copied.
 			origin = source
 		} else if c.is_own_copy(value, state, facts) {
 			origin = c.trace.leaf(.origin, lhs)
 		}
-	} else if stmt.op == .plus_assign && c.tree.memory_expr_type(lhs, 12).idx() == 'string' {
+	} else if copies && stmt.op == .plus_assign
+		&& c.tree.memory_expr_type(lhs, 12).idx() == 'string' {
 		// Appending to a string builds a new one.
 		origin = c.trace.leaf(.origin, lhs)
 	}
 	c.trace_forget(key)
 	if origin != lifetime_unknown_origin {
 		c.trace.path.origins[key] = origin
+	}
+	if state & lifetime_borrowed != 0 {
+		c.trace_borrow(key, lhs, lifetime_borrow_message)
+	} else if shares {
+		c.trace_borrow(key, lhs, lifetime_clone_message)
 	}
 }
 
@@ -380,26 +460,54 @@ fn (mut c LifetimeChecker) trace_free(call &MemFlatNode, key uint, facts map[uin
 	c.trace.frees[at] = c.trace.union_of(c.trace.frees[at], set)
 }
 
+fn lifetime_position(line int, col int) u64 {
+	return (u64(u32(line)) << 32) | u64(u32(col))
+}
+
+// trace_borrowed_free records the borrow sites behind one visit of a deep free.
+fn (mut c LifetimeChecker) trace_borrowed_free(call &MemFlatNode, key uint) {
+	if isnil(c.trace) || c.borrowed_slice_sev == .off {
+		return
+	}
+	at := lifetime_position(call.pos.line_nr, call.pos.col)
+	c.trace.borrowed_frees[at] = c.trace.union_of(c.trace.borrowed_frees[at], c.trace.path.borrows[key])
+}
+
+// trace_deep_free records the element frees behind one visit of a deep free.
+fn (mut c LifetimeChecker) trace_deep_free(call &MemFlatNode, key uint) {
+	if isnil(c.trace) || c.elem_deep_free_sev == .off {
+		return
+	}
+	at := lifetime_position(call.pos.line_nr, call.pos.col)
+	c.trace.deep_frees[at] = c.trace.union_of(c.trace.deep_frees[at], c.trace.path.freed[key])
+}
+
 // trace_attach adds the steps to the findings without adding, moving or rewording any.
 fn (mut c LifetimeChecker) trace_attach(mut mc MemoryChecker) {
 	if isnil(c.trace) {
 		return
 	}
-	for at, set in c.trace.frees {
-		line := int(at >> 32) + 1
-		col := int(u32(at)) + 1
-		for i, finding in mc.findings {
-			if finding.rule_id == 'mem-push-free-uaf' && finding.line == line && finding.col == col {
-				reason, related := c.trace.steps(set, mc.file_path)
-				config.free_related(finding.related)
-				mc.findings[i] = config.Finding{
-					...finding
-					reason:          reason
-					related:         related
-					related_ordered: true
-				}
-				break
-			}
+	for i, finding in mc.findings {
+		at := lifetime_position(finding.line - 1, finding.col - 1)
+		set := match finding.rule_id {
+			'mem-push-free-uaf' { c.trace.frees[at] or { continue } }
+			'mem-borrowed-slice-uaf' { c.trace.borrowed_frees[at] or { continue } }
+			'mem-elem-deep-free-uaf' { c.trace.deep_frees[at] or { continue } }
+			else { continue }
+		}
+
+		mut reason, related := c.trace.steps(set, mc.file_path)
+		if finding.rule_id == 'mem-borrowed-slice-uaf' {
+			reason = 'borrowed-slice'
+		} else if finding.rule_id == 'mem-elem-deep-free-uaf' {
+			reason = 'elem-deep-free'
+		}
+		config.free_related(finding.related)
+		mc.findings[i] = config.Finding{
+			...finding
+			reason:          reason
+			related:         related
+			related_ordered: true
 		}
 	}
 }
@@ -419,26 +527,41 @@ fn lifetime_step(site LifetimeSite, file string) config.RelatedLocation {
 	pos := site.node.pos
 	line := int(pos.line_nr) + 1
 	col := int(pos.col) + 1
-	origin := site.kind == .origin
 	return config.RelatedLocation{
-		role:     if origin { 'origin' } else { 'retained' }
+		role:     match site.kind {
+			.origin, .borrowed { 'origin' }
+			.element_free { 'element-free' }
+			else { 'retained' }
+		}
 		file:     file.clone()
 		line:     line
 		col:      col
 		end_line: line
 		end_col:  col + int(pos.len)
-		message:  if origin {
-			lifetime_origin_message
-		} else if site.node.kind == .infix_expr {
-			lifetime_append_message
-		} else {
-			lifetime_map_message
+		message:  match site.kind {
+			.origin {
+				lifetime_origin_message
+			}
+			.borrowed {
+				site.message
+			}
+			.element_free {
+				lifetime_element_free_message
+			}
+			else {
+				if site.node.kind == .infix_expr {
+					lifetime_append_message
+				} else {
+					lifetime_map_message
+				}
+			}
 		}
 	}
 }
 
 // steps lists the leaves of a set in source order without duplicates. Origins are
-// left out when the copy is unknown on any path to the free.
+// left out when the copy is unknown on any path to the free. The reason it returns
+// applies to mem-push-free-uaf only.
 fn (t &LifetimeTrace) steps(set u32, file string) (string, []config.RelatedLocation) {
 	mut pending := []u32{cap: 16}
 	mut leaves := []LifetimeSite{cap: 8}
@@ -476,7 +599,7 @@ fn (t &LifetimeTrace) steps(set u32, file string) (string, []config.RelatedLocat
 				copied = true
 				leaves << site
 			}
-			.retained {
+			.retained, .borrowed, .element_free {
 				leaves << site
 			}
 			.empty {}

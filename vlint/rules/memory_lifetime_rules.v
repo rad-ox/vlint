@@ -32,7 +32,7 @@ mut:
 	defers        []&MemFlatNode
 	loops         []LifetimeLoop
 	running_defer bool
-	trace         &LifetimeTrace = unsafe { nil } // Sites behind push-free findings, with --trace.
+	trace         &LifetimeTrace = unsafe { nil } // Sites behind lifetime findings, with --trace.
 	literals      map[uint]bool // Immutable declarations of bool.str(); independent of the path.
 }
 
@@ -59,7 +59,7 @@ fn check_lifetime_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 		c.defers.flags.set(.noslices)
 		c.loops.flags.set(.noslices)
 	}
-	if mc.trace && c.push_free_sev != .off {
+	if mc.trace {
 		c.trace = new_lifetime_trace()
 	}
 	defer {
@@ -189,7 +189,7 @@ fn (mut c LifetimeChecker) function_body(decl &MemFlatNode, mut mc MemoryChecker
 			facts[uint(param)] = lifetime_borrowed
 		}
 	}
-	c.trace_begin_function()
+	c.trace_begin_function(decl.params)
 	c.scope(decl.stmts, mut facts, mut mc)
 }
 
@@ -347,6 +347,9 @@ fn (mut c LifetimeChecker) expression(raw &MemFlatNode, mut facts map[uint]u16, 
 						u16(0)
 					}
 					set_lifetime_fact(mut facts, key, (state & ~lifetime_empty) | value | lifetime_not_cleared)
+					if value == lifetime_borrowed {
+						c.trace_borrow(key, expr, lifetime_borrowed_append_message)
+					}
 				}
 			}
 		}
@@ -359,6 +362,7 @@ fn (mut c LifetimeChecker) expression(raw &MemFlatNode, mut facts map[uint]u16, 
 					state := facts[key]
 					if state & lifetime_slice != 0 {
 						facts[key] = (state & ~(lifetime_slice | lifetime_element_freed)) | lifetime_empty
+						c.trace_clear(key)
 					}
 					if lifetime_is_local_slice(expr.left) {
 						facts[key] = facts[key] & ~lifetime_not_cleared
@@ -435,6 +439,9 @@ fn (mut c LifetimeChecker) branches(expr &MemFlatNode, mut facts map[uint]u16, m
 			set_lifetime_fact(mut path, uint(branch.cond.vars[0]), state)
 			if !isnil(c.trace) {
 				c.trace_forget(uint(branch.cond.vars[0]))
+				if state & lifetime_borrowed != 0 {
+					c.trace_borrow(uint(branch.cond.vars[0]), branch.cond.vars[0], lifetime_borrow_message)
+				}
 			}
 		}
 		falls_through := if branch.kind == .block && branch.branches.len != 0 {
@@ -950,11 +957,13 @@ fn (mut c LifetimeChecker) check_free(call &MemFlatNode, mut facts map[uint]u16,
 		emit_lifetime('mem-borrowed-slice-uaf', c.borrowed_slice_sev, call,
 			'[]string.free() frees every element under -gc none; use (&array(&xs)).free() for borrowed elements',
 			mut mc)
+		c.trace_borrowed_free(call, key)
 	}
 	if state & lifetime_element_freed != 0 {
 		emit_lifetime('mem-elem-deep-free-uaf', c.elem_deep_free_sev, call,
 			'[]string.free() double-frees elements already freed in loop under -gc none; use (&array(&xs)).free()',
 			mut mc)
+		c.trace_deep_free(call, key)
 	}
 	if c.elem_deep_free_sev == .off || c.loops.len == 0 {
 		return
@@ -963,12 +972,14 @@ fn (mut c LifetimeChecker) check_free(call &MemFlatNode, mut facts map[uint]u16,
 		base := lifetime_binding(target.left)
 		if facts[base] & lifetime_slice != 0 {
 			facts[base] = facts[base] | lifetime_element_freed
+			c.trace_element_free(base, call)
 		}
 	} else if state & lifetime_iteration_value != 0 {
 		for loop in c.loops {
 			if loop.stmt.kind == .for_in_stmt && uint(loop.stmt.left) == key {
 				base := lifetime_binding(loop.stmt.cond)
 				facts[base] = facts[base] | lifetime_element_freed
+				c.trace_element_free(base, call)
 				break
 			}
 		}

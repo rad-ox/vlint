@@ -422,6 +422,8 @@ fn test_push_free_trace_does_not_change_which_findings_are_reported() {
 	assert corpus.len > 10
 	corpus << [push_free_copy_source, push_free_branches_source, push_free_parameter_source]
 	mut traced_steps := 0
+	mut borrowed_traces := 0
+	mut deep_free_traces := 0
 	for source in corpus {
 		sources := {
 			'check.v': source
@@ -441,14 +443,33 @@ fn test_push_free_trace_does_not_change_which_findings_are_reported() {
 			assert f.fingerprint == before.fingerprint
 			assert before.related.len == 0
 			assert !before.related_ordered
-			if f.rule_id == 'mem-push-free-uaf' {
-				assert f.related_ordered
-				assert f.related.any(it.role == 'retained')
-				traced_steps++
-			} else {
-				assert f.related.len == 0
+			match f.rule_id {
+				'mem-push-free-uaf' {
+					assert f.related_ordered
+					assert f.related.any(it.role == 'retained')
+					traced_steps++
+				}
+				'mem-borrowed-slice-uaf' {
+					assert f.related_ordered
+					assert f.reason == 'borrowed-slice'
+					assert f.related.all(it.role == 'origin')
+					borrowed_traces += int(f.related.len > 0)
+				}
+				'mem-elem-deep-free-uaf' {
+					assert f.related_ordered
+					assert f.reason == 'elem-deep-free'
+					assert f.related.len > 0
+					assert f.related.all(it.role == 'element-free')
+					deep_free_traces++
+				}
+				else {
+					assert !f.related_ordered
+					assert f.related.len == 0
+				}
 			}
 		}
 	}
 	assert traced_steps > 5
+	assert borrowed_traces > 0
+	assert deep_free_traces > 0
 }
