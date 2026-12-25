@@ -32,6 +32,8 @@ make test-unit
 make build PROD=1
 make self-lint
 make lsan
+make tsan
+make fuzz
 make bridge-provenance
 make package
 (cd .build/dist && sha256sum -c SHA256SUMS)

@@ -1,5 +1,6 @@
 module engine
 
+import arena
 import vlint.config
 
 fn test_tasks_rules_state_is_reclaimed_between_runs() {
@@ -569,10 +570,352 @@ fn test_formatters_baseline_and_strict_config_reclaim_under_lsan() {
 				msg.free()
 			}
 		}
+		// Full 94-rule template + empty and malformed inline tables must not leak or UAF.
+		tmpl := config.policy_template('gc-none-v053') or { panic(err) }
+		strict_ok := config.parse_policy_strict(tmpl) or { panic(err) }
+		assert strict_ok.policy.rules.len == config.rule_count()
+		unsafe {
+			tmpl.free()
+			strict_ok.policy.v_version.free()
+			strict_ok.policy.rules.free()
+			strict_ok.policy.include.free()
+			strict_ok.policy.exclude.free()
+			strict_ok.policy.build_files.free()
+			strict_ok.policy.non_owning_string_sinks.free()
+			strict_ok.policy.owned_string_slice_ctors.free()
+			strict_ok.policy.nonowning_containers.free()
+			strict_ok.policy.banned_io_globs.free()
+			strict_ok.policy.vlib_c_symbols.free()
+			strict_ok.policy.baseline_path.free()
+			for ov in strict_ok.policy.overrides {
+				ov.glob.free()
+				ov.rules.free()
+			}
+			strict_ok.policy.overrides.free()
+			for m in strict_ok.policy.matrix {
+				m.name.free()
+				m.v_version.free()
+			}
+			strict_ok.policy.matrix.free()
+			(&array(&strict_ok.enabled_rules)).free()
+			(&array(&strict_ok.disabled_rules)).free()
+			(&array(&strict_ok.version_gated_rules)).free()
+		}
+		empty_inline := config.parse_policy_strict('version = 2\n[profile]\ngc_none = true\n[paths]\ninclude = ["**/*.v"]\n[rules.memory]\nmem-loop-alloc = "error"\n[[override]]\nglob = "**/*_test.v"\nrules = {}\n') or {
+			panic(err)
+		}
+		unsafe {
+			empty_inline.policy.v_version.free()
+			empty_inline.policy.rules.free()
+			empty_inline.policy.include.free()
+			empty_inline.policy.exclude.free()
+			empty_inline.policy.build_files.free()
+			empty_inline.policy.non_owning_string_sinks.free()
+			empty_inline.policy.owned_string_slice_ctors.free()
+			empty_inline.policy.nonowning_containers.free()
+			empty_inline.policy.banned_io_globs.free()
+			empty_inline.policy.vlib_c_symbols.free()
+			empty_inline.policy.baseline_path.free()
+			for ov in empty_inline.policy.overrides {
+				ov.glob.free()
+				ov.rules.free()
+			}
+			empty_inline.policy.overrides.free()
+			empty_inline.policy.matrix.free()
+			(&array(&empty_inline.enabled_rules)).free()
+			(&array(&empty_inline.disabled_rules)).free()
+			(&array(&empty_inline.version_gated_rules)).free()
+		}
+		if _ := config.parse_policy_strict('version = 2\n[profile]\ngc_none = true\n[paths]\ninclude = ["**/*.v"]\n[rules.memory]\nmem-loop-alloc = "error"\n[[override]]\nglob = "**/*_test.v"\nrules = { mem-loop-alloc = "off" bogus }\n') {
+			assert false
+		} else {
+			msg := err.msg()
+			unsafe {
+				err.free()
+				msg.free()
+			}
+		}
 	}
 }
 
 fn run_on_memory_filtered(pol config.Policy, v_sources map[string]string, build_sources map[string]string, baseline_jsonl string, filter_targets bool, target_set map[string]bool) RunReport {
 	return run_on_root_filtered('', pol, v_sources, build_sources, baseline_jsonl, filter_targets,
 		target_set, RunOptions{})
+}
+
+fn release_full_report(rep RunReport) {
+	rep.free_trace()
+	unsafe {
+		for f in rep.findings {
+			f.file.free()
+			f.message.free()
+			f.fingerprint.free()
+			f.profiles.free()
+			f.not_checked.free()
+		}
+		rep.findings.free()
+		for row in rep.matrix {
+			row.name.free()
+			row.v_version.free()
+		}
+		rep.matrix.free()
+	}
+}
+
+fn test_parallel_all_rules_reclaim_and_race_free() {
+	ids := config.known_rule_ids()
+	mut rule_map := map[string]config.Severity{}
+	for id in ids {
+		rule_map[id] = .warn
+	}
+	policy := config.Policy{
+		version:   2
+		gc_none:   true
+		prod:      true
+		v_version: '0.5.3'
+		v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
+		rules:     rule_map
+	}
+	sources := {
+		'pkg0/probe.v':  "module pkg0
+fn find_slot(t []int, key int) int {
+	mut i := key % t.len
+	for {
+		slot := t[i]
+		if slot < 0 { return -1 }
+		if slot != key {
+			i = (i + 1) % t.len
+			continue
+		}
+		return i
+	}
+	return -1
+}
+fn greet(name string) {
+	println('hello \${name}')
+}
+fn grow_const(xs []int) []int {
+	mut out := []int{cap: 4}
+	for x in xs {
+		out << x
+	}
+	return out
+}
+"
+		'pkg0/types.v':  'module pkg0
+pub struct Shape {
+	dims [8]i64
+}
+pub struct Tensor[T] {
+	s   Shape
+	val T
+}
+type AliasA = int
+type SumBad = AliasA | int
+'
+		'pkg0/into.v':   "module pkg0
+fn format_into(mut dst []u8, x int) {
+	println('skip \${x}')
+	_ = 'alloc \${x}'
+}
+"
+		'pkg0/a.v':      'module pkg0\nfn helper0(x int) int { assert x > 0; return x }\n'
+		'pkg1/maps.v':   'module pkg1
+fn drain(mut m map[int]int) int {
+	for k, _ in m {
+		m.delete(k)
+		return k
+	}
+	return 0
+}
+fn push_uaf(s string, mut out []string) {
+	item := s.clone()
+	out << item
+	unsafe { item.free() }
+}
+'
+		'pkg1/ffi.v':    'module pkg1
+fn c_len(buf &u8, n int) usize {
+	view := unsafe { tos(buf, n) }
+	return C.strlen(&char(view.str))
+}
+'
+		'pkg1/b.v':      'module pkg1\nfn helper1(xs []string) int { mut n := 0; for s in xs { n += s.split(",").len }; return n }\n'
+		'pkg1/c.v':      'module pkg1\nfn helper2(x int) int { return x + 1 }\n'
+		'pkg2/guard.v':  'module pkg2\n\$if feat ? {\n\tfn guarded_fn() {}\n}\n'
+		'pkg2/caller.v': 'module pkg2\nfn call_guarded() { guarded_fn() }\n'
+		'pkg2/d.v':      'module pkg2\nfn helper3(a int) int { return a }\n'
+		'pkg2/e.v':      'module pkg2\nfn helper4(a int) int { return a }\n'
+		'pkg3/inv.v':    'module pkg3
+fn scan(entries []string) {
+	paths := []string{len: 1, init: "a/b"}
+	for _ in entries {
+		for p in paths {
+			_ = p.split("/")
+		}
+	}
+}
+'
+		'pkg3/copy.v':   'module pkg3
+import arrays
+fn cp(src []int) {
+	mut dst := []int{cap: src.len}
+	arrays.copy(mut dst, src)
+}
+'
+		'pkg3/f.v':      'module pkg3\nfn helper5(a int) int { return a }\n'
+		'pkg3/g.v':      'module pkg3\nfn helper6(a int) int { return a }\n'
+	}
+	build := {
+		'Makefile': 'build:\n\tv -prod -o app .\n'
+	}
+	empty_targets := map[string]bool{}
+	defer {
+		unsafe {
+			ids.free()
+			policy.rules.free()
+			sources.free()
+			build.free()
+			empty_targets.free()
+		}
+	}
+	opts := RunOptions{
+		max_jobs: 4
+		trace:    true
+	}
+	first := run_on_root_filtered('', policy, sources, build, '', false, empty_targets, opts)
+	defer { release_full_report(first) }
+	assert first.findings.len > 0
+	mut saw_probe := false
+	mut saw_interp := false
+	mut saw_const_cap := false
+	for f in first.findings {
+		if f.rule_id == 'mem-probe-loop-hazard' {
+			saw_probe = true
+		}
+		if f.rule_id == 'mem-interp-sink-leak' {
+			saw_interp = true
+		}
+		if f.rule_id == 'mem-const-cap-grow-leak' {
+			saw_const_cap = true
+		}
+	}
+	assert saw_probe && saw_interp && saw_const_cap
+	for _ in 0 .. 3 {
+		rep := run_on_root_filtered('', policy, sources, build, '', false, empty_targets, opts)
+		assert rep.findings.len == first.findings.len
+		for i, f in rep.findings {
+			assert f.file == first.findings[i].file
+			assert f.line == first.findings[i].line
+			assert f.rule_id == first.findings[i].rule_id
+		}
+		release_full_report(rep)
+	}
+}
+
+fn fix_on_memory(pol config.Policy, path string, content string) FixReport {
+	mut scope := arena.new()
+	defer { scope.free() }
+	scope.push()
+	report := fix_inputs(pol, FixInputs{
+		v_sources: {
+			path: content
+		}
+	}, FixOptions{
+		apply:    false
+		max_jobs: 1
+	})
+	scope.pop()
+	return retain_fix_report(report)
+}
+
+fn test_matrix_and_fix_reclaim_under_lsan() {
+	policy := config.Policy{
+		version:   2
+		gc_none:   true
+		v_version: '0.5.3'
+		v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
+		rules:     {
+			'mem-interp-sink-leak':  config.Severity.warn
+			'mem-copy-zero-len-bug': config.Severity.error
+		}
+		matrix:    [
+			config.MatrixEntry{
+				name:      'gc-none-053'
+				gc_none:   true
+				v_version: '0.5.3'
+				v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
+			},
+			config.MatrixEntry{
+				name:      'gc-default-053'
+				gc_none:   false
+				v_version: '0.5.3'
+				v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
+			},
+		]
+	}
+	sources := {
+		'app.v': "module main
+import arrays
+fn main() {
+	x := 7
+	println('v=\${x}')
+	mut dst := []int{cap: 4}
+	arrays.copy(mut dst, [1, 2])
+}
+"
+	}
+	build := map[string]string{}
+	defer {
+		unsafe {
+			policy.rules.free()
+			policy.matrix.free()
+			sources.free()
+			build.free()
+		}
+	}
+	for _ in 0 .. 3 {
+		rep := run_matrix_on_memory(policy, sources, build, '', RunOptions{
+			max_jobs: 2
+		})
+		assert rep.findings.len == 2
+		txt := format_text(rep)
+		jsn := format_json(rep)
+		sarif := format_sarif(rep)
+		assert txt.len > 0 && jsn.len > 0 && sarif.len > 0
+		unsafe {
+			txt.free()
+			jsn.free()
+			sarif.free()
+		}
+		release_full_report(rep)
+	}
+
+	// Exercise fix preview + formatters in memory with a stale directive and a suggestion.
+	fix_pol := config.Policy{
+		version:   2
+		gc_none:   true
+		v_version: '0.5.3'
+		v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
+		rules:     {
+			'mem-loop-alloc':        config.Severity.error
+			'mem-copy-zero-len-bug': config.Severity.error
+		}
+	}
+	defer { unsafe { fix_pol.rules.free() } }
+	buf := 'module demo\nimport arrays\nfn work(src []int) {\n\t// vlint:allow(mem-loop-alloc): stale\n\tmut dst := []int{cap: src.len}\n\tarrays.copy(mut dst, src)\n}\n'
+	for _ in 0 .. 3 {
+		fix_rep := fix_on_memory(fix_pol, 'demo.v', buf)
+		assert fix_rep.ok, '${fix_rep.error_code}: ${fix_rep.error_message}'
+		assert fix_rep.fix_count == 1
+		assert fix_rep.suggestion_count == 1
+		ftxt := format_fix_text(fix_rep)
+		fjsn := format_fix_json(fix_rep)
+		assert ftxt.len > 0 && fjsn.len > 0
+		unsafe {
+			ftxt.free()
+			fjsn.free()
+		}
+		fix_rep.free()
+	}
 }

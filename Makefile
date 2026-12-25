@@ -18,7 +18,7 @@ V_PATH := -path '$(FLAT_DIR)|@vlib|@vmodules' -cflags '-I$(CURDIR)/scripts'
 V_SOURCES := $(shell find $(DIRS) \( -type d -o -name '*.v' \))
 BUILD_PIN := $(if $(and $(V),$(filter file,$(origin V))),,pin)
 
-.PHONY: toolchain pin build install test test-unit test-ci fmt vet sanitize lsan drift-check drift-gate \
+.PHONY: toolchain pin build install test test-unit test-ci fmt vet sanitize lsan tsan fuzz drift-check drift-gate \
 	self-lint bridge-provenance check package clean
 
 toolchain:
@@ -115,12 +115,45 @@ sanitize: pin $(FLAT_DIR)/ready
 
 lsan: pin $(FLAT_DIR)/ready
 	for test in vlint/engine/*lifetime_test.v; do \
-		bin=".build/vlint-$$(basename "$$test" _test.v)"; \
+		bin=".build/vlint-lsan-$$(basename "$$test" _test.v)"; \
 		'$(V)' $(V_PATH) -nocache -skip-running -gc none -cc gcc -cflags -O0 -cflags -fsanitize=address,leak,undefined \
 			-o "$$bin" "$$test"; \
 		VJOBS=4 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 LSAN_OPTIONS=exitcode=23:suppressions=scripts/v053-lsan.supp \
 			UBSAN_OPTIONS=halt_on_error=1 "$$bin"; \
 	done
+	'$(V)' $(V_PATH) -nocache -gc none -cc gcc -cflags -O0 -cflags -fsanitize=address,leak,undefined \
+		-o .build/vlint-lsan cmd/vlint
+	VJOBS=4 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 LSAN_OPTIONS=exitcode=23:suppressions=scripts/v053-lsan.supp \
+		UBSAN_OPTIONS=halt_on_error=1 .build/vlint-lsan --config vlint.toml --format sarif . >/dev/null
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 LSAN_OPTIONS=exitcode=23:suppressions=scripts/v053-lsan.supp \
+		UBSAN_OPTIONS=halt_on_error=1 .build/vlint-lsan check-config --config vlint.toml . >/dev/null
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 LSAN_OPTIONS=exitcode=23:suppressions=scripts/v053-lsan.supp \
+		UBSAN_OPTIONS=halt_on_error=1 .build/vlint-lsan --list-rules --markdown >/dev/null
+
+tsan: pin $(FLAT_DIR)/ready
+	@run_tsan() { \
+		if command -v setarch >/dev/null 2>&1; then \
+			VJOBS=4 TSAN_OPTIONS=halt_on_error=1:exitcode=66 setarch "$$(uname -m)" -R "$$@"; \
+		else \
+			VJOBS=4 TSAN_OPTIONS=halt_on_error=1:exitcode=66 "$$@"; \
+		fi; \
+	}; \
+	for test in vlint/engine/*lifetime_test.v; do \
+		bin=".build/vlint-tsan-$$(basename "$$test" _test.v)"; \
+		'$(V)' $(V_PATH) -nocache -skip-running -gc none -cc gcc -cflags -O0 -cflags -fsanitize=thread \
+			-o "$$bin" "$$test"; \
+		run_tsan "$$bin"; \
+	done; \
+	'$(V)' $(V_PATH) -nocache -gc none -cc gcc -cflags -O0 -cflags -fsanitize=thread \
+		-o .build/vlint-tsan cmd/vlint; \
+	run_tsan .build/vlint-tsan --config vlint.toml .
+
+fuzz: pin $(FLAT_DIR)/ready
+	'$(V)' $(V_PATH) -nocache -skip-running -gc none -cc gcc -cflags -O0 -cflags -fsanitize=address,leak,undefined \
+		-o .build/vlint-fuzz vlint/engine/fuzz_test.v
+	FUZZ_ITERS="$${FUZZ_ITERS:-300}" FUZZ_SEED="$${FUZZ_SEED:-0x564c494e54}" VJOBS=4 \
+		ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 LSAN_OPTIONS=exitcode=23:suppressions=scripts/v053-lsan.supp \
+		UBSAN_OPTIONS=halt_on_error=1 .build/vlint-fuzz
 
 drift-check:
 	'$(DRIFT)' check .drift/contracts

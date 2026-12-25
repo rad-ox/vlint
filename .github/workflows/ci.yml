@@ -84,3 +84,28 @@ jobs:
 
       - name: Build Linux release archive and verify checksum
         run: make package && (cd .build/dist && sha256sum -c SHA256SUMS)
+
+  tsan-and-fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pinned commit
+        with:
+          persist-credentials: false
+
+      - name: Cache pinned V toolchain
+        id: cache-v
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .toolchain/v
+          key: v-toolchain-${{ runner.os }}-${{ hashFiles('toolchain.lock') }}
+
+      - name: Install pinned V toolchain
+        if: steps.cache-v.outputs.cache-hit != 'true'
+        run: make toolchain
+
+      - name: Run ThreadSanitizer on parallel engine and CLI
+        run: make tsan
+
+      - name: Run ASan/LSan/UBSan fuzzer on config, engine, and fix
+        run: make fuzz FUZZ_ITERS=150
