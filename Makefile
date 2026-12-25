@@ -19,7 +19,7 @@ V_SOURCES := $(shell find $(DIRS) \( -type d -o -name '*.v' \))
 BUILD_PIN := $(if $(and $(V),$(filter file,$(origin V))),,pin)
 
 .PHONY: toolchain pin build install test test-unit test-ci fmt vet sanitize lsan tsan fuzz drift-check drift-gate \
-	self-lint bridge-provenance check package clean
+	self-lint bridge-provenance check package clean bench
 
 toolchain:
 	@rm -rf .toolchain/v && mkdir -p .toolchain
@@ -165,6 +165,13 @@ drift-gate: test
 
 self-lint: build
 	.build/vlint --config vlint.toml .
+
+# Extra scripts/bench.sh flags, e.g. BENCH_ARGS='--runs 20 --baseline .build/bench-base.json'.
+BENCH_ARGS ?=
+
+bench:
+	@$(MAKE) --no-print-directory build PROD=1
+	scripts/bench.sh --json .build/bench.json $(BENCH_ARGS)
 
 bridge-provenance:
 	sha256sum -c --quiet bridges/drift_v/PROVENANCE.sha256
