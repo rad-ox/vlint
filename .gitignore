@@ -1,6 +1,7 @@
 .build/
 .toolchain/
 .drift-work/
+.material/
 bridges/.cache/
 *.tmp.c
 *.sarif
