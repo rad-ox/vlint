@@ -223,6 +223,7 @@ fn (mut c ScopedAllocChecker) hot_map_in_key(expr &MemFlatNode) {
 		&& key_expr.args.len == 0 && c.hot_collection(expr.right, 12) == .map {
 		c.report_finding('mem-map-key-clone-leak', c.hot.severity[6], key_expr.pos,
 			'map membership check key .clone() allocates and leaks a temporary copy; pass the key directly')
+		c.hot_clone_fix(key_expr)
 	}
 }
 
@@ -236,6 +237,7 @@ fn (mut c ScopedAllocChecker) hot_map_read(expr &MemFlatNode) {
 				|| (coll == .placeholder && scoped_is_string(c.hot_type(key_expr.left))) {
 				c.report_finding('mem-map-key-clone-leak', c.hot.severity[6], key_expr.pos,
 					'map key .clone() allocates and leaks a temporary copy; map writes clone keys internally and reads never take ownership')
+				c.hot_clone_fix(key_expr)
 			}
 		}
 	}
@@ -288,6 +290,28 @@ fn hot_cap_only(raw &MemFlatNode) bool {
 	expr := unwrap_par_expr(raw)
 	return expr.kind == .array_init && !expr.is_fixed && expr.has_cap && !expr.has_len
 		&& !expr.has_update_expr && expr.exprs.len == 0
+}
+
+// hot_clone_fix records on the last finding where the `.clone()` of call starts.
+fn (mut c ScopedAllocChecker) hot_clone_fix(call &MemFlatNode) {
+	c.findings[c.findings.len - 1] = config.Finding{
+		...c.findings.last()
+		fix_offset: hot_clone_suffix(c.src, int(call.pos.pos), call.end_pos)
+	}
+}
+
+// hot_clone_suffix returns the 1-based offset of the `.clone()` of a call whose name
+// starts at name and that ends at end. It returns 0 unless these are exactly those bytes,
+// with no blank or comment before them.
+fn hot_clone_suffix(src string, name int, end int) int {
+	suffix := '.clone()'
+	dot := name - 1
+	if dot <= 0 || end > src.len || end - dot != suffix.len
+		|| unsafe { src.substr_unsafe(dot, end) } != suffix
+		|| src[dot - 1] in [` `, `\t`, `\r`, `\n`, `/`] {
+		return 0
+	}
+	return dot + 1
 }
 
 // hot_cap_key returns the 1-based offset of the `cap` key in the initializer that
@@ -469,6 +493,7 @@ fn (mut c ScopedAllocChecker) hot_call(call &MemFlatNode, root int) {
 			&& scoped_is_string(c.hot_type(recv.left)) {
 			c.report_finding('mem-range-clone-leak', c.hot.severity[5], call.pos,
 				'string range slice already allocates an owned string; remove redundant .clone() to avoid leaking the intermediate slice under -gc none')
+			c.hot_clone_fix(call)
 		}
 		if c.hot.severity[4] != .off {
 			if in_loop && hot_rune_call(call) && scoped_is_string(c.hot_type(recv)) {
