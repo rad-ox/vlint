@@ -237,6 +237,53 @@ fn extended(xs []string, a string) {
 ', ['9 borrowed-slice origin:7 origin:8'])
 }
 
+fn test_borrowed_slice_trace_follows_clones_of_views_fields_and_appended_slices() {
+	// An owned string clone and a clone of an empty slice add no origin.
+	assert_flow_steps('module demo
+struct Names {
+	items []string
+}
+fn viewed(xs []string, a string, n int) {
+	mut out := xs[..n].clone()
+	out << a
+	unsafe { out.free() }
+}
+fn field(names Names, a string) {
+	mut out := names.items.clone()
+	out << a
+	unsafe { out.free() }
+}
+fn concatenated(xs []string, a string) {
+	mut out := []string{cap: xs.len + 1}
+	out << xs.clone()
+	out << a
+	unsafe { out.free() }
+}
+fn inline(names Names, xs []string, a string, n int) {
+	mut out := []string{}
+	out << xs[..n].clone()
+	out << names.items.clone()
+	out << a
+	unsafe { out.free() }
+}
+fn owned(a string, b string) {
+	mut out := []string{}
+	out << a.clone()
+	out << b
+	unsafe { out.free() }
+}
+fn empty(a string) {
+	blank := []string{}
+	mut out := blank[..0].clone()
+	out << blank.clone()
+	out << a
+	unsafe { out.free() }
+}
+', ['8 borrowed-slice origin:6 origin:7', '13 borrowed-slice origin:11 origin:12',
+		'19 borrowed-slice origin:17 origin:18', '26 borrowed-slice origin:23 origin:24 origin:25',
+		'32 borrowed-slice origin:31', '39 borrowed-slice origin:38'])
+}
+
 fn test_borrowed_slice_trace_joins_paths_and_drops_stale_origins() {
 	assert_flow_steps('module demo
 fn joined(xs []string, ys []string, pick bool) {

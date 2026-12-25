@@ -349,6 +349,9 @@ fn (mut c LifetimeChecker) expression(raw &MemFlatNode, mut facts map[uint]u16, 
 					set_lifetime_fact(mut facts, key, (state & ~lifetime_empty) | value | lifetime_not_cleared)
 					if value == lifetime_borrowed {
 						c.trace_borrow(key, expr, lifetime_borrowed_append_message)
+					} else if !isnil(c.trace) && state & lifetime_slice != 0
+						&& c.is_shallow_clone(unwrap_lifetime_value(expr.right), facts) {
+						c.trace_borrow(key, expr, lifetime_clone_message)
 					}
 				}
 			}

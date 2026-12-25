@@ -358,9 +358,7 @@ fn (mut c LifetimeChecker) trace_assign(stmt &MemFlatNode, lhs &MemFlatNode, rhs
 	value := unwrap_lifetime_value(rhs)
 	mut origin := lifetime_unknown_origin
 	// Read the source facts before the destination, which may be the same, is forgotten.
-	shares := value.kind == .call_expr && value.is_method && value.name == 'clone'
-		&& value.args.len == 0
-		&& facts[lifetime_binding(value.left)] & (lifetime_slice & ~lifetime_empty) != 0
+	shares := c.is_shallow_clone(value, facts)
 	// Only mem-push-free-uaf asks whether a value has its own copy.
 	copies := c.push_free_sev != .off
 	if copies && (stmt.op == .decl_assign || stmt.op == .assign) {
@@ -384,6 +382,24 @@ fn (mut c LifetimeChecker) trace_assign(stmt &MemFlatNode, lhs &MemFlatNode, rhs
 	} else if shares {
 		c.trace_borrow(key, lhs, lifetime_clone_message)
 	}
+}
+
+// is_shallow_clone reports a []string clone, which shares its elements with the
+// receiver. A view counts as the slice it was taken from, and a slice known to be
+// empty has nothing to share.
+fn (c &LifetimeChecker) is_shallow_clone(value &MemFlatNode, facts map[uint]u16) bool {
+	if value.kind != .call_expr || !value.is_method || value.name != 'clone' || value.args.len != 0 {
+		return false
+	}
+	mut source := unwrap_lifetime_value(value.left)
+	for source.kind == .index_expr && source.index.kind == .range_expr {
+		source = unwrap_lifetime_value(source.left)
+	}
+	state := facts[lifetime_binding(source)]
+	if state & lifetime_slice != 0 {
+		return state & (lifetime_slice & ~lifetime_empty) != 0
+	}
+	return c.tree.memory_expr_type(value.left, 12).idx() == '[]string'
 }
 
 // is_own_copy accepts only expressions known to give the value its own backing. It
