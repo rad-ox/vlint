@@ -3056,3 +3056,137 @@ fn run(mut q Node, t []int) {
 }
 '.replace('\${path}', path))
 }
+
+fn test_probe_loop_hazard_does_not_treat_trailing_return_after_continue_as_exit() {
+	assert_probe_loops('module demo
+fn run(t []int, key int) int {
+	mut i := key % t.len
+	for { // probe
+		slot := t[i]
+		if slot < 0 {
+			return -1
+		}
+		if slot != key {
+			i = (i + 1) % t.len
+			continue
+		}
+		return i
+	}
+	mut probes := 0
+	for {
+		probes++
+		if probes < t.len {
+			i = (i + 1) % t.len
+			continue
+		}
+		return -1
+	}
+	for { // probe
+		if t[i] == key {
+			return i
+		} else {
+			if t[i] != 0 {
+				i = (i + 1) % t.len
+				continue
+			}
+			return -1
+		}
+	}
+	return -1
+}
+')
+}
+
+fn test_probe_loop_hazard_normalizes_explicit_boolean_literal_comparisons() {
+	assert_probe_loops('module demo
+fn run(t []int, key int) int {
+	mut i := key % t.len
+	mut probes := 0
+	for { // probe
+		probes++
+		if (probes > 1 && t[i] == key) == true {
+			return i
+		}
+		i = (i + 1) % t.len
+	}
+	for { // probe
+		probes++
+		if true == (probes > 1 && t[i] == key) {
+			return i
+		}
+		i = (i + 1) % t.len
+	}
+	start := i
+	for {
+		if t[i] == key {
+			return i
+		}
+		i = (i + 1) % t.len
+		more := i != start
+		if more == false {
+			break
+		}
+	}
+	for {
+		if t[i] == key {
+			return i
+		}
+		i = (i + 1) % t.len
+		more := i != start
+		if false == more {
+			break
+		}
+	}
+	return -1
+}
+')
+}
+
+fn test_probe_loop_hazard_handles_wide_match_on_long_non_advanced_subject() {
+	subject := 'q' + '.next'.repeat(120) + '.code'
+	mut values := []string{cap: 120}
+	for k in 0 .. 120 {
+		values << k.str()
+	}
+	arms := values.join(', ')
+	assert_probe_loops('module demo
+struct Node {
+	next &Node = unsafe { nil }
+	code int
+}
+fn run(q &Node, t []int, key int) int {
+	mut i := key % t.len
+	for { // probe
+		match \${subject} {
+			\${arms} { println(t[i]) }
+			else {}
+		}
+		i = (i + 1) % t.len
+	}
+	return -1
+}
+'.replace('\${subject}', subject).replace('\${arms}', arms))
+}
+
+fn test_probe_loop_hazard_documents_nesting_depth_boundary() {
+	assert_probe_loops('module demo
+fn run(t []int, groups [][][][]int) int {
+	mut i := 0
+	for {
+		for a in groups {
+			for b in a {
+				for c in b {
+					for k in c {
+						if t[i] == k {
+							return i
+						}
+					}
+				}
+			}
+		}
+		i = (i + 1) % t.len
+	}
+	return -1
+}
+')
+}

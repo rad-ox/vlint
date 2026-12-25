@@ -1255,17 +1255,16 @@ fn check_probe_loop(tree &MemFlatTree, n &MemFlatNode, label string, advance_mar
 		}
 		s.mark_stops(n.cond, false)
 	}
-	for stmt in n.stmts {
-		if s.forced_exit(tree, stmt, mut w) {
-			return
-		}
+	if s.seq_flow(tree, n.stmts, mut w).leaves {
+		return
 	}
 	mc.emit('mem-probe-loop-hazard', sev, n.pos.line_nr, n.pos.col,
 		'wrapping probe loop has no bound on the slots visited and never ends when the table is full and the key is absent; bound the loop by the slot count')
 }
 
 // probe_nesting bounds how many nested loops a candidate looks into, so that each
-// subtree is scanned a bounded number of times.
+// subtree is scanned a bounded number of times. Reads or exits only inside loops
+// nested deeper than probe_nesting are intentionally not traversed.
 const probe_nesting = 3
 
 // scan_probe_loop records what the subtree reads and changes.
@@ -1357,137 +1356,277 @@ fn scan_probe_target(tree &MemFlatTree, raw &MemFlatNode, mut s ProbeLoop, mut w
 	}
 }
 
-// forced_exit reports whether running n leaves the loop however the slots and keys
-// compare. An or-block only runs on failure, so it never counts.
-fn (mut s ProbeLoop) forced_exit(tree &MemFlatTree, n &MemFlatNode, mut w ProbeWalk) bool {
+struct ProbeFlow {
+	leaves       bool // leaves the current probe loop on every slot/key outcome
+	can_continue bool // can continue the current probe loop before reaching later statements
+}
+
+// stmt_flow reports whether running n leaves the loop however the slots and keys
+// compare, or whether a branch can continue the current probe loop before a later exit.
+// An or-block only runs on failure, so it never forces an exit, though it can continue.
+fn (mut s ProbeLoop) stmt_flow(tree &MemFlatTree, n &MemFlatNode, mut w ProbeWalk) ProbeFlow {
 	match n.kind {
 		.anon_fn, .lambda_expr {
-			return false
+			return ProbeFlow{}
 		}
-		.return_stmt, .goto_stmt {
-			return true
+		.return_stmt {
+			child := s.child_flow(tree, n, mut w)
+			return ProbeFlow{
+				leaves:       !child.can_continue
+				can_continue: child.can_continue
+			}
+		}
+		.goto_stmt {
+			return ProbeFlow{
+				leaves: true
+			}
 		}
 		.branch_stmt {
-			if n.label == '' {
-				return n.op == .key_break && s.depth == 0
+			if n.op == .key_continue {
+				if n.label == '' {
+					return ProbeFlow{
+						can_continue: s.depth == 0
+					}
+				}
+				if s.inner_labels[n.label] {
+					return ProbeFlow{}
+				}
+				if n.label == s.label {
+					return ProbeFlow{
+						can_continue: true
+					}
+				}
+				return ProbeFlow{
+					leaves: true
+				}
 			}
-			return !s.inner_labels[n.label] && (n.op == .key_break || n.label != s.label)
+			if n.label == '' {
+				return ProbeFlow{
+					leaves: n.op == .key_break && s.depth == 0
+				}
+			}
+			return ProbeFlow{
+				leaves: !s.inner_labels[n.label] && n.op == .key_break
+			}
 		}
 		.call_expr {
+			child := s.child_flow(tree, n, mut w)
 			if !n.is_method && n.name in ['panic', 'exit']! {
-				return true
+				return ProbeFlow{
+					leaves:       !child.can_continue
+					can_continue: child.can_continue
+				}
 			}
+			return child
 		}
 		.if_expr {
-			// From the last branch up: `leaves` covers the path where earlier conditions fail.
-			mut leaves := false
+			// From the last branch up: `flow` covers the path where earlier conditions fail.
+			mut flow := ProbeFlow{}
 			for i := n.branches.len - 1; i >= 0; i-- {
 				b := n.branches[i]
-				body := s.any_forced_exit(tree, b.stmts, mut w)
+				body := s.seq_flow(tree, b.stmts, mut w)
 				if voidptr(b.cond) == voidptr(tree.empty) {
-					leaves = body
+					flow = body
 					continue
 				}
-				leaves = (body && s.forces(b.cond, true))
-					|| (leaves && (body || s.forces(b.cond, false)))
+				cond := s.stmt_flow(tree, b.cond, mut w)
+				if cond.leaves {
+					flow = cond
+					continue
+				}
+				taken := s.forces(b.cond, true)
+				skipped := s.forces(b.cond, false)
+				leaves := !cond.can_continue && ((body.leaves && taken)
+					|| (flow.leaves && (body.leaves || skipped)))
+				can_continue := cond.can_continue || (!skipped && body.can_continue)
+					|| (!taken && flow.can_continue)
+				flow = ProbeFlow{
+					leaves:       leaves
+					can_continue: !leaves && can_continue
+				}
 			}
-			return leaves
+			return flow
 		}
 		.match_expr {
 			return s.match_exits(tree, n, mut w)
 		}
 		.assign_stmt {
-			if n.op == .assign && n.lefts.len == n.rights.len {
+			child := s.child_flow(tree, n, mut w)
+			if child.leaves {
+				return child
+			}
+			if !child.can_continue && n.op == .assign && n.lefts.len == n.rights.len {
 				for i, lhs in n.lefts {
 					key := probe_path_key(lhs)
 					stop := s.stops[key]
 					unsafe { key.free() }
 					if (stop & 1 != 0 && s.forces(n.rights[i], true))
 						|| (stop & 2 != 0 && s.forces(n.rights[i], false)) {
-						return true
+						return ProbeFlow{
+							leaves: true
+						}
 					}
 				}
 			}
+			return child
 		}
 		.for_stmt, .for_c_stmt, .for_in_stmt {
 			if s.depth >= probe_nesting {
-				return false
+				return ProbeFlow{}
 			}
 			s.depth++
-			leaves := s.forced_child(tree, n, mut w)
+			flow := s.child_flow(tree, n, mut w)
 			s.depth--
-			return leaves
+			return flow
 		}
 		else {}
 	}
 
-	return s.forced_child(tree, n, mut w)
+	return s.child_flow(tree, n, mut w)
 }
 
-fn (mut s ProbeLoop) forced_child(tree &MemFlatTree, n &MemFlatNode, mut w ProbeWalk) bool {
+fn (mut s ProbeLoop) child_flow(tree &MemFlatTree, n &MemFlatNode, mut w ProbeWalk) ProbeFlow {
 	mark := w.kids.len
 	probe_children(tree, n, mut w.kids)
+	total := w.kids.len
 	// probe_children pushes the or-block last.
-	end := w.kids.len - n.or_block.stmts.len
+	end := total - n.or_block.stmts.len
 	mut leaves := false
+	mut can_continue := false
 	for i in mark .. end {
-		child := w.kids[i]
-		if s.forced_exit(tree, child, mut w) {
-			leaves = true
+		f := s.stmt_flow(tree, w.kids[i], mut w)
+		if f.leaves {
+			leaves = !can_continue
 			break
+		}
+		if f.can_continue {
+			can_continue = true
+		}
+	}
+	if !leaves {
+		for i in end .. total {
+			f := s.stmt_flow(tree, w.kids[i], mut w)
+			if f.can_continue {
+				can_continue = true
+				break
+			}
 		}
 	}
 	w.kids.trim(mark)
-	return leaves
+	return ProbeFlow{
+		leaves:       leaves
+		can_continue: can_continue
+	}
 }
 
-fn (mut s ProbeLoop) any_forced_exit(tree &MemFlatTree, stmts []&MemFlatNode, mut w ProbeWalk) bool {
+fn (mut s ProbeLoop) seq_flow(tree &MemFlatTree, stmts []&MemFlatNode, mut w ProbeWalk) ProbeFlow {
+	mut can_continue := false
 	for stmt in stmts {
-		if s.forced_exit(tree, stmt, mut w) {
-			return true
+		f := s.stmt_flow(tree, stmt, mut w)
+		if f.leaves {
+			return ProbeFlow{
+				leaves:       !can_continue
+				can_continue: can_continue
+			}
+		}
+		if f.can_continue {
+			can_continue = true
 		}
 	}
-	return false
+	return ProbeFlow{
+		leaves:       false
+		can_continue: can_continue
+	}
 }
 
-fn (mut s ProbeLoop) match_exits(tree &MemFlatTree, n &MemFlatNode, mut w ProbeWalk) bool {
+fn (mut s ProbeLoop) match_exits(tree &MemFlatTree, n &MemFlatNode, mut w ProbeWalk) ProbeFlow {
+	cond := s.stmt_flow(tree, n.cond, mut w)
+	if cond.leaves {
+		return cond
+	}
 	// A counter or the index as subject reaches its branches by itself.
 	mut steered := s.has_changing_count(n.cond)
-	for b in n.branches {
-		for value in b.exprs {
-			steered = steered || s.compares_start(n.cond, value)
+	if !steered {
+		subject_key := probe_path_key(n.cond)
+		is_advanced := subject_key != '' && s.advanced[subject_key]
+		unsafe { subject_key.free() }
+		if is_advanced {
+			for b in n.branches {
+				for value in b.exprs {
+					if !probe_same_path(n.cond, value) && s.start_kind(value) == .variable {
+						steered = true
+						break
+					}
+				}
+				if steered {
+					break
+				}
+			}
 		}
 	}
-	mut leaves := false
+	subject := probe_operand(n.cond)
+	mut subject_truth := u8(0) // 4 = cached, 1 = forces true, 2 = forces false
+	mut flow := ProbeFlow{}
 	for i := n.branches.len - 1; i >= 0; i-- {
 		b := n.branches[i]
-		body := s.any_forced_exit(tree, b.stmts, mut w)
+		body := s.seq_flow(tree, b.stmts, mut w)
 		if steered {
-			leaves = leaves || body
+			leaves := flow.leaves || body.leaves
+			flow = ProbeFlow{
+				leaves:       leaves
+				can_continue: !leaves && (flow.can_continue || body.can_continue)
+			}
 		} else if i == n.branches.len - 1 {
 			// V matches are exhaustive: the last branch takes what is left.
-			leaves = body
+			flow = body
 		} else {
 			mut taken := false
 			mut skipped := true
 			for value in b.exprs {
-				taken = taken || s.forces_value(n.cond, value, true)
-				skipped = skipped && s.forces_value(n.cond, value, false)
+				if subject.kind == .bool_literal {
+					taken = taken || s.forces(value, subject.val == 'true')
+					skipped = skipped && s.forces(value, subject.val != 'true')
+					continue
+				}
+				y := probe_operand(value)
+				if y.kind != .bool_literal {
+					skipped = false
+					continue
+				}
+				subject_truth = s.cached_truth(subject, subject_truth)
+				is_true := y.val == 'true'
+				taken = taken || (subject_truth & (if is_true { u8(1) } else { u8(2) }) != 0)
+				skipped = skipped && (subject_truth & (if is_true { u8(2) } else { u8(1) }) != 0)
 			}
-			leaves = (body && taken) || (leaves && (body || skipped))
+			leaves := (body.leaves && taken) || (flow.leaves && (body.leaves || skipped))
+			can_continue := (!skipped && body.can_continue) || (!taken && flow.can_continue)
+			flow = ProbeFlow{
+				leaves:       leaves
+				can_continue: !leaves && can_continue
+			}
 		}
 	}
-	return leaves
+	if cond.can_continue {
+		return ProbeFlow{
+			leaves:       false
+			can_continue: true
+		}
+	}
+	return flow
 }
 
-// forces_value is forces for the test `subject == value` of a match branch.
-fn (mut s ProbeLoop) forces_value(subject &MemFlatNode, value &MemFlatNode, want bool) bool {
-	x := probe_operand(subject)
-	if x.kind == .bool_literal && x.val == 'true' {
-		return s.forces(value, want)
+fn (mut s ProbeLoop) cached_truth(subject &MemFlatNode, cached u8) u8 {
+	if cached != 0 {
+		return cached
 	}
-	y := probe_operand(value)
-	return y.kind == .bool_literal && s.forces(x, (y.val == 'true') == want)
+	mut truth := u8(4)
+	if s.forces(subject, true) {
+		truth |= 1
+	}
+	if s.forces(subject, false) {
+		truth |= 2
+	}
+	return truth
 }
 
 fn (mut s ProbeLoop) scan_call(n &MemFlatNode) {
@@ -1615,9 +1754,18 @@ fn (mut s ProbeLoop) forces(raw &MemFlatNode, want bool) bool {
 		if n.op !in [.eq, .ne, .lt, .le, .gt, .ge] {
 			return false
 		}
-		if n.op in [.eq, .ne] && (s.compares_start(n.left, n.right)
-			|| s.compares_start(n.right, n.left)) {
-			return true
+		if n.op in [.eq, .ne] {
+			left := probe_operand(n.left)
+			right := probe_operand(n.right)
+			if right.kind == .bool_literal {
+				return s.forces(left, ((right.val == 'true') == (n.op == .eq)) == want)
+			}
+			if left.kind == .bool_literal {
+				return s.forces(right, ((left.val == 'true') == (n.op == .eq)) == want)
+			}
+			if s.compares_start(left, right) || s.compares_start(right, left) {
+				return true
+			}
 		}
 		return s.has_changing_count(n.left) || s.has_changing_count(n.right)
 	}
@@ -1667,9 +1815,12 @@ fn (mut s ProbeLoop) mark_stops(raw &MemFlatNode, want bool) {
 				s.mark_stops(n.right, want)
 			}
 		} else if n.op in [.eq, .ne] {
-			literal := probe_operand(n.right)
-			if literal.kind == .bool_literal {
-				s.mark_stops(n.left, ((literal.val == 'true') == (n.op == .eq)) == want)
+			left := probe_operand(n.left)
+			right := probe_operand(n.right)
+			if right.kind == .bool_literal {
+				s.mark_stops(left, ((right.val == 'true') == (n.op == .eq)) == want)
+			} else if left.kind == .bool_literal {
+				s.mark_stops(right, ((left.val == 'true') == (n.op == .eq)) == want)
 			}
 		}
 		return
