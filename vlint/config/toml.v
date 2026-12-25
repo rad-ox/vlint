@@ -169,6 +169,7 @@ fn (mut tp TomlParser) parse_key_part() !string {
 
 fn (mut tp TomlParser) parse_dotted_key() ![]string {
 	mut parts := []string{cap: 3}
+	unsafe { parts.flags.set(.noslices) }
 	mut ok := false
 	defer {
 		if !ok {
@@ -185,6 +186,7 @@ fn (mut tp TomlParser) parse_dotted_key() ![]string {
 		}
 		break
 	}
+	unsafe { parts.flags.clear(.noslices) }
 	ok = true
 	return parts
 }
@@ -260,6 +262,7 @@ fn (mut tp TomlParser) parse_value() !TomlVal {
 	if ch == `[` {
 		tp.pos++
 		mut items := []string{cap: 4}
+		unsafe { items.flags.set(.noslices) }
 		mut ok := false
 		defer {
 			if !ok {
@@ -290,6 +293,7 @@ fn (mut tp TomlParser) parse_value() !TomlVal {
 			}
 			return error('VL-E003: malformed vlint.toml: expected comma or ] in array')
 		}
+		unsafe { items.flags.clear(.noslices) }
 		ok = true
 		return TomlVal{
 			kind: 4
@@ -299,6 +303,7 @@ fn (mut tp TomlParser) parse_value() !TomlVal {
 	if ch == `{` {
 		tp.pos++
 		mut tbl := []TomlRawRule{cap: 4}
+		unsafe { tbl.flags.set(.noslices) }
 		mut ok := false
 		defer {
 			if !ok {
@@ -321,13 +326,14 @@ fn (mut tp TomlParser) parse_value() !TomlVal {
 				tp.pos++
 				continue
 			}
-			ok = true
 			if tp.pos < tp.src.len && tp.src[tp.pos] == `}` {
 				tp.pos++
 				break
 			}
 			return error('VL-E003: malformed vlint.toml: expected comma or } in inline table')
 		}
+		unsafe { tbl.flags.clear(.noslices) }
+		ok = true
 		return TomlVal{
 			kind:         5
 			inline_rules: tbl
@@ -630,11 +636,13 @@ fn parse_policy_tokens(mut tp TomlParser, strict bool) !Policy {
 		}
 	}
 	mut rules_raw := []TomlRawRule{cap: 4}
+	unsafe { rules_raw.flags.set(.noslices) }
 	defer {
 		free_raw_rule_strings(rules_raw)
 		unsafe { (&array(&rules_raw)).free() }
 	}
 	mut raw_overrides := []TomlRawOverride{cap: 4}
+	unsafe { raw_overrides.flags.set(.noslices) }
 	defer {
 		for entry in raw_overrides {
 			free_raw_rule_strings(entry.rules)
@@ -692,8 +700,10 @@ fn parse_policy_tokens(mut tp TomlParser, strict bool) !Policy {
 			}
 			if is_array_table {
 				if sec == 'override' {
+					mut ov_rules := []TomlRawRule{cap: 4}
+					unsafe { ov_rules.flags.set(.noslices) }
 					raw_overrides << TomlRawOverride{
-						rules: []TomlRawRule{cap: 4}
+						rules: ov_rules
 					}
 					section = 'override'
 				} else if sec == 'matrix' {
