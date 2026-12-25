@@ -2338,3 +2338,63 @@ fn normal_fn(src []u8) []u8 {
 		assert f.rule_id == 'mem-into-direct-alloc'
 	}
 }
+
+fn test_mem_interp_sink_leak_exempts_into_fns_and_test_files_and_anchors_at_interp() {
+	src := "module main
+fn load() !int { return 1 }
+fn format_into(mut dst []u8, x int) {
+	println('owned by mem-into-direct-alloc: \${x}')
+}
+fn work(x int, y int, bad bool) int {
+	eprint('a=\${x}, b=\${y}')
+	val := load() or {
+		eprintln('err: \${err}')
+		return -1
+	}
+	if bad {
+		println('fatal: \${x}')
+		if x > 0 {
+			panic('pos')
+		} else {
+			exit(1)
+		}
+	}
+	return val
+}
+"
+	prefs := &pref.Preferences{
+		is_fmt:                         true
+		preserve_comptime_conditionals: true
+	}
+	mut p := parser.Parser.new(prefs)
+	ast := p.parse_text('demo/app.v', src)
+	assert p.diagnostics.len == 0, '${p.diagnostics}'
+	pol := config.Policy{
+		version: 2
+		gc_none: true
+		rules:   {
+			'mem-interp-sink-leak': config.Severity.warn
+		}
+	}
+	defer { unsafe { pol.rules.free() } }
+	findings := check_alloc_rules('demo/app.v', src, ast, pol)
+	defer {
+		unsafe {
+			for f in findings {
+				f.fingerprint.free()
+			}
+			findings.free()
+		}
+	}
+	assert findings.len == 2, 'expected 2 mem-interp-sink-leak findings, got ${findings.len}: ${findings}'
+	assert findings[0].rule_id == 'mem-interp-sink-leak'
+	assert findings[0].line == 7
+	assert findings[0].col > 2 // anchored at the interpolation, not at eprint
+	assert findings[1].rule_id == 'mem-interp-sink-leak'
+	assert findings[1].line == 9
+
+	// *_test.v files are always exempt.
+	test_findings := check_alloc_rules('demo/app_test.v', src, ast, pol)
+	defer { unsafe { test_findings.free() } }
+	assert test_findings.len == 0, 'expected 0 findings on *_test.v, got ${test_findings.len}'
+}

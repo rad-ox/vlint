@@ -210,6 +210,82 @@ fn work(mut m map[string]string, k string, v string) {
 }
 '
 		}
+		'mem-interp-sink-leak_bad.v' {
+			"module main
+fn greet(name string) {
+	println('hello \${name}')
+}
+fn check(bad bool, code int) int {
+	if bad {
+		eprintln('code=\${code}')
+		return -1
+	}
+	return 0
+}
+fn main() {
+	x := 42
+	print('value=\${x}')
+}
+"
+		}
+		'mem-interp-sink-leak_good.v' {
+			"module main
+struct Logger {}
+fn (l Logger) println(s string) {}
+fn work(name string, x int, logger Logger) {
+	println('plain literal')
+	eprint('another literal')
+	msg := 'hello \${name}'
+	println(msg)
+	unsafe { msg.free() }
+	unfreed := 'value=\${x}'
+	eprintln(unfreed)
+	logger.println('method \${x}')
+}
+"
+		}
+		'mem-interp-sink-leak_loop.v' {
+			"module main
+fn work(items []int) {
+	for i, x in items {
+		println('item \${i}=\${x}')
+	}
+	for i := 0; i < items.len; i++ {
+		print('idx=\${i}')
+	}
+	mut k := 0
+	for k < items.len {
+		eprintln('while=\${k}')
+		k++
+	}
+}
+"
+		}
+		'mem-interp-sink-leak_cold.v' {
+			"module main
+fn load(ok bool) !int {
+	if !ok {
+		return error('fail')
+	}
+	return 1
+}
+fn fatal(msg string) {
+	eprintln('fatal: \${msg}')
+	exit(1)
+}
+fn work(bad bool, msg string) int {
+	if bad {
+		eprintln('boom: \${msg}')
+		panic('abort')
+	}
+	val := load(!bad) or {
+		eprintln('load failed: \${err}')
+		exit(1)
+	}
+	return val
+}
+"
+		}
 		else {
 			error('unknown memory allocation fixture: ${name}')
 		}
@@ -267,18 +343,25 @@ fn mem_alloc_drift_run(case_id string, test_name string, check_contains bool) {
 		} else {
 			config.parse_v_version_range(version)!
 		}
-		mut rule_map := {
-			'mem-loop-defer-hazard':      config.Severity.error
-			'mem-loop-case-alloc':        config.Severity.error
-			'mem-string-bytes-alloc':     config.Severity.error
-			'mem-double-map-perf':        config.Severity.error
-			'mem-slice-delete-zero-perf': config.Severity.error
-			'mem-copy-zero-len-bug':      config.Severity.error
-			'mem-range-affix-alloc':      config.Severity.error
-			'mem-range-clone-leak':       config.Severity.error
-			'mem-map-key-clone-leak':     config.Severity.error
-			'mem-loop-runes-alloc':       config.Severity.error
-			'mem-into-direct-alloc':      config.Severity.warn
+		mut rule_map := if src_name == 'mem-interp-sink-leak_loop.v' {
+			{
+				'mem-interp-sink-leak': config.Severity.warn
+			}
+		} else {
+			{
+				'mem-loop-defer-hazard':      config.Severity.error
+				'mem-loop-case-alloc':        config.Severity.error
+				'mem-string-bytes-alloc':     config.Severity.error
+				'mem-double-map-perf':        config.Severity.error
+				'mem-slice-delete-zero-perf': config.Severity.error
+				'mem-copy-zero-len-bug':      config.Severity.error
+				'mem-range-affix-alloc':      config.Severity.error
+				'mem-range-clone-leak':       config.Severity.error
+				'mem-map-key-clone-leak':     config.Severity.error
+				'mem-loop-runes-alloc':       config.Severity.error
+				'mem-into-direct-alloc':      config.Severity.warn
+				'mem-interp-sink-leak':       config.Severity.warn
+			}
 		}
 		defer { unsafe { rule_map.free() } }
 		if src_name == 'arena_noop_leaks_good.v' {
@@ -438,4 +521,29 @@ fn test_mem_alloc_drift_map_key_clone_leak() {
 fn test_mem_alloc_drift_direct_key_and_value_clone() {
 	mem_alloc_drift_run('mem-map-key-clone-leak-allows-direct-key-and-value-clone',
 		'test_mem_alloc_drift_direct_key_and_value_clone', false)
+}
+
+fn test_mem_alloc_drift_interp_sink_leak_flags_outside_loops() {
+	mem_alloc_drift_run('mem-interp-sink-leak-flags-interpolation-passed-to-print-outside-loops',
+		'test_mem_alloc_drift_interp_sink_leak_flags_outside_loops', true)
+}
+
+fn test_mem_alloc_drift_interp_sink_leak_allows_literals_and_locals() {
+	mem_alloc_drift_run('mem-interp-sink-leak-allows-literals-and-freed-locals',
+		'test_mem_alloc_drift_interp_sink_leak_allows_literals_and_locals', false)
+}
+
+fn test_mem_alloc_drift_interp_sink_leak_leaves_loops_to_mem_loop_alloc() {
+	mem_alloc_drift_run('mem-interp-sink-leak-leaves-loops-to-mem-loop-alloc',
+		'test_mem_alloc_drift_interp_sink_leak_leaves_loops_to_mem_loop_alloc', false)
+}
+
+fn test_mem_alloc_drift_interp_sink_leak_skips_panic_and_exit_paths() {
+	mem_alloc_drift_run('mem-interp-sink-leak-skips-panic-and-exit-paths',
+		'test_mem_alloc_drift_interp_sink_leak_skips_panic_and_exit_paths', false)
+}
+
+fn test_mem_alloc_drift_interp_sink_leak_respects_gc_default() {
+	mem_alloc_drift_run('mem-interp-sink-leak-respects-gc-default',
+		'test_mem_alloc_drift_interp_sink_leak_respects_gc_default', false)
 }

@@ -113,4 +113,10 @@ const memory_alloc_catalogue = [
 			'Write directly into the caller-supplied buffer without allocating.')
 		template_severity: .warn
 	},
+	RuleMeta{
+		...describe_rule('mem-interp-sink-leak', memory_alloc_family, 'correctness', 'medium', true, 'all',
+			'A string interpolation passed directly to a builtin print function leaks its temporary string under -gc none.',
+			'Bind the interpolated string to a local variable and free it after printing, or print the parts separately without allocating.')
+		template_severity: .off
+	},
 ]!

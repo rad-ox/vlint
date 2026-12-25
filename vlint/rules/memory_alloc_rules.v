@@ -139,6 +139,13 @@ fn check_alloc_tree(file_path string, src string, tree &MemFlatTree, pol config.
 	} else {
 		unsafe { into_findings.free() }
 	}
+	interp_findings := check_interp_sink_leak(file_path, src, tree, pol)
+	if interp_findings.len > 0 {
+		unsafe { hot.flags.set(.noslices) }
+		append_owned_findings(mut hot, interp_findings)
+	} else {
+		unsafe { interp_findings.free() }
+	}
 	sev_loop_alloc := pol.effective_severity('mem-loop-alloc', file_path)
 	sev_bytestr_buf := pol.effective_severity('mem-bytestr-buf-leak', file_path)
 	sev_map_keys := pol.effective_severity('mem-map-keys-alloc', file_path)
@@ -158,6 +165,7 @@ fn check_alloc_tree(file_path string, src string, tree &MemFlatTree, pol config.
 		&& sev_builder_buf == .off && sev_loop_concat == .off && sev_map_values == .off && sev_loop_defer == .off
 		&& sev_chained_array == .off && sev_loop_case == .off && sev_for_sorted == .off && sev_builder_str == .off
 		&& sev_string_bytes == .off && sev_split_index == .off {
+		unsafe { hot.flags.clear(.noslices) }
 		return hot
 	}
 	mut ac := AllocChecker{
@@ -2297,6 +2305,307 @@ fn collect_expr_body_mutations(expr &MemFlatNode, mut appended map[string]bool, 
 		}
 		.unsafe_expr {
 			collect_expr_body_mutations(expr.expr, mut appended, mut resets)
+		}
+		else {}
+	}
+}
+
+// check_interp_sink_leak flags string interpolations with at least one expression
+// passed directly to builtin print/println/eprint/eprintln outside loops under -gc none.
+fn check_interp_sink_leak(file_path string, src string, tree &MemFlatTree, pol config.Policy) []config.Finding {
+	if !pol.gc_none || file_path.ends_with('_test.v') {
+		return []config.Finding{}
+	}
+	sev := pol.effective_severity('mem-interp-sink-leak', file_path)
+	if sev == .off {
+		return []config.Finding{}
+	}
+	mut out := []config.Finding{cap: 4}
+	unsafe { out.flags.set(.noslices) }
+	if !block_ends_with_abort(tree, tree.root.stmts) {
+		for stmt in tree.root.stmts {
+			if isnil(stmt) || voidptr(stmt) == voidptr(tree.empty) {
+				continue
+			}
+			if stmt.kind == .fn_decl {
+				if stmt.no_body || stmt.language != .v || stmt.short_name.ends_with('_into') {
+					continue
+				}
+				walk_interp_sink_stmts(file_path, src, sev, tree, stmt.stmts, false, mut out)
+			} else {
+				walk_interp_sink_node(file_path, src, sev, tree, stmt, false, mut out)
+			}
+		}
+	}
+	unsafe { out.flags.clear(.noslices) }
+	return out
+}
+
+fn emit_interp_sink_leak(file_path string, src string, sev config.Severity, line0 int, col0 int, mut out []config.Finding) {
+	line := line0 + 1
+	col := col0 + 1
+	line_txt := mem_flat_line_at(src, line)
+	out << config.Finding{
+		file:        file_path
+		line:        line
+		col:         col
+		rule_id:     'mem-interp-sink-leak'
+		severity:    sev
+		message:     'string interpolation passed directly to builtin print leaks its temporary string under -gc none; bind to a local and free it, or print the parts separately'
+		fingerprint: config.make_fingerprint(file_path, 'mem-interp-sink-leak', line_txt)
+	}
+}
+
+fn block_ends_with_abort(tree &MemFlatTree, stmts []&MemFlatNode) bool {
+	if stmts.len == 0 {
+		return false
+	}
+	return stmt_always_aborts(tree, stmts[stmts.len - 1])
+}
+
+fn stmt_always_aborts(tree &MemFlatTree, raw &MemFlatNode) bool {
+	if isnil(raw) || voidptr(raw) == voidptr(tree.empty) {
+		return false
+	}
+	match raw.kind {
+		.expr_stmt {
+			return stmt_always_aborts(tree, raw.expr)
+		}
+		.call_expr {
+			return expr_is_abort_call(raw)
+		}
+		.block, .unsafe_expr {
+			return block_ends_with_abort(tree, raw.stmts)
+		}
+		.if_expr {
+			if raw.branches.len == 0 {
+				return false
+			}
+			mut has_else := false
+			for b in raw.branches {
+				if isnil(b.cond) || voidptr(b.cond) == voidptr(tree.empty) {
+					has_else = true
+				}
+				if !block_ends_with_abort(tree, b.stmts) {
+					return false
+				}
+			}
+			return has_else
+		}
+		.match_expr {
+			if raw.branches.len == 0 {
+				return false
+			}
+			for b in raw.branches {
+				if !block_ends_with_abort(tree, b.stmts) {
+					return false
+				}
+			}
+			return true
+		}
+		else {
+			return false
+		}
+	}
+}
+
+fn expr_is_abort_call(raw &MemFlatNode) bool {
+	if isnil(raw) {
+		return false
+	}
+	u := unwrap_par_expr(raw)
+	return u.kind == .call_expr && !u.is_method && u.name in ['panic', 'exit']!
+}
+
+fn unwrap_interp_arg(raw &MemFlatNode) &MemFlatNode {
+	mut cur := unsafe { raw }
+	for {
+		if cur.kind == .par_expr {
+			cur = cur.expr
+		} else if (cur.kind == .unsafe_expr || (cur.kind == .block && cur.is_unsafe))
+			&& cur.stmts.len == 1 && cur.stmts[0].kind == .expr_stmt {
+			cur = cur.stmts[0].expr
+		} else {
+			break
+		}
+	}
+	return cur
+}
+
+fn walk_interp_sink_stmts(file_path string, src string, sev config.Severity, tree &MemFlatTree, stmts []&MemFlatNode, in_loop bool, mut out []config.Finding) {
+	if block_ends_with_abort(tree, stmts) {
+		return
+	}
+	for stmt in stmts {
+		walk_interp_sink_node(file_path, src, sev, tree, stmt, in_loop, mut out)
+	}
+}
+
+fn walk_interp_sink_node(file_path string, src string, sev config.Severity, tree &MemFlatTree, n &MemFlatNode, in_loop bool, mut out []config.Finding) {
+	if isnil(n) || voidptr(n) == voidptr(tree.empty) {
+		return
+	}
+	match n.kind {
+		.ident {
+			walk_interp_sink_stmts(file_path, src, sev, tree, n.or_block.stmts, in_loop, mut out)
+		}
+		.or_expr {
+			walk_interp_sink_node(file_path, src, sev, tree, n.expr, in_loop, mut out)
+		}
+		.anon_fn {
+			walk_interp_sink_stmts(file_path, src, sev, tree, n.stmts, false, mut out)
+		}
+		.lambda_expr {
+			walk_interp_sink_node(file_path, src, sev, tree, n.expr, false, mut out)
+		}
+		.call_expr {
+			if !in_loop && !n.is_method && n.name in ['println', 'print', 'eprintln', 'eprint']! {
+				for arg in n.args {
+					raw_arg := if !isnil(arg.expr) && voidptr(arg.expr) != voidptr(tree.empty) {
+						arg.expr
+					} else {
+						arg
+					}
+					u := unwrap_interp_arg(raw_arg)
+					if u.kind == .string_inter_literal && u.exprs.len > 0 {
+						emit_interp_sink_leak(file_path, src, sev, u.pos.line_nr, u.pos.col, mut
+							out)
+					}
+				}
+			}
+			walk_interp_sink_node(file_path, src, sev, tree, n.left, in_loop, mut out)
+			for arg in n.args {
+				raw_arg := if !isnil(arg.expr) && voidptr(arg.expr) != voidptr(tree.empty) {
+					arg.expr
+				} else {
+					arg
+				}
+				walk_interp_sink_node(file_path, src, sev, tree, raw_arg, in_loop, mut out)
+			}
+			walk_interp_sink_stmts(file_path, src, sev, tree, n.or_block.stmts, in_loop, mut out)
+		}
+		.for_stmt {
+			if n.has_cond {
+				walk_interp_sink_node(file_path, src, sev, tree, n.cond, true, mut out)
+			}
+			walk_interp_sink_stmts(file_path, src, sev, tree, n.stmts, true, mut out)
+		}
+		.for_c_stmt {
+			if n.has_init {
+				walk_interp_sink_node(file_path, src, sev, tree, n.init, in_loop, mut out)
+			}
+			if n.has_cond {
+				walk_interp_sink_node(file_path, src, sev, tree, n.cond, true, mut out)
+			}
+			if n.has_inc {
+				walk_interp_sink_node(file_path, src, sev, tree, n.inc, true, mut out)
+			}
+			walk_interp_sink_stmts(file_path, src, sev, tree, n.stmts, true, mut out)
+		}
+		.for_in_stmt {
+			walk_interp_sink_node(file_path, src, sev, tree, n.cond, in_loop, mut out)
+			walk_interp_sink_node(file_path, src, sev, tree, n.low, in_loop, mut out)
+			walk_interp_sink_node(file_path, src, sev, tree, n.high, in_loop, mut out)
+			walk_interp_sink_stmts(file_path, src, sev, tree, n.stmts, true, mut out)
+		}
+		.if_expr, .match_expr, .select_expr {
+			walk_interp_sink_node(file_path, src, sev, tree, n.cond, in_loop, mut out)
+			for b in n.branches {
+				walk_interp_sink_node(file_path, src, sev, tree, b.cond, in_loop, mut out)
+				for ex in b.exprs {
+					walk_interp_sink_node(file_path, src, sev, tree, ex, in_loop, mut out)
+				}
+				walk_interp_sink_stmts(file_path, src, sev, tree, b.stmts, in_loop, mut out)
+			}
+			walk_interp_sink_stmts(file_path, src, sev, tree, n.or_block.stmts, in_loop, mut out)
+		}
+		.block, .unsafe_expr, .defer_stmt {
+			walk_interp_sink_stmts(file_path, src, sev, tree, n.stmts, in_loop, mut out)
+		}
+		.lock_expr {
+			for locked in n.lockeds {
+				walk_interp_sink_node(file_path, src, sev, tree, locked, in_loop, mut out)
+			}
+			walk_interp_sink_stmts(file_path, src, sev, tree, n.stmts, in_loop, mut out)
+		}
+		.expr_stmt, .assert_stmt, .par_expr, .cast_expr, .as_cast, .dump_expr, .likely,
+		.selector_expr, .postfix_expr, .if_guard_expr {
+			walk_interp_sink_node(file_path, src, sev, tree, n.expr, in_loop, mut out)
+			walk_interp_sink_stmts(file_path, src, sev, tree, n.or_block.stmts, in_loop, mut out)
+		}
+		.prefix_expr {
+			walk_interp_sink_node(file_path, src, sev, tree, n.right, in_loop, mut out)
+			walk_interp_sink_stmts(file_path, src, sev, tree, n.or_block.stmts, in_loop, mut out)
+		}
+		.infix_expr {
+			walk_interp_sink_node(file_path, src, sev, tree, n.left, in_loop, mut out)
+			walk_interp_sink_node(file_path, src, sev, tree, n.right, in_loop, mut out)
+			walk_interp_sink_stmts(file_path, src, sev, tree, n.or_block.stmts, in_loop, mut out)
+		}
+		.index_expr {
+			walk_interp_sink_node(file_path, src, sev, tree, n.left, in_loop, mut out)
+			walk_interp_sink_node(file_path, src, sev, tree, n.index, in_loop, mut out)
+			for idx in n.indices {
+				walk_interp_sink_node(file_path, src, sev, tree, idx, in_loop, mut out)
+			}
+			walk_interp_sink_stmts(file_path, src, sev, tree, n.or_block.stmts, in_loop, mut out)
+		}
+		.range_expr {
+			walk_interp_sink_node(file_path, src, sev, tree, n.low, in_loop, mut out)
+			walk_interp_sink_node(file_path, src, sev, tree, n.high, in_loop, mut out)
+		}
+		.return_stmt {
+			for ex in n.exprs {
+				walk_interp_sink_node(file_path, src, sev, tree, ex, in_loop, mut out)
+			}
+		}
+		.assign_stmt {
+			for lhs in n.lefts {
+				walk_interp_sink_node(file_path, src, sev, tree, lhs, in_loop, mut out)
+			}
+			for rhs in n.rights {
+				walk_interp_sink_node(file_path, src, sev, tree, rhs, in_loop, mut out)
+			}
+		}
+		.array_init {
+			walk_interp_sink_node(file_path, src, sev, tree, n.len_expr, in_loop, mut out)
+			walk_interp_sink_node(file_path, src, sev, tree, n.cap_expr, in_loop, mut out)
+			walk_interp_sink_node(file_path, src, sev, tree, n.init_expr, in_loop, mut out)
+			for ex in n.exprs {
+				walk_interp_sink_node(file_path, src, sev, tree, ex, in_loop, mut out)
+			}
+		}
+		.map_init {
+			for k in n.keys {
+				walk_interp_sink_node(file_path, src, sev, tree, k, in_loop, mut out)
+			}
+			for v in n.vals {
+				walk_interp_sink_node(file_path, src, sev, tree, v, in_loop, mut out)
+			}
+		}
+		.struct_init {
+			if n.has_update_expr {
+				walk_interp_sink_node(file_path, src, sev, tree, n.update_expr, in_loop, mut out)
+			}
+			for field in n.init_fields {
+				fexpr := if !isnil(field.expr) && voidptr(field.expr) != voidptr(tree.empty) {
+					field.expr
+				} else {
+					field
+				}
+				walk_interp_sink_node(file_path, src, sev, tree, fexpr, in_loop, mut out)
+			}
+		}
+		.string_inter_literal {
+			for ex in n.exprs {
+				walk_interp_sink_node(file_path, src, sev, tree, ex, in_loop, mut out)
+			}
+			for ex in n.fwidth_exprs {
+				walk_interp_sink_node(file_path, src, sev, tree, ex, in_loop, mut out)
+			}
+			for ex in n.precision_exprs {
+				walk_interp_sink_node(file_path, src, sev, tree, ex, in_loop, mut out)
+			}
 		}
 		else {}
 	}

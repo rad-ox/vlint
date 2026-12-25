@@ -87,6 +87,8 @@ mem-fixed-array-slice-leak = "error"
 mem-for-sorted-alloc = "warn"
 mem-generic-fixed-array-leak = "error"
 mem-interface-box-leak = "error"
+# Project opt-in rule; enable to flag temporary string interpolations passed directly to builtin print under -gc none.
+mem-interp-sink-leak = "off"
 mem-into-direct-alloc = "warn"
 mem-io-break-hazard = "warn"
 mem-iterator-receiver-leak = "warn"

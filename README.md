@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5d87bf.svg)
-[![93 rules](https://img.shields.io/badge/rules-93-2ea44f.svg)](#rule-catalogue)
+[![94 rules](https://img.shields.io/badge/rules-94-2ea44f.svg)](#rule-catalogue)
 [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-rad--ox-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/rad-ox)
 
 Incremental AST and policy linter for V repositories, written in zero-dependency
@@ -14,7 +14,7 @@ V (`-gc none`). Missing or invalid project policy fails closed.
 build recipes, correctness, and avoidable work. Which rules run still depends on
 the configured severities and target V version.
 
-**Manual memory:** `[profile] gc_none = true` makes 34 additional rules eligible,
+**Manual memory:** `[profile] gc_none = true` makes 35 additional rules eligible,
 subject to severity and version gates. They cover leaks, ownership, and lifetime
 hazards. Enable them in `[rules.memory]` or start with the `gc-none-v053` template.
 That template also enables the `mem-posix-stat-leak` advisory for direct libc-backed
@@ -753,6 +753,7 @@ rule's category or applicability.
 | `mem-for-sorted-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-generic-fixed-array-leak` | `memory` | `memory_collections` | `correctness` | `high` | `vlint-rules-memory-collections` | `compiler_bug` | https://github.com/vlang/v/issues/33697 |
 | `mem-interface-box-leak` | `memory` | `memory_tasks` | `correctness` | `high` | `vlint-rules-memory-tasks` | `compiler_bug` | https://github.com/vlang/v/issues/33855 |
+| `mem-interp-sink-leak` | `memory` | `memory_alloc` | `correctness` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-into-direct-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-io-break-hazard` | `memory` | `memory_tasks` | `correctness` | `medium` | `vlint-rules-memory-tasks` | `vlib_bug` | https://github.com/vlang/v/issues/33857 |
 | `mem-iterator-receiver-leak` | `memory` | `memory_collections` | `correctness` | `medium` | `vlint-rules-memory-collections` | `code_invariant` | - |
