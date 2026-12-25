@@ -78,6 +78,8 @@ mem-builder-str-leak = "warn"
 mem-bytestr-buf-leak = "error"
 mem-chained-array-alloc = "warn"
 mem-conditional-map-destroy-leak = "error"
+# Project opt-in rule for non-arena -gc none codebases; vlint's engine and rules run inside per-shard scratch arenas.
+mem-const-cap-grow-leak = "off"
 mem-copy-zero-len-bug = "error"
 mem-direct-array-oob = "error"
 mem-double-map-perf = "warn"

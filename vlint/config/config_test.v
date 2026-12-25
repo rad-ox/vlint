@@ -564,7 +564,7 @@ fn test_rule_catalogue_and_spans() {
 	scratch.push()
 	defer { scratch.pop() }
 	validate_catalogue() or { panic(err) }
-	assert rule_count() == 94
+	assert rule_count() == 95
 	metas := all_rule_meta()
 	ids := known_rule_ids()
 	assert metas.len == rule_count()
@@ -832,6 +832,7 @@ fn test_named_templates_create_valid_explicit_policies() {
 		if name != 'minimal' {
 			assert checked.policy.rules['mem-probe-loop-hazard'] == .off
 			assert checked.policy.rules['mem-interp-sink-leak'] == .off
+			assert checked.policy.rules['mem-const-cap-grow-leak'] == .off
 		}
 		assert !checked.policy.is_vlib_c_symbol('fsync')
 		assert !checked.policy.is_vlib_c_symbol('flock')

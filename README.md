@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5d87bf.svg)
-[![94 rules](https://img.shields.io/badge/rules-94-2ea44f.svg)](#rule-catalogue)
+[![95 rules](https://img.shields.io/badge/rules-95-2ea44f.svg)](#rule-catalogue)
 [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-rad--ox-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/rad-ox)
 
 Incremental AST and policy linter for V repositories, written in zero-dependency
@@ -14,7 +14,7 @@ V (`-gc none`). Missing or invalid project policy fails closed.
 build recipes, correctness, and avoidable work. Which rules run still depends on
 the configured severities and target V version.
 
-**Manual memory:** `[profile] gc_none = true` makes 35 additional rules eligible,
+**Manual memory:** `[profile] gc_none = true` makes 36 additional rules eligible,
 subject to severity and version gates. They cover leaks, ownership, and lifetime
 hazards. Enable them in `[rules.memory]` or start with the `gc-none-v053` template.
 That template also enables the `mem-posix-stat-leak` advisory for direct libc-backed
@@ -744,6 +744,7 @@ rule's category or applicability.
 | `mem-bytestr-buf-leak` | `memory` | `memory_alloc` | `correctness` | `high` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-chained-array-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-conditional-map-destroy-leak` | `memory` | `memory_collections` | `correctness` | `high` | `vlint-rules-memory-collections` | `code_invariant` | - |
+| `mem-const-cap-grow-leak` | `memory` | `memory_core` | `correctness` | `medium` | `vlint-rules-memory-core` | `code_invariant` | - |
 | `mem-copy-zero-len-bug` | `memory` | `memory_alloc` | `correctness` | `high` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-direct-array-oob` | `memory` | `memory_hardware` | `safety` | `critical` | `vlint-rules-memory-hardware` | `code_invariant` | - |
 | `mem-double-map-perf` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |

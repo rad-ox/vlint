@@ -8,6 +8,12 @@ const memory_core_catalogue = [
 		'Hoist the allocation, reuse storage, or scan the input directly.'),
 	describe_rule('mem-append-uncapped-alloc', memory_core_family, 'performance', 'high', false, 'all',
 		'A loop appends to a slice declared without reserved capacity.', 'Reserve enough capacity before the loop.'),
+	RuleMeta{
+		...describe_rule('mem-const-cap-grow-leak', memory_core_family, 'correctness', 'medium', true,
+			'all', 'A slice initialized with a constant cap and appended in a loop without .noslices leaks superseded backing arrays under -gc none when it grows past cap. An outer caller-owned arena cannot be seen locally, so the rule is off in templates.',
+			'Set `unsafe { xs.flags.set(.noslices) }` (clearing it before returning if callers may slice it) or pre-size `cap:` from the input length.')
+		template_severity: .off
+	},
 	describe_rule('mem-or-err-leak', memory_core_family, 'correctness', 'high', true, 'all',
 		'An or-block drops an owned error without freeing or propagating it.', 'Free the error once after use, or propagate it to transfer ownership.'),
 	describe_rule('mem-loop-clone-alloc', memory_core_family, 'performance', 'high', false,

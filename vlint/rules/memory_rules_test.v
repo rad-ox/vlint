@@ -25,6 +25,7 @@ fn mem_policy(gc_none bool) config.Policy {
 		rules:   {
 			'mem-loop-alloc':            config.Severity.error
 			'mem-append-uncapped-alloc': config.Severity.error
+			'mem-const-cap-grow-leak':   config.Severity.warn
 			'mem-or-err-leak':           config.Severity.error
 			'mem-loop-clone-alloc':      config.Severity.error
 			'mem-to-wide-buf-leak':      config.Severity.error
@@ -170,6 +171,58 @@ fn work(lines []string, other string) bool {
 		}
 		'mem-append-uncapped-alloc_good.v' {
 			'module demo\nfn collect(src []int) []int {\n\tmut out := []int{cap: src.len}\n\tfor x in src {\n\t\tout << x\n\t}\n\treturn out\n}\n'
+		}
+		'mem-const-cap-grow-leak_bad.v' {
+			'module demo
+fn parse_items(src []int, n int) []int {
+	mut out := []int{cap: 4}
+	for x in src {
+		out << x
+	}
+	mut more := []int{cap: 2}
+	mut i := 0
+	for i < n {
+		more << i
+		i++
+	}
+	_ = more
+	return out
+}
+'
+		}
+		'mem-const-cap-grow-leak_good.v' {
+			'module demo
+fn parse_ok(src []int) []int {
+	mut with_flag := []int{cap: 4}
+	unsafe { with_flag.flags.set(.noslices) }
+	for x in src {
+		with_flag << x
+	}
+	mut dynamic := []int{cap: src.len}
+	for x in src {
+		dynamic << x
+	}
+	mut exact := []int{cap: 4}
+	for i in 0 .. 4 {
+		exact << i
+	}
+	mut cold := []int{cap: 4}
+	for x in src {
+		if x < 0 {
+			cold << x
+			return cold
+		}
+	}
+	for _ in src {
+		mut inner := []int{cap: 4}
+		inner << 1
+		_ = inner
+	}
+	_ = dynamic
+	_ = exact
+	return with_flag
+}
+'
 		}
 		'mem-or-err-leak_bad.v' {
 			'module demo\nfn fallible() !int { return error("boom") }\nfn run() int {\n\tv := fallible() or {\n\t\tmsg := err.msg()\n\t\treturn msg.len\n\t}\n\treturn v\n}\n'
@@ -589,6 +642,96 @@ fn probe(groups []string, mut m Matrix) {
 	file := parse_mem_fixture('loop_clone.v', src)
 	lines := check_memory_rules('loop_clone.v', src, file, pol).map(it.line)
 	assert lines == [11, 13], 'expected mem-loop-clone-alloc on lines [11, 13], got ${lines}'
+}
+
+fn test_const_cap_grow_leak_flags_const_cap_append_without_noslices() {
+	run_mem_case('mem-const-cap-grow-leak-flags-const-cap-append-without-noslices',
+		'test_const_cap_grow_leak_flags_const_cap_append_without_noslices', 1)
+}
+
+fn test_const_cap_grow_leak_allows_noslices_dynamic_cap_and_bounded_range() {
+	run_mem_case('mem-const-cap-grow-leak-allows-noslices-dynamic-cap-and-bounded-range',
+		'test_const_cap_grow_leak_allows_noslices_dynamic_cap_and_bounded_range', 0)
+}
+
+fn test_const_cap_grow_leak_respects_gc_default() {
+	run_mem_case('mem-const-cap-grow-leak-respects-gc-default',
+		'test_const_cap_grow_leak_respects_gc_default', 0)
+}
+
+fn test_mem_const_cap_grow_leak_bounds_multi_unsafe_and_arena() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	payload := flat.begin_payload_scope()
+	defer { flat.end_payload_scope(payload) }
+	src := 'module demo
+import arena
+fn work(xs []int) {
+	mut over := []int{cap: 4}
+	for i in 0 .. 5 {
+		over << i
+	}
+	mut nested_over := []int{cap: 4}
+	for _ in 0 .. 3 {
+		for j in 0 .. 3 {
+			nested_over << j
+		}
+	}
+	mut nested_ok := []int{cap: 4}
+	for _ in 0 .. 2 {
+		for j in 0 .. 2 {
+			nested_ok << j
+		}
+	}
+	mut a := []int{cap: 4}
+	mut b := []int{cap: 4}
+	unsafe {
+		a.flags.set(.noslices)
+		b.flags.set(.noslices)
+	}
+	for x in xs {
+		a << x
+		b << x
+	}
+	mut zero := []int{cap: 0}
+	for i in 0 .. 1 {
+		zero << i
+	}
+	mut uncapped := []int{}
+	for x in xs {
+		uncapped << x
+	}
+	_ = over
+	_ = nested_over
+	_ = nested_ok
+	_ = zero
+	_ = uncapped
+}
+fn in_local_arena(xs []int) {
+	mut sc := arena.new()
+	defer { sc.free() }
+	sc.push()
+	defer { sc.pop() }
+	mut buf := []int{cap: 4}
+	for x in xs {
+		buf << x
+	}
+	_ = buf
+}
+'
+	pol := config.Policy{
+		version: 2
+		gc_none: true
+		rules:   {
+			'mem-const-cap-grow-leak': config.Severity.warn
+		}
+	}
+	defer { unsafe { pol.rules.free() } }
+	file := parse_mem_fixture('const_cap.v', src)
+	lines := check_memory_rules('const_cap.v', src, file, pol).map(it.line)
+	assert lines == [6, 11, 32], 'expected mem-const-cap-grow-leak on lines [6, 11, 32], got ${lines}'
 }
 
 fn check_memory_tree(file_path string, src string, tree &MemFlatTree, pol config.Policy) []config.Finding {

@@ -1,9 +1,16 @@
 module rules
 
+import strconv
 import v.flat
 import vlint.config
 
+struct ConstCapSlice {
+	decl_depth int
+	cap_val    i64
+}
+
 struct MemoryChecker {
+	arena_allocations map[int]bool
 	tree              &MemFlatTree
 	file_path         string
 	src               string
@@ -15,10 +22,13 @@ struct MemoryChecker {
 	trace             bool // Keep reasons and related locations on findings.
 mut:
 	loop_depth        int
+	loop_iters_base   int
+	loop_max_iters    []i64
 	guard_depth       int
 	in_cold_exit      bool
 	stat_excluded     bool
 	no_cap_decl_depth map[string]int
+	const_cap_slices  map[string]ConstCapSlice
 	findings          []config.Finding
 }
 
@@ -51,7 +61,13 @@ fn check_memory_tree_with_layouts(file_path string, src string, tree &MemFlatTre
 }
 
 fn check_memory_tree_traced(file_path string, src string, tree &MemFlatTree, pol config.Policy, layouts &StructLayouts, trace bool) []config.Finding {
+	const_cap_active := pol.gc_none && pol.effective_severity('mem-const-cap-grow-leak', file_path) != .off
 	mut mc := MemoryChecker{
+		arena_allocations: if const_cap_active && tree.hw_imports_arena() && src.contains('push') {
+			hardware_arena_allocations(tree)
+		} else {
+			map[int]bool{}
+		}
 		trace:             trace
 		tree:              tree
 		file_path:         file_path
@@ -60,10 +76,15 @@ fn check_memory_tree_traced(file_path string, src string, tree &MemFlatTree, pol
 		local_free:        pol.gc_none && pol.effective_severity('mem-to-wide-buf-leak', file_path) != .off
 			&& pointer_builtin_shadowed(tree.root.stmts, 'free')
 		stat_excluded:     file_path.ends_with('_windows.v') || file_path.ends_with('_windows.c.v')
+		loop_max_iters:    []i64{cap: 4}
 		no_cap_decl_depth: map[string]int{}
+		const_cap_slices:  map[string]ConstCapSlice{}
 		findings:          []config.Finding{cap: 8}
 	}
-	unsafe { mc.findings.flags.set(.noslices) }
+	unsafe {
+		mc.loop_max_iters.flags.set(.noslices)
+		mc.findings.flags.set(.noslices)
+	}
 	mc.walk_stmts(tree.root.stmts)
 	check_lifetime_rules(tree, mut mc)
 	check_hardware_rules(tree, mut mc)
@@ -72,7 +93,10 @@ fn check_memory_tree_traced(file_path string, src string, tree &MemFlatTree, pol
 	check_tasks_memory_rules(tree, mut mc)
 	unsafe {
 		mc.findings.flags.clear(.noslices)
+		mc.arena_allocations.free()
+		mc.loop_max_iters.free()
 		mc.no_cap_decl_depth.free()
+		mc.const_cap_slices.free()
 	}
 	return mc.findings
 }
@@ -184,13 +208,21 @@ fn (mut mc MemoryChecker) walk_stmt(stmt &MemFlatNode) {
 	match stmt.kind {
 		.fn_decl {
 			mut saved := mc.no_cap_decl_depth.move()
+			mut saved_const := mc.const_cap_slices.move()
 			prev_cold := mc.in_cold_exit
 			mc.in_cold_exit = false
 			mc.walk_stmts(stmt.stmts)
 			mc.in_cold_exit = prev_cold
-			unsafe { mc.no_cap_decl_depth.free() }
+			unsafe {
+				mc.no_cap_decl_depth.free()
+				mc.const_cap_slices.free()
+			}
 			mc.no_cap_decl_depth = saved.move()
-			unsafe { saved.free() }
+			mc.const_cap_slices = saved_const.move()
+			unsafe {
+				saved.free()
+				saved_const.free()
+			}
 		}
 		.assign_stmt {
 			mc.walk_assign_stmt(stmt, []&MemFlatNode{})
@@ -198,6 +230,7 @@ fn (mut mc MemoryChecker) walk_stmt(stmt &MemFlatNode) {
 		.for_in_stmt {
 			mc.walk_expr(stmt.cond)
 			mc.loop_depth++
+			mc.loop_max_iters << for_in_const_iters(stmt)
 			prev_guard := mc.guard_depth
 			prev_cold := mc.in_cold_exit
 			mc.guard_depth = 0
@@ -205,11 +238,13 @@ fn (mut mc MemoryChecker) walk_stmt(stmt &MemFlatNode) {
 			mc.walk_stmts(stmt.stmts)
 			mc.in_cold_exit = prev_cold
 			mc.guard_depth = prev_guard
+			mc.loop_max_iters.trim(mc.loop_max_iters.len - 1)
 			mc.loop_depth--
 		}
 		.for_stmt {
 			mc.walk_expr(stmt.cond)
 			mc.loop_depth++
+			mc.loop_max_iters << i64(-1)
 			prev_guard := mc.guard_depth
 			prev_cold := mc.in_cold_exit
 			mc.guard_depth = 0
@@ -217,6 +252,7 @@ fn (mut mc MemoryChecker) walk_stmt(stmt &MemFlatNode) {
 			mc.walk_stmts(stmt.stmts)
 			mc.in_cold_exit = prev_cold
 			mc.guard_depth = prev_guard
+			mc.loop_max_iters.trim(mc.loop_max_iters.len - 1)
 			mc.loop_depth--
 		}
 		.for_c_stmt {
@@ -227,6 +263,7 @@ fn (mut mc MemoryChecker) walk_stmt(stmt &MemFlatNode) {
 				mc.walk_expr(stmt.cond)
 			}
 			mc.loop_depth++
+			mc.loop_max_iters << i64(-1)
 			prev_guard := mc.guard_depth
 			prev_cold := mc.in_cold_exit
 			mc.guard_depth = 0
@@ -234,6 +271,7 @@ fn (mut mc MemoryChecker) walk_stmt(stmt &MemFlatNode) {
 			mc.walk_stmts(stmt.stmts)
 			mc.in_cold_exit = prev_cold
 			mc.guard_depth = prev_guard
+			mc.loop_max_iters.trim(mc.loop_max_iters.len - 1)
 			mc.loop_depth--
 		}
 		.expr_stmt {
@@ -351,12 +389,26 @@ fn (mut mc MemoryChecker) walk_assign_stmt(stmt &MemFlatNode, rest []&MemFlatNod
 		if stmt.lefts.len == stmt.rights.len {
 			for i, lhs in stmt.lefts {
 				if lhs.kind == .ident {
-					rhs := stmt.rights[i]
+					rhs := unwrap_par_expr(stmt.rights[i])
 					if rhs.kind == .array_init && !rhs.has_cap && !rhs.has_len && !rhs.is_fixed
 						&& rhs.exprs.len == 0 {
 						mc.no_cap_decl_depth[lhs.name] = mc.loop_depth
+						mc.const_cap_slices.delete(lhs.name)
+					} else if rhs.kind == .array_init && rhs.has_cap && !rhs.has_len
+						&& !rhs.is_fixed && rhs.exprs.len == 0
+						&& !mc.arena_allocations[rhs.pos.pos] {
+						mc.no_cap_decl_depth.delete(lhs.name)
+						if cap_val := parse_nonneg_int_literal(rhs.cap_expr) {
+							mc.const_cap_slices[lhs.name] = ConstCapSlice{
+								decl_depth: mc.loop_depth
+								cap_val:    cap_val
+							}
+						} else {
+							mc.const_cap_slices.delete(lhs.name)
+						}
 					} else {
 						mc.no_cap_decl_depth.delete(lhs.name)
+						mc.const_cap_slices.delete(lhs.name)
 					}
 				}
 			}
@@ -364,16 +416,18 @@ fn (mut mc MemoryChecker) walk_assign_stmt(stmt &MemFlatNode, rest []&MemFlatNod
 			for lhs in stmt.lefts {
 				if lhs.kind == .ident {
 					mc.no_cap_decl_depth.delete(lhs.name)
+					mc.const_cap_slices.delete(lhs.name)
 				}
 			}
 		}
 	} else if stmt.lefts.len == stmt.rights.len {
 		for i, lhs in stmt.lefts {
 			if lhs.kind == .ident {
-				rhs := stmt.rights[i]
+				rhs := unwrap_par_expr(stmt.rights[i])
 				if rhs.kind == .array_init && (rhs.has_cap || rhs.has_len) {
 					mc.no_cap_decl_depth.delete(lhs.name)
 				}
+				mc.const_cap_slices.delete(lhs.name)
 			}
 		}
 	}
@@ -423,6 +477,19 @@ fn (mut mc MemoryChecker) walk_expr_with_exemptions(expr &MemFlatNode, trim_exem
 		}
 		.call_expr {
 			mc.check_pointer_call(expr)
+			if expr.is_method && expr.name == 'set' && expr.args.len == 1 {
+				recv := unwrap_par_expr(expr.left)
+				if recv.kind == .selector_expr && recv.field_name == 'flags' {
+					base := unwrap_par_expr(recv.expr)
+					arg0 := unwrap_par_expr(expr.args[0].expr)
+					is_noslices := (arg0.kind == .enum_val
+						&& (arg0.val == 'noslices' || arg0.name == 'noslices'))
+						|| (arg0.kind == .selector_expr && arg0.field_name == 'noslices')
+					if base.kind == .ident && is_noslices {
+						mc.const_cap_slices.delete(base.name)
+					}
+				}
+			}
 			mc.walk_expr(expr.left)
 			for arg in expr.args {
 				mc.walk_expr(arg.expr)
@@ -453,6 +520,13 @@ fn (mut mc MemoryChecker) walk_expr_with_exemptions(expr &MemFlatNode, trim_exem
 							mc.emit('mem-append-uncapped-alloc', mc.severity('mem-append-uncapped-alloc'),
 								expr.pos.line_nr, expr.pos.col,
 								'slice appended with << in loop without preallocated cap')
+						}
+					} else if info := mc.const_cap_slices[expr.left.name] {
+						if info.decl_depth < mc.loop_depth && !mc.const_cap_append_bounded(info) {
+							mc.emit('mem-const-cap-grow-leak',
+								mc.gc_none_severity('mem-const-cap-grow-leak'), expr.pos.line_nr,
+								expr.pos.col,
+								'slice declared with constant cap and appended with << in loop without .noslices leaks superseded backing arrays under -gc none; set flags.set(.noslices) or pre-size cap to input length')
 						}
 					}
 				}
@@ -504,7 +578,8 @@ fn (mut mc MemoryChecker) walk_expr_with_exemptions(expr &MemFlatNode, trim_exem
 		}
 		.unsafe_expr {
 			if mc.has_pointer_pair_checks() || mc.gc_none_severity('mem-to-wide-buf-leak') != .off
-				|| mc.gc_none_severity('mem-posix-stat-leak') != .off {
+				|| mc.gc_none_severity('mem-posix-stat-leak') != .off
+				|| mc.gc_none_severity('mem-const-cap-grow-leak') != .off {
 				mc.walk_stmts_value(expr.stmts, true)
 			} else {
 				mc.walk_expr(expr.expr)
@@ -513,7 +588,8 @@ fn (mut mc MemoryChecker) walk_expr_with_exemptions(expr &MemFlatNode, trim_exem
 		.block {
 			if expr.is_unsafe && (mc.has_pointer_pair_checks()
 				|| mc.gc_none_severity('mem-to-wide-buf-leak') != .off
-				|| mc.gc_none_severity('mem-posix-stat-leak') != .off) {
+				|| mc.gc_none_severity('mem-posix-stat-leak') != .off
+				|| mc.gc_none_severity('mem-const-cap-grow-leak') != .off) {
 				mc.walk_stmts_value(expr.stmts, true)
 			}
 		}
@@ -529,22 +605,90 @@ fn (mut mc MemoryChecker) walk_expr_with_exemptions(expr &MemFlatNode, trim_exem
 		}
 		.anon_fn {
 			mut saved_no_cap := mc.no_cap_decl_depth.move()
+			mut saved_const := mc.const_cap_slices.move()
 			prev_cold := mc.in_cold_exit
 			prev_loop := mc.loop_depth
 			prev_guard := mc.guard_depth
+			prev_base := mc.loop_iters_base
 			mc.in_cold_exit = false
 			mc.loop_depth = 0
 			mc.guard_depth = 0
+			mc.loop_iters_base = mc.loop_max_iters.len
 			mc.walk_stmts(expr.decl.stmts)
+			mc.loop_max_iters.trim(mc.loop_iters_base)
+			mc.loop_iters_base = prev_base
 			mc.guard_depth = prev_guard
 			mc.loop_depth = prev_loop
 			mc.in_cold_exit = prev_cold
-			unsafe { mc.no_cap_decl_depth.free() }
+			unsafe {
+				mc.no_cap_decl_depth.free()
+				mc.const_cap_slices.free()
+			}
 			mc.no_cap_decl_depth = saved_no_cap.move()
-			unsafe { saved_no_cap.free() }
+			mc.const_cap_slices = saved_const.move()
+			unsafe {
+				saved_no_cap.free()
+				saved_const.free()
+			}
 		}
 		else {}
 	}
+}
+
+fn parse_nonneg_int_literal(raw &MemFlatNode) ?i64 {
+	if isnil(raw) {
+		return none
+	}
+	u := unwrap_par_expr(raw)
+	if u.kind != .integer_literal || u.val == '' {
+		return none
+	}
+	val := strconv.parse_int(u.val, 0, 64) or {
+		msg := err.msg()
+		unsafe {
+			err.free()
+			msg.free()
+		}
+		return none
+	}
+	if val < 0 {
+		return none
+	}
+	return val
+}
+
+fn for_in_const_iters(stmt &MemFlatNode) i64 {
+	if !stmt.is_range {
+		return -1
+	}
+	lo := parse_nonneg_int_literal(stmt.cond) or { return -1 }
+	hi := parse_nonneg_int_literal(stmt.high) or { return -1 }
+	if hi < lo {
+		return 0
+	}
+	return hi - lo
+}
+
+fn (mc &MemoryChecker) const_cap_append_bounded(info ConstCapSlice) bool {
+	start := mc.loop_iters_base + info.decl_depth
+	if info.decl_depth < 0 || mc.loop_max_iters.len <= start {
+		return false
+	}
+	mut total := i64(1)
+	for d := start; d < mc.loop_max_iters.len; d++ {
+		bound := mc.loop_max_iters[d]
+		if bound < 0 {
+			return false
+		}
+		if bound == 0 {
+			return true
+		}
+		if total > info.cap_val / bound {
+			return false
+		}
+		total *= bound
+	}
+	return total <= info.cap_val
 }
 
 fn (t &MemFlatTree) fused_literal_comparison_call(expr &MemFlatNode, method string) ?&MemFlatNode {
