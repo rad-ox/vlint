@@ -73,6 +73,7 @@ TMP="$(mktemp -d "$ROOT/.build/bench.XXXXXX")"
 
 exec python3 - "$ROOT" "$TMP" "$BIN" "$RUNS" "$FORMAT" "$JSON_PATH" "$BASELINE" "$MAX_PCT" <<'PY'
 import hashlib, json, math, os, subprocess, sys, time
+from decimal import Decimal
 
 root, tmp, binary, runs, fmt, json_path, baseline_path, max_pct = sys.argv[1:9]
 binary = os.path.abspath(binary)
@@ -285,7 +286,8 @@ def main():
             old, now = baseline[name], results[name]["p95_ms"]
             rows[name] = {"baseline_p95_ms": old,
                           "delta_pct": round((now / old - 1) * 100, 2),
-                          "regressed": now > old * (1 + limit / 100)}
+                          # Decimal: binary floats put an exact +10% above the limit.
+                          "regressed": Decimal(str(now)) * 100 > Decimal(str(old)) * (100 + Decimal(str(limit)))}
         comparison = {"baseline": baseline_path, "max_regression_pct": limit,
                       "regressed": any(row["regressed"] for row in rows.values()),
                       "workloads": rows}
