@@ -1181,3 +1181,86 @@ fn test_compare_prints_trace_limits_only_with_trace() {
 	})
 	assert format_text(traced).contains('trace-limit [external-script]')
 }
+
+// Every recipe gains -prod through its own variable, and a long shared variable gains
+// -ffast-math, above functions whose findings all move. A developer build stays well
+// under two seconds; sanitizer runs are several times slower and keep the wide limit.
+fn test_compare_variable_heavy_build_change_is_classified_within_two_seconds() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	recipes := 300
+	functions := 100
+	mut shared := strings.new_builder(recipes * 32)
+	mut makefile := strings.new_builder(recipes * 64)
+	mut source := strings.new_builder(recipes * 128)
+	source.writeln('module demo\nfn check(n int) {\n\tassert n > 0\n}')
+	for i in 0 .. recipes {
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		shared.writeln('CFLAGS += -DOPT${i}')
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		makefile.writeln('F${i} = -prod\nr${i}:\n\tv $(F${i}) -cflags "$(CFLAGS)" -o app${i} .')
+	}
+	for i in 0 .. functions {
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		source.writeln('fn work${i}(xs []string) int {\n\tmut n := 0\n\tfor s in xs {\n\t\tn += s.split(",").len\n\t}\n\treturn n\n}')
+	}
+	shared.writeln('CFLAGS += -ffast-math')
+	head := shared.str() + makefile.str()
+	code := source.str()
+	policy := cmp_policy('build-fast-math-fp-conflict=warn', 'build-prod-assert-hazard=warn',
+		'build-prod-lto-perf=error', 'mem-loop-alloc=error')
+	fixture := cmp_pair('build-prod-assert-hazard=warn', {
+		'work.v':     code
+		'Makefile':   head.replace('-prod', '-g').replace('-ffast-math', '-g')
+		'vlint.toml': policy
+	}, {
+		'work.v':     code.replace('module demo\n', 'module demo\n\n')
+		'Makefile':   head
+		'vlint.toml': policy
+	})
+	sanitized := os.getenv('ASAN_OPTIONS') != '' || os.getenv('TSAN_OPTIONS') != ''
+	limit := if sanitized { cmp_time_limit } else { 2 * time.second }
+	watch := time.new_stopwatch()
+	rep := cmp_report('variable-heavy', fixture, RunOptions{})
+	elapsed := watch.elapsed()
+	assert elapsed < limit, elapsed.str()
+	// Two groups per -prod line, one for fast-math; the moved loops stay existing.
+	assert cmp_counts(rep) == [2 * recipes + 1, 0, 0, functions, 0, 0]
+	assert rep.exit_code == 1
+	assert rep.findings.len == 2 * recipes + 1
+	assert rep.findings.all(it.grouped && it.status == .added && it.cause_build && !it.cause_code)
+	fast := rep.findings[0]
+	assert fast.rule_id == 'build-fast-math-fp-conflict'
+	assert fast.line == recipes + 1
+	assert fast.related.len == 2 * recipes
+	for i in 0 .. recipes {
+		// The recipe of variable i, below the shared block.
+		line := recipes + 1 + 3 * i + 3
+		affected := fast.related[i]
+		taken := fast.related[recipes + i]
+		assert affected.role == 'affected' && affected.line == line
+		assert taken.role == 'recipe' && taken.line == line
+		// `$(CFLAGS)` inside quotes, after `v $(F<i>) -cflags "`.
+		col := 19 + int(i >= 10) + int(i >= 100)
+		assert taken.col == col && taken.end_col == col + '$(CFLAGS)'.len
+	}
+	mut rules_seen := map[string]int{}
+	for i, f in rep.findings[1..] {
+		rules_seen[f.rule_id]++
+		line := recipes + 1 + 3 * (i / 2) + 1
+		assert f.line == line
+		asserted := f.rule_id == 'build-prod-assert-hazard'
+		affected := f.related[0]
+		recipe := f.related[1]
+		assert f.related.len == 2
+		assert affected.role == 'affected' && recipe.role == 'recipe'
+		assert affected.file == if asserted { 'work.v' } else { 'Makefile' }
+		assert affected.line == if asserted { 4 } else { line + 2 }
+		assert recipe.file == 'Makefile' && recipe.line == line + 2
+	}
+	for rule in ['build-prod-assert-hazard', 'build-prod-lto-perf'] {
+		assert rules_seen[rule] == recipes
+	}
+}
