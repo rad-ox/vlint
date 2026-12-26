@@ -1007,10 +1007,6 @@ fn (file BuildFile) variables(own map[int][]int) map[string]BuildVariable {
 	return out
 }
 
-// max_direct_additions bounds the target assignments that are linked one by one; past
-// it they are reached along the variables, which the targets then share.
-const max_direct_additions = 32
-
 // ReachGraph links every command to the flag lines that can change what it does. A
 // flag line, a variable and what a target adds to it are one node each, however many
 // commands and aliases lead there, so that no list of flag lines is copied. A variable
@@ -1026,18 +1022,10 @@ mut:
 	scoped    []map[int]int // Per target, the node of what it assigns to a variable.
 	// What a target adds to everything a variable leads to, as a node per both.
 	additions map[u64]int
-	pending   []Addition // Additions whose edges are not made yet.
-	// Per variable, the bits of the target-assigned variables it leads to.
-	words   int
-	reached []u64
-	masks   []u64 // Per target, the bits of the variables it assigns.
-	named   []int // The variable of each bit.
-}
-
-struct Addition {
-	node     int
-	target   int
-	variable int
+	sets      rules.BuildSets // Sets of the target-assigned variables.
+	reach     []int           // Per variable, those it leads to.
+	added     []int           // Per target, a map of them to the nodes of what it assigns.
+	joins     map[int]int     // Node of every such part of a map.
 }
 
 fn (mut graph ReachGraph) add_node() int {
@@ -1047,57 +1035,39 @@ fn (mut graph ReachGraph) add_node() int {
 
 // link_addition links a node to what a target adds to everything a variable leads to.
 fn (mut graph ReachGraph) link_addition(node int, target int, variable int) {
-	mut found := false
-	for word in 0 .. graph.words {
-		if graph.reached[variable * graph.words + word] & graph.masks[target * graph.words + word] != 0 {
-			found = true
-			break
-		}
-	}
-	if !found {
+	found := graph.sets.restrict(graph.reach[variable], graph.added[target])
+	if found == 0 {
 		return
 	}
-	key := u64(target) << 32 | u64(variable)
-	if known := graph.additions[key] {
-		graph.edges[node] << known
-		return
-	}
-	added := graph.add_node()
-	graph.additions[key] = added
+	added := graph.join(graph.sets.height, found)
+	graph.additions[u64(target) << 32 | u64(variable)] = added
 	graph.edges[node] << added
-	graph.pending << Addition{added, target, variable}
 }
 
-// expand_additions makes the edges of an addition: to each assignment of the target
-// that its variable leads to, or, when those are many, along the variables it names.
-fn (mut graph ReachGraph) expand_additions() {
-	for i := 0; i < graph.pending.len; i++ {
-		addition := graph.pending[i]
-		scoped := unsafe { graph.scoped[addition.target] }
-		mut found := []int{cap: max_direct_additions + 1}
-		for word in 0 .. graph.words {
-			mut bits := graph.reached[addition.variable * graph.words + word] & graph.masks[addition.target * graph.words + word]
-			for bit := 0; bits != 0 && found.len <= max_direct_additions; bit++ {
-				if bits & 1 != 0 {
-					found << graph.named[word * 64 + bit]
-				}
-				bits >>= 1
-			}
-		}
-		if found.len <= max_direct_additions {
-			for variable in found {
-				graph.edges[addition.node] << scoped[variable]
-			}
-			continue
-		}
-		if node := scoped[addition.variable] {
-			graph.edges[addition.node] << node
-		}
-		for ref in graph.refs[addition.variable] {
-			graph.link_addition(addition.node, addition.target, ref)
-		}
+// join returns the node leading to all nodes of a part of a target map. Variables that
+// lead to the same names of a target share it, as do the parts within.
+fn (mut graph ReachGraph) join(level int, part int) int {
+	if level == 0 {
+		return part - 1
 	}
-	graph.pending.clear()
+	if known := graph.joins[part] {
+		return known
+	}
+	left, right := graph.sets.children(part)
+	node := if left == 0 {
+		graph.join(level - 1, right)
+	} else if right == 0 {
+		graph.join(level - 1, left)
+	} else {
+		first := graph.join(level - 1, left)
+		second := graph.join(level - 1, right)
+		both := graph.add_node()
+		graph.edges[both] << first
+		graph.edges[both] << second
+		both
+	}
+	graph.joins[part] = node
+	return node
 }
 
 // reach_graph builds the graph of one build file for count flag lines, given those that
@@ -1153,6 +1123,7 @@ fn (file BuildFile) reach_graph(own map[int][]int, count int) ReachGraph {
 	mut scoped_refs := map[int][]int{} // Variables named per scoped node.
 	mut node_target := map[int]int{}
 	mut bit := []int{len: total, init: -1}
+	mut names := 0 // Variables that some target assigns.
 	graph.scoped << map[int]int{} // The first target assigns nothing.
 	for key, variable in variables {
 		id := ids[key.all_before('\x00')]
@@ -1190,26 +1161,26 @@ fn (file BuildFile) reach_graph(own map[int][]int, count int) ReachGraph {
 			scoped_refs[node] = refs
 			node_target[node] = number
 			if bit[id] < 0 {
-				bit[id] = graph.named.len
-				graph.named << id
+				bit[id] = names
+				names++
 			}
 		}
 	}
 
-	if graph.named.len > 0 {
-		graph.words = (graph.named.len + 63) / 64
-		graph.reached = []u64{len: total * graph.words}
-		graph.masks = []u64{len: graph.scoped.len * graph.words}
+	if names > 0 {
+		graph.sets = rules.new_build_sets(names)
+		mut leaves := []int{len: total}
 		for id, at in bit {
 			if at >= 0 {
-				graph.reached[id * graph.words + at / 64] |= u64(1) << (at % 64)
+				leaves[id] = graph.sets.leaf(at, 1)
 			}
 		}
-		rules.spread_reached_bits(graph.refs, mut graph.reached, graph.words)
+		graph.reach = graph.sets.reach(graph.refs, leaves)
+		graph.added = []int{len: graph.scoped.len}
 		for number, scoped in graph.scoped {
-			for id, _ in scoped {
-				at := bit[id]
-				graph.masks[number * graph.words + at / 64] |= u64(1) << (at % 64)
+			for id, node in scoped {
+				graph.added[number] = graph.sets.unite(graph.added[number], graph.sets.leaf(bit[id],
+					node + 1))
 			}
 		}
 		for node, refs in scoped_refs {
@@ -1237,10 +1208,10 @@ fn (file BuildFile) reach_graph(own map[int][]int, count int) ReachGraph {
 			graph.edges[node] << headers[command.header]
 		}
 		// These three apply without being referenced.
-		mut names := ['VFLAGS', 'CFLAGS', 'MODE_FLAGS']
-		add_references(command.code, mut names)
+		mut used := ['VFLAGS', 'CFLAGS', 'MODE_FLAGS']
+		add_references(command.code, mut used)
 		target := graph.targets[command.target] or { 0 }
-		for name in names {
+		for name in used {
 			if id := graph.ids[name] {
 				graph.edges[node] << graph.variables[id]
 				if target > 0 {
@@ -1249,7 +1220,6 @@ fn (file BuildFile) reach_graph(own map[int][]int, count int) ReachGraph {
 			}
 		}
 	}
-	graph.expand_additions()
 	return graph
 }
 

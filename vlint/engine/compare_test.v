@@ -1465,10 +1465,10 @@ fn test_compare_reach_graph_keeps_shared_values_once() {
 	assert batches.of[0] >= 0 && batches.of[1..].all(it >= 0 && it != batches.of[0])
 }
 
-// Past max_direct_additions what a target adds is found along the variables instead:
-// a command reaches the same flag lines either way.
+// What a target adds through many variables is shared as a tree of them: a command of
+// the target reaches every flag line, another command none.
 fn test_compare_reach_graph_follows_many_target_additions() {
-	for count in [max_direct_additions / 2, max_direct_additions * 2]! {
+	for count in [3, 64]! {
 		mut scratch := arena.new()
 		scratch.push()
 		mut makefile := strings.new_builder(count * 96)
@@ -1552,4 +1552,110 @@ fn test_compare_reach_graph_grows_with_the_file() {
 		assert edges <= 20 * count, '${shape}: ${edges}'
 		assert elapsed < limit, '${shape}: ${elapsed}'
 	}
+}
+
+// Every target assigns the name that all aliases of the shared flags read, or one of the
+// names of a quoted list: what targets read alike is read once.
+fn test_compare_shared_scoped_reads_are_classified_within_two_seconds() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	recipes := 300
+	policy := cmp_policy('build-fast-math-fp-conflict=warn', 'build-prod-assert-hazard=warn',
+		'build-prod-lto-perf=warn')
+	for shape in ['aliases', 'quoted-list'] {
+		// vlint:allow(mem-builder-buf-leak): released with the scratch arena
+		mut shared := strings.new_builder(recipes * 48)
+		// vlint:allow(mem-builder-buf-leak): released with the scratch arena
+		mut targets := strings.new_builder(recipes * 64)
+		if shape == 'quoted-list' {
+			shared.write_string('CFLAGS = "')
+		}
+		for i in 0 .. recipes {
+			if shape == 'aliases' {
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				shared.writeln('F${i} = $(OPT) -d feature${i}\nVFLAGS += $(F${i})')
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				targets.writeln('r${i}: OPT = -prod\nr${i}:\n\tv -o r${i} .')
+			} else {
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				shared.write_string('$(F${i}) ')
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				targets.writeln('r${i}: F${i} = -ffast-math\nr${i}:\n\tv -o r${i} .')
+			}
+		}
+		if shape == 'quoted-list' {
+			shared.writeln('"')
+		}
+		// vlint:allow(mem-builder-str-leak): released with the scratch arena
+		head := shared.str() + targets.str()
+		fixture := cmp_pair('build-prod-lto-perf=warn', {
+			'check.v':    cmp_assert_source
+			'Makefile':   head.replace('-prod', '-g').replace('-ffast-math', '-g')
+			'vlint.toml': policy
+		}, {
+			'check.v':    cmp_assert_source
+			'Makefile':   head
+			'vlint.toml': policy
+		})
+		watch := time.new_stopwatch()
+		rep := cmp_report('shared-reads', fixture, RunOptions{})
+		elapsed := watch.elapsed()
+		sanitized := os.getenv('ASAN_OPTIONS') != '' || os.getenv('TSAN_OPTIONS') != ''
+		limit := if sanitized { cmp_time_limit } else { 2 * time.second }
+		assert elapsed < limit, '${shape}: ${elapsed}'
+		// Each flag line, of one target, groups what it changed.
+		groups := if shape == 'aliases' { 2 * recipes } else { recipes }
+		assert cmp_counts(rep) == [groups, 0, 0, 0, 0, 0], shape
+		assert rep.findings.len == groups, shape
+		for i, f in rep.findings {
+			recipe := if shape == 'aliases' { i / 2 } else { i }
+			first := if shape == 'aliases' { 2 * recipes + 1 } else { 2 }
+			assert f.line == first + 3 * recipe, '${shape}: ${f.line}'
+			assert f.grouped && f.status == .added && f.cause_build && !f.cause_code
+		}
+	}
+}
+
+// Targets that assign many names, reached through far more aliases than that, link
+// each of their assignments once.
+fn test_compare_reach_graph_shares_what_aliases_add() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	count := 300
+	names := 33
+	mut makefile := strings.new_builder(count * 900)
+	for i in 0 .. count {
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		makefile.writeln('F${i} = $(O${i % names})\nVFLAGS += $(F${i})')
+	}
+	for i in 0 .. count {
+		for j in 0 .. names {
+			// vlint:allow(mem-loop-alloc): released with the scratch arena
+			makefile.writeln('r${i}: O${j} = -prod')
+		}
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		makefile.writeln('r${i}:\n\tv -o app .')
+	}
+	watch := time.new_stopwatch()
+	file, locs, graph := cmp_graph(makefile.str(), ['-prod'])
+	batches := batch_flags(graph, locs.len)
+	elapsed := watch.elapsed()
+	assert elapsed < cmp_scaling_limit(), elapsed.str()
+	assert locs.len == count * names
+	mut edges := 0
+	for list in graph.edges {
+		edges += list.len
+	}
+	lines := file.line_of.len
+	assert graph.edges.len <= 4 * lines, '${graph.edges.len} of ${lines}'
+	assert edges <= 7 * lines, '${edges} of ${lines}'
+	assert graph.sets.size() <= 20 * lines, '${graph.sets.size()} of ${lines}'
+	// The command of a target reaches its own flag lines and no other.
+	last := file.line_of[file.line_of.len - 2]
+	assert cmp_reached_flags(graph, graph.commands[last], locs.len) == []int{len: names, init: locs.len - names + index}
+	assert batches.any_unmapped(last)
 }

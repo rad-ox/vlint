@@ -407,19 +407,60 @@ fn is_flag_byte(c u8) bool {
 	return c.is_alnum() || c in [`-`, `_`]
 }
 
+// variable_reference returns the name of a `$(NAME)` or `${NAME}` at i.
+fn variable_reference(text string, i int) ?string {
+	end := build_variable_end(text, i)
+	if end < 0 {
+		return none
+	}
+	mut name_end := i + 2
+	for name_end < end && (text[name_end].is_alnum() || text[name_end] in [`_`, `-`, `.`]) {
+		name_end++
+	}
+	return if name_end == end { unsafe { text.substr_unsafe(i + 2, end) } } else { none }
+}
+
 // add_variable_references records every `$(NAME)` or `${NAME}` mentioned in text.
 fn add_variable_references(text string, mut referenced map[string]bool) {
 	for i := 0; text.len - i > 2; i++ {
-		end := build_variable_end(text, i)
-		if end < 0 {
-			continue
+		if name := variable_reference(text, i) {
+			referenced[name] = true
 		}
-		mut name_end := i + 2
-		for name_end < end && (text[name_end].is_alnum() || text[name_end] in [`_`, `-`, `.`]) {
-			name_end++
+	}
+}
+
+// follow_variables adds the variables that the referenced ones are defined through.
+// The assignments of a name are read once, when it is first reached.
+fn follow_variables(assignments []BuildAssignment, mut referenced map[string]bool) {
+	// The assignments of a name, chained from the last one; 0 ends a chain.
+	mut last := map[string]int{}
+	defer { unsafe { last.free() } }
+	mut previous := []int{len: assignments.len}
+	defer { unsafe { previous.free() } }
+	for i, a in assignments {
+		previous[i] = last[a.name]
+		last[a.name] = i + 1
+	}
+	mut queued := []bool{len: assignments.len}
+	defer { unsafe { queued.free() } }
+	mut queue := []int{cap: assignments.len}
+	defer { unsafe { queue.free() } }
+	for i, a in assignments {
+		if a.name in referenced {
+			queued[i] = true
+			queue << i
 		}
-		if name_end == end {
-			referenced[unsafe { text.substr_unsafe(i + 2, end) }] = true
+	}
+	for next := 0; next < queue.len; next++ {
+		value := assignments[queue[next]].value
+		for i := 0; value.len - i > 2; i++ {
+			if name := variable_reference(value, i) {
+				referenced[name] = true
+				for at := last[name]; at > 0 && !queued[at - 1]; at = previous[at - 1] {
+					queued[at - 1] = true
+					queue << at - 1
+				}
+			}
 		}
 	}
 }
@@ -519,16 +560,7 @@ fn scan_variable_functions(path string, content string, newlines []int, mut refe
 		}
 		pos = end + 1
 	}
-	// Follow variables that are defined through other variables.
-	mut known := -1
-	for known != referenced.len {
-		known = referenced.len
-		for a in assignments {
-			if a.name in referenced {
-				add_variable_references(a.value, mut referenced)
-			}
-		}
-	}
+	follow_variables(assignments, mut referenced)
 	for a in assignments {
 		if a.name !in referenced {
 			continue

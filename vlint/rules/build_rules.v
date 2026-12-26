@@ -889,25 +889,54 @@ struct BuildFlagValue {
 const fast_math_verdict = u8(1)
 const prod_lto_verdict = u8(2)
 
+// BuildUnits cuts a value for one way of splitting it into words: every word that
+// names an assigned variable is a unit of its own.
+struct BuildUnits {
+mut:
+	cuts      []int // Unit boundaries, from 0 to the length of text.
+	ref_units []int // Units that name an assigned variable, ascending.
+	ref_names []int // The variable named there.
+	node      int   // First cache node of the units.
+}
+
+// name_unit makes the word from..to, which names a variable, a unit.
+fn (mut units BuildUnits) name_unit(from int, to int, id int) {
+	if units.cuts.last() < from {
+		units.cuts << from
+	}
+	units.ref_units << units.cuts.len - 1
+	units.ref_names << id
+	units.cuts << to
+}
+
+// finish ends the last unit, takes cache nodes from node on and returns the next one.
+fn (mut units BuildUnits) finish(len int, node int) int {
+	if units.cuts.len == 1 || units.cuts.last() < len {
+		units.cuts << len
+	}
+	units.node = node
+	return node + 4 * units.cuts.len
+}
+
 // BuildValue is the value of a variable: what its assignments contribute.
 struct BuildValue {
 	text   string
 	parts  []string // Views of the file, joined by one blank in text.
 	starts []int    // Where each part stands in text.
 mut:
-	cuts      []int // Unit boundaries, from 0 to the length of text.
-	ref_units []int // Units that name an assigned variable, ascending.
-	ref_names []int // The variable named there.
-	node      int   // First cache node of the units.
-	open      bool  // A quoted word runs past the end.
-	after     bool  // A target value that follows the global value of its variable.
+	words BuildUnits // Split as the fast-math reader does, at quotes too.
+	args  BuildUnits // Split as V arguments: a quoted one stays whole.
+	name  int = -1 // Of a target value: targets with the same value share it.
+	open  bool // A quoted word runs past the end.
+	after bool // A target value that follows the global value of its variable.
 }
 
 // BuildTarget is what the recipes of one target see of the variables it assigns.
 struct BuildTarget {
 mut:
-	local map[int]int // Value per variable.
-	mask  []u64       // Bits of those variables.
+	local  map[int]int      // Value per variable.
+	parts  map[int][]string // Its own views of the file, joined in that value.
+	values int              // The values again, as a map in sets.
 }
 
 // BuildIndex holds the assignments of one build file.
@@ -918,13 +947,15 @@ mut:
 	defaults []int          // Value of the global assignments of a name, or -1.
 	values   []BuildValue
 	scoped   map[string][]BuildAssignment // Per target.
-	contexts map[string]int               // Targets built so far.
+	contexts map[string]int               // Number of every target.
 	targets  []BuildTarget                // The first one assigns nothing.
+	interned map[string]int               // Target values by name and content.
 	nodes    int
-	bit      []int         // Bit of a name that some target assigns, or -1.
-	words    int           // Words of one bit set.
-	reached  []u64         // Per name, the bits its global value leads to.
-	masks    map[int][]u64 // The same per cache node.
+	bit      []int       // Bit of a name that some target assigns, or -1.
+	sets     BuildSets   // Sets of those bits.
+	words    []int       // Per name, the bits that reading its value can lead to.
+	args     []int       // The same when it is read as V arguments.
+	masks    map[int]int // The same per cache node.
 }
 
 fn apply_value_part(a BuildAssignment, mut parts []string) {
@@ -973,17 +1004,43 @@ fn new_build_index(content string) &BuildIndex {
 	index.defaults = []int{len: index.ids.len, init: -1}
 	for name, parts in assigned {
 		id := index.ids[name]
-		value := index.add_value(parts, false)
+		value := index.add_value(parts, false, -1)
 		index.defaults[id] = value
 	}
+	index.bit = []int{len: index.defaults.len, init: -1}
+	mut count := 0
+	for _, items in index.scoped {
+		for a in items {
+			id := index.ids[a.name]
+			if index.bit[id] < 0 {
+				index.bit[id] = count
+				count++
+			}
+		}
+	}
+	index.sets = new_build_sets(count)
 	index.targets << BuildTarget{}
-	index.index_target_names()
+	for target, items in index.scoped {
+		index.add_target(target, items)
+	}
+	if count > 0 {
+		index.index_target_names()
+	}
 	return index
 }
 
-// add_value cuts a value into units: each word that names an assigned variable is a
-// unit of its own, so that only those are read again for a target that differs.
-fn (mut index BuildIndex) add_value(parts []string, after bool) int {
+// reference returns the variable that a whole word names.
+fn (index &BuildIndex) reference(word string) ?int {
+	close := build_variable_end(word, 0)
+	if close < 0 || close != word.len - 1 {
+		return none
+	}
+	return index.ids[unsafe { word.substr_unsafe(2, close) }] or { return none }
+}
+
+// add_value cuts a value into units, so that only those naming a variable that a
+// target assigns are read again for it.
+fn (mut index BuildIndex) add_value(parts []string, after bool, name int) int {
 	mut starts := []int{cap: parts.len}
 	mut at := 0
 	for part in parts {
@@ -995,55 +1052,43 @@ fn (mut index BuildIndex) add_value(parts []string, after bool) int {
 		parts:  parts
 		starts: starts
 		after:  after
-		node:   index.nodes
+		name:   name
 	}
 	text := value.text
-	value.cuts << 0
+	value.args.cuts << 0
+	value.words.cuts << 0
 	at = 0
 	for at < text.len {
 		if text[at] in [` `, `\t`, `\n`, `\r`, `\\`] {
 			at++
 			continue
 		}
-		_, end, next := build_token(text, at, text.len)
+		word_start, end, next := build_token(text, at, text.len)
 		if text[at] in [`'`, `"`] && end == text.len {
 			value.open = true
 		}
-		// The fast-math reader splits at quotes too, so it sees every name that the others do.
-		mut start := at
-		unit := if value.cuts.last() < at { value.cuts.len } else { value.cuts.len - 1 }
-		mut named := false
-		for start < end + 1 && start < text.len {
-			if build_word_break(text[start]) {
-				start++
-				continue
-			}
-			mut stop := start
-			for stop < text.len && !build_word_break(text[stop]) {
-				stop++
-			}
-			close := build_variable_end(unsafe { text.substr_unsafe(start, stop) }, 0)
-			if close >= 0 && close == stop - start - 1 {
-				if id := index.ids[unsafe { text.substr_unsafe(start + 2, stop - 1) }] {
-					value.ref_units << unit
-					value.ref_names << id
-					named = true
-				}
-			}
-			start = stop
-		}
-		if named {
-			if value.cuts.last() < at {
-				value.cuts << at
-			}
-			value.cuts << if next < text.len { next } else { text.len }
+		if id := index.reference(unsafe { text.substr_unsafe(word_start, end) }) {
+			value.args.name_unit(at, if next < text.len { next } else { text.len }, id)
 		}
 		at = next
 	}
-	if value.cuts.len == 1 || value.cuts.last() < text.len {
-		value.cuts << text.len
+	at = 0
+	for at < text.len {
+		if build_word_break(text[at]) {
+			at++
+			continue
+		}
+		mut stop := at
+		for stop < text.len && !build_word_break(text[stop]) {
+			stop++
+		}
+		if id := index.reference(unsafe { text.substr_unsafe(at, stop) }) {
+			value.words.name_unit(at, stop, id)
+		}
+		at = stop
 	}
-	index.nodes += 4 * value.cuts.len
+	index.nodes = value.args.finish(text.len, index.nodes)
+	index.nodes = value.words.finish(text.len, index.nodes)
 	index.values << value
 	return index.values.len - 1
 }
@@ -1065,91 +1110,224 @@ fn build_token(text string, at int, to int) (int, int, int) {
 	return word_start, end, if quoted || end == at { end + 1 } else { end }
 }
 
-// index_target_names records, per variable, the target-assigned names that its global
-// value can lead to. A read that leads to none of them is the same for every target.
+// index_target_names records, per variable, the target-assigned names that reading it
+// can lead to, through its global value and those of any target. A read that leads to
+// none that a target assigns is the same for that target.
 fn (mut index BuildIndex) index_target_names() {
-	index.bit = []int{len: index.ids.len, init: -1}
-	mut count := 0
-	for _, items in index.scoped {
-		for a in items {
-			id := index.ids[a.name]
-			if index.bit[id] < 0 {
-				index.bit[id] = count
-				count++
-			}
-		}
-	}
-	if count == 0 {
-		return
-	}
-	index.words = (count + 63) / 64
-	index.reached = []u64{len: index.ids.len * index.words}
-	mut edges := [][]int{len: index.ids.len}
+	mut words := [][]int{len: index.ids.len}
+	mut args := [][]int{len: index.ids.len}
+	mut own := []int{len: index.ids.len}
 	for id in 0 .. index.ids.len {
-		if index.defaults[id] >= 0 {
-			edges[id] = index.values[index.defaults[id]].ref_names
+		at := index.defaults[id]
+		if at >= 0 {
+			words[id] << index.values[at].words.ref_names
+			args[id] << index.values[at].args.ref_names
 		}
-		bit := index.bit[id]
-		if bit >= 0 {
-			index.reached[id * index.words + bit / 64] |= u64(1) << (bit % 64)
+		if index.bit[id] >= 0 {
+			own[id] = index.sets.leaf(index.bit[id], 1)
 		}
 	}
-	spread_reached_bits(edges, mut index.reached, index.words)
+	for value in index.values {
+		if value.name >= 0 {
+			words[value.name] << value.words.ref_names
+			args[value.name] << value.args.ref_names
+		}
+	}
+	index.words = index.sets.reach(words, own)
+	index.args = index.sets.reach(args, own)
 }
 
-// spread_reached_bits adds to the bit set of every node those of the nodes it leads
-// to. Sets take `words` words each. A graph without cycles is done in one pass.
-pub fn spread_reached_bits(edges [][]int, mut bits []u64, words int) {
-	// Every node after the ones it leads to, except along cycles.
-	mut order := []int{cap: edges.len}
-	mut seen := []bool{len: edges.len}
-	mut path := []int{cap: edges.len}
+// BuildSets holds sets of bit numbers, and maps from them, as binary tries in which
+// equal subtrees are one node, so that they cost what they do not share. Zero is empty
+// at every level, and a leaf at level 0 is the value itself.
+pub struct BuildSets {
+pub:
+	height int
+mut:
+	pairs        []map[u64]int // Node of a pair of subtrees, per level.
+	left         []int
+	right        []int
+	unions       map[u64]int
+	restrictions map[u64]int
+}
+
+// new_build_sets makes room for the bit numbers below count.
+pub fn new_build_sets(count int) BuildSets {
+	mut height := 0
+	for (1 << height) < count {
+		height++
+	}
+	return BuildSets{
+		height: height
+		pairs:  []map[u64]int{len: height + 1, init: map[u64]int{}}
+		left:   [0]
+		right:  [0]
+	}
+}
+
+// children returns the two subtrees of a node above level 0.
+pub fn (sets &BuildSets) children(node int) (int, int) {
+	return sets.left[node], sets.right[node]
+}
+
+// size is the number of nodes made.
+pub fn (sets &BuildSets) size() int {
+	return sets.left.len - 1
+}
+
+fn (mut sets BuildSets) node(level int, left int, right int) int {
+	if left == 0 && right == 0 {
+		return 0
+	}
+	key := u64(left) << 32 | u64(right)
+	if known := sets.pairs[level][key] {
+		return known
+	}
+	sets.left << left
+	sets.right << right
+	sets.pairs[level][key] = sets.left.len - 1
+	return sets.left.len - 1
+}
+
+// leaf maps one bit number to a value that is not zero.
+pub fn (mut sets BuildSets) leaf(bit int, value int) int {
+	mut at := value
+	for level in 1 .. sets.height + 1 {
+		at = if (bit >> (level - 1)) & 1 == 0 {
+			sets.node(level, at, 0)
+		} else {
+			sets.node(level, 0, at)
+		}
+	}
+	return at
+}
+
+// unite joins two sets, or two maps of different bit numbers.
+pub fn (mut sets BuildSets) unite(a int, b int) int {
+	return sets.unite_at(sets.height, a, b)
+}
+
+fn (mut sets BuildSets) unite_at(level int, a int, b int) int {
+	if a == b || b == 0 {
+		return a
+	}
+	if a == 0 {
+		return b
+	}
+	key := if a < b { u64(a) << 32 | u64(b) } else { u64(b) << 32 | u64(a) }
+	if known := sets.unions[key] {
+		return known
+	}
+	left := sets.unite_at(level - 1, sets.left[a], sets.left[b])
+	right := sets.unite_at(level - 1, sets.right[a], sets.right[b])
+	out := sets.node(level, left, right)
+	sets.unions[key] = out
+	return out
+}
+
+// restrict is the part of a map whose bit numbers are in a set. Equal parts are one.
+pub fn (mut sets BuildSets) restrict(set int, values int) int {
+	return sets.restrict_at(sets.height, set, values)
+}
+
+fn (mut sets BuildSets) restrict_at(level int, set int, values int) int {
+	if set == 0 || values == 0 {
+		return 0
+	}
+	if level == 0 {
+		return values
+	}
+	key := u64(set) << 32 | u64(values)
+	if known := sets.restrictions[key] {
+		return known
+	}
+	left := sets.restrict_at(level - 1, sets.left[set], sets.left[values])
+	right := sets.restrict_at(level - 1, sets.right[set], sets.right[values])
+	out := sets.node(level, left, right)
+	sets.restrictions[key] = out
+	return out
+}
+
+// reach gives every node the union of its own set and those of the nodes it leads to.
+pub fn (mut sets BuildSets) reach(edges [][]int, own []int) []int {
+	mut out := []int{len: edges.len}
+	mut order := []int{len: edges.len} // When a node was first seen, from 1.
+	mut low := []int{len: edges.len}
+	mut done := []bool{len: edges.len}
 	mut next := []int{len: edges.len}
+	mut path := []int{cap: edges.len}
+	mut open := []int{cap: edges.len} // Seen nodes whose cycle is not complete.
+	mut seen := 0
 	for root in 0 .. edges.len {
-		if seen[root] {
+		if order[root] > 0 {
 			continue
 		}
-		seen[root] = true
 		path << root
 		for path.len > 0 {
 			node := path.last()
+			if order[node] == 0 {
+				seen++
+				order[node] = seen
+				low[node] = seen
+				open << node
+			}
 			if next[node] < edges[node].len {
 				child := edges[node][next[node]]
 				next[node]++
-				if !seen[child] {
-					seen[child] = true
+				if order[child] == 0 {
 					path << child
+				} else if !done[child] && order[child] < low[node] {
+					low[node] = order[child]
 				}
 				continue
 			}
 			path.delete_last()
-			order << node
-		}
-	}
-	mut changed := true
-	for changed {
-		changed = false
-		for node in order {
-			for child in edges[node] {
-				for word in 0 .. words {
-					found := bits[child * words + word] & ~bits[node * words + word]
-					if found != 0 {
-						bits[node * words + word] |= found
-						changed = true
+			if path.len > 0 && low[node] < low[path.last()] {
+				low[path.last()] = low[node]
+			}
+			if low[node] != order[node] {
+				continue
+			}
+			// The open nodes from this one on lead to each other; what they lead to
+			// outside is done.
+			mut first := open.len - 1
+			for open[first] != node {
+				first--
+			}
+			mut set := 0
+			for i in first .. open.len {
+				set = sets.unite(set, own[open[i]])
+				for child in edges[open[i]] {
+					if done[child] {
+						set = sets.unite(set, out[child])
 					}
 				}
 			}
+			for i in first .. open.len {
+				out[open[i]] = set
+				done[open[i]] = true
+			}
+			open.trim(first)
 		}
 	}
+	return out
 }
 
-// context returns the number of a target, or 0 when it assigns nothing. A value that
-// only adds to the global one does not copy it: every target shares it.
-fn (mut index BuildIndex) context(target string) int {
-	if known := index.contexts[target] {
-		return known
-	}
-	items := index.scoped[target] or { return 0 }
+// value_key is the same for the values that are cut and read alike: it holds the name,
+// the lengths of the parts and their text.
+fn value_key(id int, after bool, parts []string) string {
+	lengths := parts.map(it.len.str())
+	return '${id} ${after} ${lengths.join(',')} ${parts.join(' ')}'
+}
+
+// context returns the number of a target, or 0 when it assigns nothing.
+fn (index &BuildIndex) context(target string) int {
+	return index.contexts[target] or { 0 }
+}
+
+// add_target makes the values that the recipes of a target see. A value that only adds
+// to the global one does not copy it: every target shares it.
+fn (mut index BuildIndex) add_target(target string, items []BuildAssignment) {
 	mut parts := map[int][]string{}
 	mut after := map[int]bool{}
 	for a in items {
@@ -1180,27 +1358,28 @@ fn (mut index BuildIndex) context(target string) int {
 		}
 		apply_value_part(a, mut parts[id])
 	}
-	mut out := BuildTarget{
-		mask: []u64{len: index.words}
-	}
+	mut out := BuildTarget{}
 	for id, list in parts {
-		value := index.add_value(list, after[id])
+		key := value_key(id, after[id], list)
+		if key !in index.interned {
+			index.interned[key] = index.add_value(list, after[id], id)
+		}
+		value := index.interned[key]
 		out.local[id] = value
-		bit := index.bit[id]
-		out.mask[bit / 64] |= u64(1) << (bit % 64)
+		out.parts[id] = list
+		out.values = index.sets.unite(out.values, index.sets.leaf(index.bit[id], value + 1))
 	}
 	index.targets << out
 	index.contexts[target] = index.targets.len - 1
-	return index.targets.len - 1
 }
 
-// named_at returns the first named unit of a value from low on, as an index in ref_units.
-fn named_at(value BuildValue, low int) int {
+// named_at returns the first named unit from low on, as an index in ref_units.
+fn named_at(units BuildUnits, low int) int {
 	mut first := 0
-	mut last := value.ref_units.len
+	mut last := units.ref_units.len
 	for first < last {
 		middle := (first + last) / 2
-		if value.ref_units[middle] < low {
+		if units.ref_units[middle] < low {
 			first = middle + 1
 		} else {
 			last = middle
@@ -1209,26 +1388,22 @@ fn named_at(value BuildValue, low int) int {
 	return first
 }
 
-// unit_mask is the bits that the units low..high of a value lead to.
-fn (mut index BuildIndex) unit_mask(value BuildValue, low int, high int, node int) []u64 {
-	key := value.node + node
+// unit_mask is the bits that the units low..high lead to, given those per name.
+fn (mut index BuildIndex) unit_mask(units BuildUnits, reach []int, low int, high int, node int) int {
+	key := units.node + node
 	if known := index.masks[key] {
 		return known
 	}
-	mut mask := []u64{len: index.words}
+	mut mask := 0
 	if high - low == 1 {
-		for i := named_at(value, low); i < value.ref_units.len && value.ref_units[i] < high; i++ {
-			for word in 0 .. index.words {
-				mask[word] |= index.reached[value.ref_names[i] * index.words + word]
-			}
+		for i := named_at(units, low); i < units.ref_units.len && units.ref_units[i] < high; i++ {
+			mask = index.sets.unite(mask, reach[units.ref_names[i]])
 		}
 	} else {
 		middle := (low + high) / 2
-		left := index.unit_mask(value, low, middle, 2 * node)
-		right := index.unit_mask(value, middle, high, 2 * node + 1)
-		for word in 0 .. index.words {
-			mask[word] = left[word] | right[word]
-		}
+		left := index.unit_mask(units, reach, low, middle, 2 * node)
+		mask = index.sets.unite(left, index.unit_mask(units, reach, middle, high, 2 * node +
+			1))
 	}
 	index.masks[key] = mask
 	return mask
@@ -1287,6 +1462,7 @@ struct BuildMemo {
 	expect  bool
 	stopped bool // `run` or `test` ended the value.
 	effect  BuildEffect
+	holes   int // Its -prod words in target values, as a set of holes.
 }
 
 // BuildSpan is a stretch of a build file.
@@ -1312,6 +1488,13 @@ mut:
 	flags      map[int]bool
 	recipes    []BuildSpan
 	last       int = -1 // Offset of the line end after the last recipe.
+	// A -prod word in a target value stands elsewhere in the file for every target
+	// sharing a read of it, so reads keep it as a hole: its variable and place.
+	nesting   int     // Reads being made.
+	holes     []int   // Hole sets found by them.
+	hole_sets [][]u64 // Sorted; set i + 1.
+	hole_ids  map[string]int
+	replayed  map[u64]bool // Hole sets already placed, per target.
 }
 
 // enter selects the variables that the recipes of a target see.
@@ -1352,31 +1535,31 @@ fn (mut r BuildReader) read_value(id int, at int, depth int) {
 	}
 	if value.after {
 		shared := r.index.values[r.index.defaults[id]]
-		if r.read_units(shared, 0, shared.cuts.len - 1, 1, depth) {
+		if r.read_units(shared, 0, r.units(shared).cuts.len - 1, 1, depth) {
 			return
 		}
 	}
-	r.read_units(value, 0, value.cuts.len - 1, 1, depth)
+	r.read_units(value, 0, r.units(value).cuts.len - 1, 1, depth)
+}
+
+fn (r &BuildReader) units(value BuildValue) BuildUnits {
+	return if r.reading == .fast_math { value.words } else { value.args }
 }
 
 // read_units reads the units low..high of a value and reports whether `run` or `test`
-// ended it. A read is made once for all targets that resolve its names alike.
+// ended it. A read is made once for all targets that give its names the same values.
 fn (mut r BuildReader) read_units(value BuildValue, low int, high int, node int, depth int) bool {
-	mut key := u64(value.node + node) << 8 | u64(depth) << 3 | u64(r.expect) << 2
-	mut named := named_at(value, low)
-	pure := named >= value.ref_units.len || value.ref_units[named] >= high
+	units := r.units(value)
+	mut key := u64(units.node + node) << 8 | u64(depth) << 3 | u64(r.expect) << 2
+	named := named_at(units, low)
+	pure := named >= units.ref_units.len || units.ref_units[named] >= high
 	if r.expansions == 0 {
 		// No reference is expanded any more, so no target differs.
 		key |= 2
 	} else if r.context > 0 && !pure {
-		mask := r.index.unit_mask(value, low, high, node)
-		own := r.index.targets[r.context].mask
-		for word in 0 .. r.index.words {
-			if mask[word] & own[word] != 0 {
-				key |= u64(r.context) << 40
-				break
-			}
-		}
+		reach := if r.reading == .fast_math { r.index.words } else { r.index.args }
+		mask := r.index.unit_mask(units, reach, low, high, node)
+		key |= u64(r.index.sets.restrict(mask, r.index.targets[r.context].values)) << 40
 	}
 	if known := r.memo[key] {
 		// Or the expansion limit cuts the read at the same place again.
@@ -1385,7 +1568,9 @@ fn (mut r BuildReader) read_units(value BuildValue, low int, high int, node int,
 			r.expansions -= known.budget - known.left
 			r.expect = known.expect
 			r.effect.add(known.effect)
-			// The words are recorded; only the recipe that uses them can be new.
+			// The words of global values are recorded; those of target values and
+			// the recipe that uses them can be new.
+			r.fill_holes(known.holes)
 			if known.effect.prod && r.reading == .prod_origin {
 				r.add_recipe(r.recipe, r.recipe_len)
 			}
@@ -1395,27 +1580,112 @@ fn (mut r BuildReader) read_units(value BuildValue, low int, high int, node int,
 	budget := r.expansions
 	before := r.effect
 	r.effect = BuildEffect{}
+	mark := r.holes.len
+	r.nesting++
 	mut stopped := false
 	if high - low > 1 {
 		middle := (low + high) / 2
 		stopped = r.read_units(value, low, middle, 2 * node, depth)
 			|| r.read_units(value, middle, high, 2 * node + 1, depth)
 	} else if r.reading == .fast_math {
-		r.read_fast_words(value.text, value.cuts[low], value.cuts[high], depth)
+		r.read_fast_words(value.text, units.cuts[low], units.cuts[high], depth)
 	} else {
-		stopped = r.read_v_words(value, value.cuts[low], value.cuts[high], depth)
+		stopped = r.read_v_words(value, units.cuts[low], units.cuts[high], depth)
 	}
+	r.nesting--
+	holes := r.join_holes(mark)
 	r.memo[key] = BuildMemo{
 		budget:  budget
 		left:    r.expansions
 		expect:  r.expect
 		stopped: stopped
 		effect:  r.effect
+		holes:   holes
+	}
+	if holes > 0 {
+		// Reading them placed them for this target.
+		r.replayed[u64(holes) << 32 | u64(r.context)] = true
+		if r.nesting > 0 {
+			r.holes << holes
+		}
 	}
 	mut effect := before
 	effect.add(r.effect)
 	r.effect = effect
 	return stopped
+}
+
+// hole_set returns the number of a sorted set of holes.
+fn (mut r BuildReader) hole_set(holes []u64) int {
+	key := holes.map(it.str()).join(',')
+	if known := r.hole_ids[key] {
+		return known
+	}
+	r.hole_sets << holes
+	r.hole_ids[key] = r.hole_sets.len
+	return r.hole_sets.len
+}
+
+// join_holes makes one set of those found from mark on, or 0. A read expands at most
+// 512 variables, which bounds the holes of a set.
+fn (mut r BuildReader) join_holes(mark int) int {
+	if r.holes.len == mark {
+		return 0
+	}
+	mut found := r.holes[mark..].clone()
+	r.holes.trim(mark)
+	found.sort()
+	if found.first() == found.last() {
+		return found[0]
+	}
+	mut total := 0
+	for set in found {
+		total += r.hole_sets[set - 1].len
+	}
+	mut all := []u64{cap: total}
+	for i, set in found {
+		if i == 0 || set != found[i - 1] {
+			all << r.hole_sets[set - 1]
+		}
+	}
+	all.sort()
+	mut kept := 0
+	for hole in all {
+		if kept == 0 || hole != all[kept - 1] {
+			all[kept] = hole
+			kept++
+		}
+	}
+	all.trim(kept)
+	return r.hole_set(all)
+}
+
+// fill_holes records the words of a hole set where the current target writes them.
+fn (mut r BuildReader) fill_holes(set int) {
+	if set == 0 {
+		return
+	}
+	if r.nesting > 0 {
+		r.holes << set
+	}
+	key := u64(set) << 32 | u64(r.context)
+	if key in r.replayed {
+		return
+	}
+	r.replayed[key] = true
+	for hole in r.hole_sets[set - 1] {
+		flag := r.target_offset(int(hole >> 32), int(hole & 0xffffffff))
+		if flag >= 0 {
+			r.flags[flag] = true
+		}
+	}
+}
+
+// target_offset returns where the current target writes a byte of its value of name.
+fn (r &BuildReader) target_offset(name int, at int) int {
+	target := r.index.targets[r.context]
+	value := r.index.values[target.local[name]]
+	return r.part_offset(target.parts[name], value.starts, at)
 }
 
 // read_fast_words reads compiler flags for the fast-math switches.
@@ -1460,6 +1730,8 @@ fn (mut r BuildReader) read_fast_words(text string, from int, to int, depth int)
 // reports whether `run` or `test` ended them.
 fn (mut r BuildReader) read_v_words(value BuildValue, from int, to int, depth int) bool {
 	text := value.text
+	// The end of the line of the last hole: one hole per line is enough.
+	mut held := 0
 	mut start := from
 	for start < to {
 		if text[start] in [` `, `\t`, `\n`, `\r`, `\\`] {
@@ -1506,9 +1778,23 @@ fn (mut r BuildReader) read_v_words(value BuildValue, from int, to int, depth in
 		} else if word == '-prod' {
 			r.effect.prod = true
 			if r.reading == .prod_origin {
-				flag := r.offset_of(value, word_start)
+				flag := if value.name < 0 {
+					r.offset_of(value, word_start)
+				} else {
+					r.target_offset(value.name, word_start)
+				}
 				if flag >= 0 {
 					r.flags[flag] = true
+				}
+				if value.name >= 0 && word_start >= held {
+					mut one := []u64{cap: 1}
+					one << u64(value.name) << 32 | u64(word_start)
+					r.holes << r.hole_set(one)
+					held = word_start
+					part_end := value_part_end(value, word_start)
+					for held < part_end && text[held] != `\n` {
+						held++
+					}
 				}
 				r.add_recipe(r.recipe, r.recipe_len)
 			}
@@ -1554,22 +1840,38 @@ fn (mut r BuildReader) cflags_of(id int, at int) BuildEffect {
 	return effect
 }
 
-// offset_of returns where a byte of a value stands in the file, or -1.
-fn (r &BuildReader) offset_of(value BuildValue, at int) int {
+// part_at returns the number of parts that start at or before a byte of a value.
+fn part_at(starts []int, at int) int {
 	mut low := 0
-	mut high := value.starts.len
+	mut high := starts.len
 	for low < high {
 		middle := (low + high) / 2
-		if value.starts[middle] <= at {
+		if starts[middle] <= at {
 			low = middle + 1
 		} else {
 			high = middle
 		}
 	}
-	if low == 0 || at >= value.starts[low - 1] + value.parts[low - 1].len {
+	return low
+}
+
+fn value_part_end(value BuildValue, at int) int {
+	part := part_at(value.starts, at) - 1
+	return value.starts[part] + value.parts[part].len
+}
+
+// part_offset returns where a byte of joined parts stands in the file, or -1.
+fn (r &BuildReader) part_offset(parts []string, starts []int, at int) int {
+	low := part_at(starts, at)
+	if low == 0 || at >= starts[low - 1] + parts[low - 1].len {
 		return -1
 	}
-	return int(u64(value.parts[low - 1].str) - u64(r.index.content.str)) + at - value.starts[low - 1]
+	return int(u64(parts[low - 1].str) - u64(r.index.content.str)) + at - starts[low - 1]
+}
+
+// offset_of returns where a byte of a value stands in the file, or -1.
+fn (r &BuildReader) offset_of(value BuildValue, at int) int {
+	return r.part_offset(value.parts, value.starts, at)
 }
 
 // add_recipe keeps the first recipe word of each line. Words come in file order.

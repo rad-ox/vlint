@@ -960,3 +960,149 @@ fn test_build_readers_read_a_shared_value_once() {
 		assert lto_count == count, shape
 	}
 }
+
+// indexed_read reads every command of a file with one reader, as the rules do, and
+// returns the reader with what it kept.
+fn indexed_read(index &BuildIndex, reading BuildReading) BuildReader {
+	mut reader := BuildReader{
+		reading: reading
+		index:   unsafe { index }
+	}
+	content := index.content
+	mut target := ''
+	mut pos := 0
+	for pos < content.len {
+		end := build_command_end(content, pos)
+		command := trim_ascii_spaces(unsafe { content.substr_unsafe(pos, end) })
+		if command.len > 0 && command[0] != `#` {
+			target = recipe_target(content, pos, command, target)
+			reader.enter(target)
+			if reading == .prod_origin {
+				reader.recipe_uses_prod(command)
+			} else if reading == .fast_math {
+				reader.recipe_enables_fast_math(command)
+			} else if args := build_compiler_args(command, true) {
+				reader.recipe_enables_prod_lto(args)
+			}
+		}
+		pos = end + 1
+	}
+	return reader
+}
+
+// scoped_shape writes the shapes in which many targets assign names that the values
+// shared by their commands read.
+fn scoped_shape(shape string, count int) string {
+	// vlint:allow(mem-builder-buf-leak): released with the scratch arena
+	mut shared := strings.new_builder(count * 48)
+	// vlint:allow(mem-builder-buf-leak): released with the scratch arena
+	mut recipes := strings.new_builder(count * 64)
+	if shape == 'quoted-list' {
+		shared.write_string('CFLAGS = "')
+	}
+	for i in 0 .. count {
+		match shape {
+			'aliases', 'unrelated' {
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				shared.writeln('F${i} = $(OPT) -d feature${i}\nVFLAGS += $(F${i})')
+				// The second shape also gives every target a value of its own.
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				other := if shape == 'unrelated' { 'r${i}: U${i} = x\n' } else { '' }
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				recipes.writeln('r${i}: OPT = -prod\n${other}r${i}:\n\tv -o app .')
+			}
+			'quoted-list' {
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				shared.write_string('$(F${i}) ')
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				recipes.writeln('r${i}: F${i} = -ffast-math\nr${i}:\n\tv $(CFLAGS) -o app .')
+			}
+			else {
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				recipes.writeln('r${i}: F${i} = -prod\nr${i}:\n\tv $(F${i}) .')
+			}
+		}
+	}
+	if shape == 'quoted-list' {
+		shared.writeln('"')
+	}
+	// vlint:allow(mem-builder-str-leak): released with the scratch arena
+	return shared.str() + recipes.str()
+}
+
+// Targets that give a name equal values share its reads, one that differs in a name
+// reads again only along it, and the sets of names grow with the file.
+fn test_build_readers_keep_shared_scoped_reads_linear() {
+	count := 4000
+	limit := if sanitized_build() { 120 * time.second } else { 1500 * time.millisecond }
+	for shape in ['aliases', 'unrelated', 'quoted-list', 'distinct'] {
+		mut scratch := arena.new()
+		scratch.push()
+		content := scoped_shape(shape, count)
+		watch := time.new_stopwatch()
+		index := new_build_index(content)
+		fast := indexed_read(index, .fast_math).memo.len
+		lto := indexed_read(index, .prod_lto).memo.len
+		origin := indexed_read(index, .prod_origin).memo.len
+		sets := index.sets.size()
+		elapsed := watch.elapsed()
+		origins := build_prod_origins('Makefile', content)
+		flags := origins.count(it.role == 'flag')
+		scratch.pop()
+		scratch.free()
+		assert elapsed < limit, '${shape}: ${elapsed}'
+		assert fast <= 40 * count, '${shape}: ${fast}'
+		assert lto <= 40 * count, '${shape}: ${lto}'
+		assert origin <= 40 * count, '${shape}: ${origin}'
+		assert sets <= 100 * count, '${shape}: ${sets}'
+		// Every target's own -prod line is found through the reads it shares.
+		assert flags == if shape == 'quoted-list' { 0 } else { count }, shape
+	}
+}
+
+// Targets sharing a read each get the -prod words of their own lines, the first of
+// each line, also through nested values and past the expansion limit.
+fn test_origins_of_shared_reads_stay_on_the_lines_of_each_target() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	policy := oracle_policy()
+	for aliases in [1, 3, 300] {
+		mut makefile := strings.new_builder(aliases * 48)
+		for i in 0 .. aliases {
+			// vlint:allow(mem-loop-alloc): released with the scratch arena
+			makefile.writeln('F${i} = $(OPT) -d f${i}\nVFLAGS += $(F${i})')
+		}
+		for i in 0 .. 4 {
+			// vlint:allow(mem-loop-alloc): released with the scratch arena
+			makefile.writeln('t${i}: OPT = $(DEEP) -prod -prod \\\n -prod\nt${i}: DEEP = -prod\nt${i}:\n\tv .')
+		}
+		assert assert_reads_match(makefile.str(), policy) > 0
+	}
+}
+
+// Variables defined in file order are followed from the used one back, each once.
+fn test_make_function_limits_follow_a_long_chain_once() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	count := 20000
+	mut makefile := strings.new_builder(count * 48)
+	makefile.writeln('F0 = $(shell echo -prod)')
+	for i in 1 .. count + 1 {
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		makefile.writeln('F${i} = $(F${i - 1})')
+	}
+	makefile.writeln('all:\n\tv $(F${count}) .')
+	sources := {
+		'Makefile': makefile.str()
+	}
+	watch := time.new_stopwatch()
+	analysis := analyze_build_prod(sources)
+	elapsed := watch.elapsed()
+	limit := if sanitized_build() { 120 * time.second } else { 1500 * time.millisecond }
+	assert elapsed < limit, elapsed.str()
+	assert analysis.limits.map('${it.code}:${it.line}') == ['make-function:1']
+}
