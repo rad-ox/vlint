@@ -937,6 +937,9 @@ mut:
 	local  map[int]int      // Value per variable.
 	parts  map[int][]string // Its own views of the file, joined in that value.
 	values int              // The values again, as a map in sets.
+	refers int              // The part of that map whose values name other variables.
+	// The names whose global value this target replaces rather than adds to.
+	replaced int
 }
 
 // BuildIndex holds the assignments of one build file.
@@ -953,9 +956,13 @@ mut:
 	nodes    int
 	bit      []int       // Bit of a name that some target assigns, or -1.
 	sets     BuildSets   // Sets of those bits.
-	words    []int       // Per name, the bits that reading its value can lead to.
+	words    []int       // Per name, the bits that reading its global value can lead to.
 	args     []int       // The same when it is read as V arguments.
 	masks    map[int]int // The same per cache node.
+	// The global values that some target replaces, per bit. words and args stop at
+	// them: whether they are read is up to the target.
+	cut     int
+	through map[u64]int // Bits that the values in a part of such a map lead to.
 }
 
 fn apply_value_part(a BuildAssignment, mut parts []string) {
@@ -1110,27 +1117,35 @@ fn build_token(text string, at int, to int) (int, int, int) {
 	return word_start, end, if quoted || end == at { end + 1 } else { end }
 }
 
-// index_target_names records, per variable, the target-assigned names that reading it
-// can lead to, through its global value and those of any target. A read that leads to
-// none that a target assigns is the same for that target.
+// index_target_names records, per variable, the target-assigned names that reading its
+// global value can lead to. A value that some target replaces is left to selected_values,
+// and those of targets are followed there: a name that only they refer to makes no
+// difference to any other target.
 fn (mut index BuildIndex) index_target_names() {
+	mut replaced := 0
+	for target in index.targets {
+		replaced = index.sets.unite(replaced, target.replaced)
+	}
 	mut words := [][]int{len: index.ids.len}
 	mut args := [][]int{len: index.ids.len}
 	mut own := []int{len: index.ids.len}
 	for id in 0 .. index.ids.len {
-		at := index.defaults[id]
-		if at >= 0 {
-			words[id] << index.values[at].words.ref_names
-			args[id] << index.values[at].args.ref_names
-		}
 		if index.bit[id] >= 0 {
 			own[id] = index.sets.leaf(index.bit[id], 1)
 		}
-	}
-	for value in index.values {
-		if value.name >= 0 {
-			words[value.name] << value.words.ref_names
-			args[value.name] << value.args.ref_names
+		at := index.defaults[id]
+		if at < 0 {
+			continue
+		}
+		value := index.values[at]
+		if value.words.ref_names.len == 0 && value.args.ref_names.len == 0 {
+			continue
+		}
+		if index.sets.restrict(replaced, own[id]) != 0 {
+			index.cut = index.sets.unite(index.cut, index.sets.leaf(index.bit[id], at + 1))
+		} else {
+			words[id] << value.words.ref_names
+			args[id] << value.args.ref_names
 		}
 	}
 	index.words = index.sets.reach(words, own)
@@ -1368,6 +1383,13 @@ fn (mut index BuildIndex) add_target(target string, items []BuildAssignment) {
 		out.local[id] = value
 		out.parts[id] = list
 		out.values = index.sets.unite(out.values, index.sets.leaf(index.bit[id], value + 1))
+		written := index.values[value]
+		if written.words.ref_names.len > 0 || written.args.ref_names.len > 0 {
+			out.refers = index.sets.unite(out.refers, index.sets.leaf(index.bit[id], value + 1))
+		}
+		if !after[id] && index.defaults[id] >= 0 {
+			out.replaced = index.sets.unite(out.replaced, index.sets.leaf(index.bit[id], 1))
+		}
 	}
 	index.targets << out
 	index.contexts[target] = index.targets.len - 1
@@ -1407,6 +1429,64 @@ fn (mut index BuildIndex) unit_mask(units BuildUnits, reach []int, low int, high
 	}
 	index.masks[key] = mask
 	return mask
+}
+
+// value_reach is the bits that the values in a part of a map, without the bit numbers
+// in skip, lead to by the names they write themselves.
+fn (mut index BuildIndex) value_reach(level int, part int, skip int, fast bool) int {
+	if part == 0 || (level == 0 && skip != 0) {
+		return 0
+	}
+	// At level 0 the part is a value, above it a node of the map.
+	key := u64(part) << 33 | u64(skip) << 2 | u64(level == 0) << 1 | u64(fast)
+	skip_left, skip_right := index.sets.children(skip)
+	// What skips nothing, or forks, is kept. A single path is walked again, or every
+	// target replacing a name would keep it for every part.
+	kept := skip == 0 || (skip_left != 0 && skip_right != 0)
+	if kept {
+		if known := index.through[key] {
+			return known
+		}
+	}
+	mut out := 0
+	if level == 0 {
+		value := index.values[part - 1]
+		names := if fast { value.words.ref_names } else { value.args.ref_names }
+		for id in names {
+			out = index.sets.unite(out, if fast { index.words[id] } else { index.args[id] })
+		}
+	} else {
+		left, right := index.sets.children(part)
+		first := index.value_reach(level - 1, left, skip_left, fast)
+		out = index.sets.unite(first, index.value_reach(level - 1, right, skip_right, fast))
+	}
+	if kept {
+		index.through[key] = out
+	}
+	return out
+}
+
+// selected_values returns what a target assigns to the names that reading the units
+// low..high can lead to, as a map. Only the values the target selects are followed: its
+// own, and a global one unless it replaces it.
+fn (mut index BuildIndex) selected_values(units BuildUnits, low int, high int, node int, context int, fast bool, depth int) int {
+	refers := index.targets[context].refers
+	replaced := index.targets[context].replaced
+	height := index.sets.height
+	reach := if fast { index.words } else { index.args }
+	mut mask := index.unit_mask(units, reach, low, high, node)
+	// Each round follows at least one more level, and reads end at a depth of 16: this
+	// also bounds the work for a long chain.
+	for _ in depth .. 17 {
+		own := index.value_reach(height, index.sets.restrict(mask, refers), 0, fast)
+		global := index.value_reach(height, index.sets.restrict(mask, index.cut), replaced, fast)
+		grown := index.sets.unite(mask, index.sets.unite(own, global))
+		if grown == mask {
+			break
+		}
+		mask = grown
+	}
+	return index.sets.restrict(mask, index.targets[context].values)
 }
 
 enum BuildReading {
@@ -1557,9 +1637,8 @@ fn (mut r BuildReader) read_units(value BuildValue, low int, high int, node int,
 		// No reference is expanded any more, so no target differs.
 		key |= 2
 	} else if r.context > 0 && !pure {
-		reach := if r.reading == .fast_math { r.index.words } else { r.index.args }
-		mask := r.index.unit_mask(units, reach, low, high, node)
-		key |= u64(r.index.sets.restrict(mask, r.index.targets[r.context].values)) << 40
+		key |= u64(r.index.selected_values(units, low, high, node, r.context,
+			r.reading == .fast_math, depth)) << 40
 	}
 	if known := r.memo[key] {
 		// Or the expansion limit cuts the read at the same place again.

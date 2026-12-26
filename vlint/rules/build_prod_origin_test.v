@@ -1000,14 +1000,23 @@ fn scoped_shape(shape string, count int) string {
 	if shape == 'quoted-list' {
 		shared.write_string('CFLAGS = "')
 	}
+	if shape == 'replaced' {
+		shared.writeln('OPT = $(U)')
+	}
 	for i in 0 .. count {
 		match shape {
-			'aliases', 'unrelated' {
+			'aliases', 'unrelated', 'mixed', 'replaced' {
 				// vlint:allow(mem-loop-alloc): released with the scratch arena
 				shared.writeln('F${i} = $(OPT) -d feature${i}\nVFLAGS += $(F${i})')
 				// The second shape also gives every target a value of its own.
-				// vlint:allow(mem-loop-alloc): released with the scratch arena
-				other := if shape == 'unrelated' { 'r${i}: U${i} = x\n' } else { '' }
+				other := match shape {
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					'unrelated' { 'r${i}: U${i} = x\n' }
+					// Each target its own value of a name it does not read.
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					'mixed', 'replaced' { 'r${i}: U = -d u${i}\n' }
+					else { '' }
+				}
 				// vlint:allow(mem-loop-alloc): released with the scratch arena
 				recipes.writeln('r${i}: OPT = -prod\n${other}r${i}:\n\tv -o app .')
 			}
@@ -1026,16 +1035,21 @@ fn scoped_shape(shape string, count int) string {
 	if shape == 'quoted-list' {
 		shared.writeln('"')
 	}
+	if shape == 'mixed' {
+		// One target reads that name through its own value of OPT.
+		recipes.writeln('special: OPT = $(U)\nspecial:\n\tv .')
+	}
 	// vlint:allow(mem-builder-str-leak): released with the scratch arena
 	return shared.str() + recipes.str()
 }
 
 // Targets that give a name equal values share its reads, one that differs in a name
-// reads again only along it, and the sets of names grow with the file.
+// reads again only along it, and the sets of names grow with the file. A name that only
+// the value of another target, or a replaced global one, refers to makes no difference.
 fn test_build_readers_keep_shared_scoped_reads_linear() {
 	count := 4000
 	limit := if sanitized_build() { 120 * time.second } else { 1500 * time.millisecond }
-	for shape in ['aliases', 'unrelated', 'quoted-list', 'distinct'] {
+	for shape in ['aliases', 'unrelated', 'mixed', 'replaced', 'quoted-list', 'distinct'] {
 		mut scratch := arena.new()
 		scratch.push()
 		content := scoped_shape(shape, count)
@@ -1080,6 +1094,24 @@ fn test_origins_of_shared_reads_stay_on_the_lines_of_each_target() {
 		}
 		assert assert_reads_match(makefile.str(), policy) > 0
 	}
+	// A shared value reaches a flag through names that only the target's values write,
+	// beside the global values it replaces, adds to or leaves alone.
+	for global in ['', 'OPT = $(G)\n', 'G = -prod\nOPT += $(G)\n'] {
+		for op in ['=', '+=', '?='] {
+			// vlint:allow(mem-loop-alloc): released with the scratch arena
+			mut chain := global + 'F = $(OPT) -d f\nVFLAGS += $(F)\n'
+			for i, flag in ['-prod', '-g', '-prod'] {
+				// vlint:allow(mem-loop-concat-alloc): released with the scratch arena
+				chain += chained_target(i, op, flag)
+			}
+			assert assert_reads_match(chain, policy) > 0, chain
+		}
+	}
+}
+
+// chained_target writes a target whose OPT reaches a flag through two more of its values.
+fn chained_target(i int, op string, flag string) string {
+	return 't${i}: OPT ${op} $(U)\nt${i}: U = $(W)\nt${i}: W = ${flag}\nt${i}:\n\tv .\n'
 }
 
 // Variables defined in file order are followed from the used one back, each once.

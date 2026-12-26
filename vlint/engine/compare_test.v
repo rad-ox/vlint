@@ -1555,7 +1555,8 @@ fn test_compare_reach_graph_grows_with_the_file() {
 }
 
 // Every target assigns the name that all aliases of the shared flags read, or one of the
-// names of a quoted list: what targets read alike is read once.
+// names of a quoted list: what targets read alike is read once. A name that only another
+// target's value, or a replaced global one, refers to does not tell them apart.
 fn test_compare_shared_scoped_reads_are_classified_within_two_seconds() {
 	mut scratch := arena.new()
 	defer { scratch.free() }
@@ -1564,7 +1565,7 @@ fn test_compare_shared_scoped_reads_are_classified_within_two_seconds() {
 	recipes := 300
 	policy := cmp_policy('build-fast-math-fp-conflict=warn', 'build-prod-assert-hazard=warn',
 		'build-prod-lto-perf=warn')
-	for shape in ['aliases', 'quoted-list'] {
+	for shape in ['aliases', 'mixed', 'replaced', 'quoted-list'] {
 		// vlint:allow(mem-builder-buf-leak): released with the scratch arena
 		mut shared := strings.new_builder(recipes * 48)
 		// vlint:allow(mem-builder-buf-leak): released with the scratch arena
@@ -1572,12 +1573,17 @@ fn test_compare_shared_scoped_reads_are_classified_within_two_seconds() {
 		if shape == 'quoted-list' {
 			shared.write_string('CFLAGS = "')
 		}
+		if shape == 'replaced' {
+			shared.writeln('OPT = $(U)')
+		}
 		for i in 0 .. recipes {
-			if shape == 'aliases' {
+			if shape != 'quoted-list' {
 				// vlint:allow(mem-loop-alloc): released with the scratch arena
 				shared.writeln('F${i} = $(OPT) -d feature${i}\nVFLAGS += $(F${i})')
 				// vlint:allow(mem-loop-alloc): released with the scratch arena
-				targets.writeln('r${i}: OPT = -prod\nr${i}:\n\tv -o r${i} .')
+				other := if shape == 'aliases' { '' } else { 'r${i}: U = -d u${i}\n' }
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				targets.writeln('r${i}: OPT = -prod\n${other}r${i}:\n\tv -o r${i} .')
 			} else {
 				// vlint:allow(mem-loop-alloc): released with the scratch arena
 				shared.write_string('$(F${i}) ')
@@ -1587,6 +1593,9 @@ fn test_compare_shared_scoped_reads_are_classified_within_two_seconds() {
 		}
 		if shape == 'quoted-list' {
 			shared.writeln('"')
+		}
+		if shape == 'mixed' {
+			targets.writeln('special: OPT = $(U)\nspecial:\n\tv .')
 		}
 		// vlint:allow(mem-builder-str-leak): released with the scratch arena
 		head := shared.str() + targets.str()
@@ -1606,13 +1615,19 @@ fn test_compare_shared_scoped_reads_are_classified_within_two_seconds() {
 		limit := if sanitized { cmp_time_limit } else { 2 * time.second }
 		assert elapsed < limit, '${shape}: ${elapsed}'
 		// Each flag line, of one target, groups what it changed.
-		groups := if shape == 'aliases' { 2 * recipes } else { recipes }
+		groups := if shape == 'quoted-list' { recipes } else { 2 * recipes }
 		assert cmp_counts(rep) == [groups, 0, 0, 0, 0, 0], shape
 		assert rep.findings.len == groups, shape
 		for i, f in rep.findings {
-			recipe := if shape == 'aliases' { i / 2 } else { i }
-			first := if shape == 'aliases' { 2 * recipes + 1 } else { 2 }
-			assert f.line == first + 3 * recipe, '${shape}: ${f.line}'
+			recipe := if shape == 'quoted-list' { i } else { i / 2 }
+			// The line of the first target's flag and the lines of each target.
+			first, stride := match shape {
+				'aliases' { 2 * recipes + 1, 3 }
+				'mixed' { 2 * recipes + 1, 4 }
+				'replaced' { 2 * recipes + 2, 4 }
+				else { 2, 3 }
+			}
+			assert f.line == first + stride * recipe, '${shape}: ${f.line}'
 			assert f.grouped && f.status == .added && f.cause_build && !f.cause_code
 		}
 	}
