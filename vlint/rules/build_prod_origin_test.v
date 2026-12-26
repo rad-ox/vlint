@@ -1109,6 +1109,48 @@ fn test_origins_of_shared_reads_stay_on_the_lines_of_each_target() {
 	}
 }
 
+// Values that read alike write their flags elsewhere. One that differs only in where
+// a line ends, or in how it goes on with the open quoted word of a global value, keeps
+// its own.
+fn test_origins_of_values_that_read_alike_stay_on_their_lines() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	policy := oracle_policy()
+	mut alike := 'F = $(OPT) -d f\nVFLAGS += $(F)\n'
+	for i, value in ['-d a -prod -prod', '-d bbbb -prod \\\n -prod', '-d cc   -prod -prod'] {
+		// vlint:allow(mem-loop-concat-alloc): released with the scratch arena
+		alike += valued_target(i, 'OPT =', value)
+	}
+	assert assert_reads_match(alike, policy) > 0
+	// Each part of the open word: an option value or not, a flag, a reference.
+	openings := ['-cflags "', '-o "', '-prod "', '-cflags "-fno-lto ', '-cflags "\$(', '-cflags "\$(F)']!
+	endings := ['-Da" -prod', '-Dbb" -prod', '-flto" -prod -prod', 'x.o" \\\n -prod', ') -prod" -g',
+		')" -prod', '-prod', '"']!
+	for opening in openings {
+		for quote in ['"', "'"]! {
+			// vlint:allow(mem-loop-alloc): released with the scratch arena
+			mut split := split_quote_head(opening.replace('"', quote))
+			for i, ending in endings {
+				// vlint:allow(mem-loop-alloc, mem-loop-concat-alloc): released with the scratch arena
+				split += valued_target(i, 'VFLAGS +=', ending.replace('"', quote))
+			}
+			assert assert_reads_match(split, policy) > 0, split
+		}
+	}
+}
+
+// split_quote_head writes a global VFLAGS that ends inside a quoted word.
+fn split_quote_head(opening string) string {
+	return 'F = -prod\nVFLAGS += $(F) ${opening}\n'
+}
+
+// valued_target writes a target that assigns a value, and two recipes of it.
+fn valued_target(i int, assignment string, value string) string {
+	return 't${i}: ${assignment} ${value}\nt${i}:\n\tv .\n\tv -cflags x .\n'
+}
+
 // chained_target writes a target whose OPT reaches a flag through two more of its values.
 fn chained_target(i int, op string, flag string) string {
 	return 't${i}: OPT ${op} $(U)\nt${i}: U = $(W)\nt${i}: W = ${flag}\nt${i}:\n\tv .\n'

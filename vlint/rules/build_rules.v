@@ -929,6 +929,15 @@ mut:
 	name  int = -1 // Of a target value: targets with the same value share it.
 	open  bool // A quoted word runs past the end.
 	after bool // A target value that follows the global value of its variable.
+	// An open quoted word of a global value takes in the start of a target value that
+	// follows it. Each side keeps what that word does when it is an option value.
+	quote     int         // Where the open word of a global value starts.
+	tail      BuildEffect // Of the open word, or of that word and its continuation.
+	close_ref u8          // Closes the open word as a reference, or 0.
+	continued bool        // Its text starts inside the open word of the global value.
+	skipped   bool        // The whole word is a reference, to no variable.
+	prods     []int       // Where -prod stands as a V argument, ascending.
+	same      int         // The first value that a read cannot tell from this one.
 }
 
 // BuildTarget is what the recipes of one target see of the variables it assigns.
@@ -936,7 +945,7 @@ struct BuildTarget {
 mut:
 	local  map[int]int      // Value per variable.
 	parts  map[int][]string // Its own views of the file, joined in that value.
-	values int              // The values again, as a map in sets.
+	values int              // The values again, as a map in sets: the first that reads alike.
 	refers int              // The part of that map whose values name other variables.
 	// The names whose global value this target replaces rather than adds to.
 	replaced int
@@ -953,6 +962,7 @@ mut:
 	contexts map[string]int               // Number of every target.
 	targets  []BuildTarget                // The first one assigns nothing.
 	interned map[string]int               // Target values by name and content.
+	shapes   map[string]int               // Target values by what reading them does.
 	nodes    int
 	bit      []int       // Bit of a name that some target assigns, or -1.
 	sets     BuildSets   // Sets of those bits.
@@ -1062,22 +1072,44 @@ fn (mut index BuildIndex) add_value(parts []string, after bool, name int) int {
 		name:   name
 	}
 	text := value.text
-	value.args.cuts << 0
+	// What reading a target value does, word by word.
+	mut shape := strings.new_builder(if name >= 0 { text.len * 2 + 64 } else { 0 })
+	defer { unsafe { shape.free() } }
+	if name >= 0 && after && index.values[index.defaults[name]].open {
+		at = index.continue_word(mut value, index.values[index.defaults[name]])
+	} else {
+		at = 0
+	}
+	value.args.cuts << at
 	value.words.cuts << 0
-	at = 0
 	for at < text.len {
 		if text[at] in [` `, `\t`, `\n`, `\r`, `\\`] {
 			at++
 			continue
 		}
 		word_start, end, next := build_token(text, at, text.len)
-		if text[at] in [`'`, `"`] && end == text.len {
-			value.open = true
+		quoted := text[at] in [`'`, `"`]
+		if name < 0 && quoted && end == text.len {
+			value.open_word(at)
 		}
-		if id := index.reference(unsafe { text.substr_unsafe(word_start, end) }) {
-			value.args.name_unit(at, if next < text.len { next } else { text.len }, id)
+		word := unsafe { text.substr_unsafe(word_start, end) }
+		reference := index.reference(word) or { -1 }
+		if reference >= 0 {
+			value.args.name_unit(at, if next < text.len { next } else { text.len }, reference)
+		}
+		mut new_line := false
+		if word == '-prod' {
+			new_line = value.prods.len == 0 || value.on_new_line(value.prods.last(), word_start)
+			value.prods << word_start
+		}
+		if name >= 0 {
+			write_argument_shape(mut shape, word, reference, quoted, new_line)
 		}
 		at = next
+	}
+	// The open word is the last unit, so that a value continuing it reads the others.
+	if value.open && value.args.cuts.last() < value.quote {
+		value.args.cuts << value.quote
 	}
 	at = 0
 	for at < text.len {
@@ -1089,15 +1121,92 @@ fn (mut index BuildIndex) add_value(parts []string, after bool, name int) int {
 		for stop < text.len && !build_word_break(text[stop]) {
 			stop++
 		}
-		if id := index.reference(unsafe { text.substr_unsafe(at, stop) }) {
+		word := unsafe { text.substr_unsafe(at, stop) }
+		mut switches := BuildEffect{}
+		if id := index.reference(word) {
 			value.words.name_unit(at, stop, id)
+			if name >= 0 {
+				shape.write_u8(`f`)
+				shape.write_decimal(id)
+				shape.write_u8(` `)
+			}
+		} else if name >= 0 && switches.add_fast_switch(word) {
+			shape.write_u8(`f`)
+			shape.write_string(word)
+			shape.write_u8(` `)
 		}
 		at = stop
 	}
 	index.nodes = value.args.finish(text.len, index.nodes)
 	index.nodes = value.words.finish(text.len, index.nodes)
+	value.same = index.values.len
+	if name >= 0 {
+		shape.write_string('${name} ${after} ${text == ''} ${value.continued} ')
+		shape.write_string('${value.skipped} ${value.tail.lto} ${value.tail.object_input}')
+		key := shape.str()
+		if known := index.shapes[key] {
+			value.same = known
+		} else {
+			index.shapes[key] = value.same
+		}
+	}
 	index.values << value
 	return index.values.len - 1
+}
+
+// open_word records the quoted word at a byte, which runs past the end of the value.
+fn (mut value BuildValue) open_word(at int) {
+	value.open = true
+	value.quote = at
+	tail := unsafe { value.text.substr_unsafe(at + 1, value.text.len) }
+	value.tail.add_cflag_words(tail)
+	if tail.starts_with('$(') && tail.index_u8(`)`) < 0 {
+		value.close_ref = `)`
+	} else if tail.starts_with('\${') && tail.index_u8(`}`) < 0 {
+		value.close_ref = `}`
+	}
+}
+
+// continue_word records what a target value adds to the open word of the global value
+// it follows, and returns where its own words start.
+fn (index &BuildIndex) continue_word(mut value BuildValue, shared BuildValue) int {
+	close := value.text.index_u8(shared.text[shared.quote])
+	len := if close < 0 { value.text.len } else { close }
+	head := unsafe { value.text.substr_unsafe(0, len) }
+	value.continued = true
+	value.tail = shared.tail
+	value.tail.add_cflag_words(head)
+	value.skipped = shared.close_ref != 0 && head.len > 0
+		&& head.index_u8(shared.close_ref) == head.len - 1
+	return if close < 0 { len } else { close + 1 }
+}
+
+// on_new_line reports whether a byte of a value stands on a later line than another.
+fn (value BuildValue) on_new_line(from int, to int) bool {
+	return part_at(value.starts, from) != part_at(value.starts, to)
+		|| unsafe { value.text.substr_unsafe(from, to) }.index_u8(`\n`) >= 0
+}
+
+// write_argument_shape writes what read_v_words can tell about a word: the variable it
+// names, the option it is, and what it does as the value of one.
+fn write_argument_shape(mut shape strings.Builder, word string, reference int, quoted bool, new_line bool) {
+	if reference >= 0 {
+		shape.write_u8(if quoted { `q` } else { `v` })
+		shape.write_decimal(reference)
+	} else if word == '-prod' {
+		shape.write_u8(if new_line { `P` } else { `p` })
+	} else if word in ['-cflags', '-ldflags', '-o', '-path', '-no-prod-options', '-parallel-cc',
+		'-shared', 'run', 'test'] {
+		shape.write_string(word)
+	} else {
+		mut effect := BuildEffect{}
+		effect.add_cflag_words(word)
+		close := build_variable_end(word, 0)
+		shape.write_u8(if close >= 0 && close == word.len - 1 { `u` } else { `w` })
+		shape.write_decimal(effect.lto)
+		shape.write_u8(if effect.object_input { `o` } else { `.` })
+	}
+	shape.write_u8(` `)
 }
 
 // build_token reads the word at a byte that is no blank: its start, its end and
@@ -1351,13 +1460,7 @@ fn (mut index BuildIndex) add_target(target string, items []BuildAssignment) {
 			mut first := []string{}
 			if a.op == '+=' {
 				if index.defaults[id] >= 0 {
-					shared := index.values[index.defaults[id]]
-					// An open quoted word takes in what follows: read them as one.
-					if shared.open {
-						first << shared.parts
-					} else {
-						after[id] = true
-					}
+					after[id] = true
 				} else {
 					first << ''
 				}
@@ -1382,10 +1485,12 @@ fn (mut index BuildIndex) add_target(target string, items []BuildAssignment) {
 		value := index.interned[key]
 		out.local[id] = value
 		out.parts[id] = list
-		out.values = index.sets.unite(out.values, index.sets.leaf(index.bit[id], value + 1))
+		// Targets whose values read the same share the reads of what refers to them.
 		written := index.values[value]
+		leaf := index.sets.leaf(index.bit[id], written.same + 1)
+		out.values = index.sets.unite(out.values, leaf)
 		if written.words.ref_names.len > 0 || written.args.ref_names.len > 0 {
-			out.refers = index.sets.unite(out.refers, index.sets.leaf(index.bit[id], value + 1))
+			out.refers = index.sets.unite(out.refers, leaf)
 		}
 		if !after[id] && index.defaults[id] >= 0 {
 			out.replaced = index.sets.unite(out.replaced, index.sets.leaf(index.bit[id], 1))
@@ -1525,6 +1630,21 @@ fn (mut e BuildEffect) add(next BuildEffect) {
 	e.object_input = e.object_input || next.object_input
 }
 
+// add_fast_switch applies a compiler flag that turns fast-math on or off, if it is one.
+fn (mut e BuildEffect) add_fast_switch(word string) bool {
+	match word {
+		'-ffast-math', '-Ofast', '-fast-math' { e.fast = 1 }
+		'-fno-fast-math' { e.fast = -1 }
+		'-ffinite-math-only' { e.finite = 1 }
+		'-fno-finite-math-only' { e.finite = -1 }
+		'/fp:fast' { e.msvc = 1 }
+		'/fp:precise', '/fp:strict' { e.msvc = -1 }
+		else { return false }
+	}
+
+	return true
+}
+
 fn (mut e BuildEffect) add_cflag(word string) {
 	if word == '-fno-lto' {
 		e.lto = -1
@@ -1569,7 +1689,7 @@ mut:
 	recipes    []BuildSpan
 	last       int = -1 // Offset of the line end after the last recipe.
 	// A -prod word in a target value stands elsewhere in the file for every target
-	// sharing a read of it, so reads keep it as a hole: its variable and place.
+	// sharing a read of it, so reads keep it as a hole: its variable and number.
 	nesting   int     // Reads being made.
 	holes     []int   // Hole sets found by them.
 	hole_sets [][]u64 // Sorted; set i + 1.
@@ -1615,7 +1735,13 @@ fn (mut r BuildReader) read_value(id int, at int, depth int) {
 	}
 	if value.after {
 		shared := r.index.values[r.index.defaults[id]]
-		if r.read_units(shared, 0, r.units(shared).cuts.len - 1, 1, depth) {
+		end := r.units(shared).cuts.len - 1
+		if value.continued && r.reading != .fast_math {
+			if r.read_prefix(shared, 0, end, end - 1, 1, depth) {
+				return
+			}
+			r.read_continued_word(value)
+		} else if r.read_units(shared, 0, end, 1, depth) {
 			return
 		}
 	}
@@ -1624,6 +1750,31 @@ fn (mut r BuildReader) read_value(id int, at int, depth int) {
 
 fn (r &BuildReader) units(value BuildValue) BuildUnits {
 	return if r.reading == .fast_math { value.words } else { value.args }
+}
+
+// read_prefix reads the units of a value before end, in the ranges that a read of all
+// of them is cut into.
+fn (mut r BuildReader) read_prefix(value BuildValue, low int, high int, end int, node int, depth int) bool {
+	if high <= end {
+		return r.read_units(value, low, high, node, depth)
+	}
+	if low >= end {
+		return false
+	}
+	middle := (low + high) / 2
+	return r.read_prefix(value, low, middle, end, 2 * node, depth)
+		|| r.read_prefix(value, middle, high, end, 2 * node + 1, depth)
+}
+
+// read_continued_word reads the quoted word that a target value continues. It holds a
+// blank, so it is no option: it can only be the value of one.
+fn (mut r BuildReader) read_continued_word(value BuildValue) {
+	if r.expect && !(value.skipped && r.expansions > 0) {
+		if r.reading == .prod_lto {
+			r.effect.add(value.tail)
+		}
+		r.expect = false
+	}
 }
 
 // read_units reads the units low..high of a value and reports whether `run` or `test`
@@ -1753,7 +1904,9 @@ fn (mut r BuildReader) fill_holes(set int) {
 	}
 	r.replayed[key] = true
 	for hole in r.hole_sets[set - 1] {
-		flag := r.target_offset(int(hole >> 32), int(hole & 0xffffffff))
+		name := int(hole >> 32)
+		local := r.index.values[r.index.targets[r.context].local[name]]
+		flag := r.target_offset(name, local.prods[int(hole & 0xffffffff)])
 		if flag >= 0 {
 			r.flags[flag] = true
 		}
@@ -1780,23 +1933,15 @@ fn (mut r BuildReader) read_fast_words(text string, from int, to int, depth int)
 			end++
 		}
 		word := unsafe { text.substr_unsafe(start, end) }
-		match word {
-			'-ffast-math', '-Ofast', '-fast-math' { r.effect.fast = 1 }
-			'-fno-fast-math' { r.effect.fast = -1 }
-			'-ffinite-math-only' { r.effect.finite = 1 }
-			'-fno-finite-math-only' { r.effect.finite = -1 }
-			'/fp:fast' { r.effect.msvc = 1 }
-			'/fp:precise', '/fp:strict' { r.effect.msvc = -1 }
-			else {
-				close := build_variable_end(word, 0)
-				if close >= 0 && close == word.len - 1 && r.expansions > 0 {
-					name := unsafe { word.substr_unsafe(2, close) }
-					if id := r.index.ids[name] {
-						at := r.value_of(id)
-						if at >= 0 && (r.index.values[at].after || r.index.values[at].text != '') {
-							r.expansions--
-							r.read_value(id, at, depth + 1)
-						}
+		if !r.effect.add_fast_switch(word) {
+			close := build_variable_end(word, 0)
+			if close >= 0 && close == word.len - 1 && r.expansions > 0 {
+				name := unsafe { word.substr_unsafe(2, close) }
+				if id := r.index.ids[name] {
+					at := r.value_of(id)
+					if at >= 0 && (r.index.values[at].after || r.index.values[at].text != '') {
+						r.expansions--
+						r.read_value(id, at, depth + 1)
 					}
 				}
 			}
@@ -1867,7 +2012,8 @@ fn (mut r BuildReader) read_v_words(value BuildValue, from int, to int, depth in
 				}
 				if value.name >= 0 && word_start >= held {
 					mut one := []u64{cap: 1}
-					one << u64(value.name) << 32 | u64(word_start)
+					// By number: targets sharing this read write it elsewhere.
+					one << u64(value.name) << 32 | u64(part_at(value.prods, word_start) - 1)
 					r.holes << r.hole_set(one)
 					held = word_start
 					part_end := value_part_end(value, word_start)

@@ -357,6 +357,38 @@ fn cmp_report(name string, fixture CmpFixture, opts RunOptions) RunReport {
 	return cmp_run(root, opts)
 }
 
+// cmp_flat_report is cmp_report for trees of top-level files, made and removed as in
+// compare_lifetime_test.v: V 0.5.3 os.mkdir_all, os.rmdir_all, os.stat and os.getwd
+// leak under -gc none. The caller holds an arena.
+fn cmp_flat_report(name string, fixture CmpFixture) RunReport {
+	root := '.build/vlint-compare-${name}-${os.getpid()}'
+	base := root + '/base'
+	head := root + '/head'
+	assert unsafe { C.mkdir(&char(root.str), 0o755) } == 0
+	assert unsafe { C.mkdir(&char(base.str), 0o755) } == 0
+	assert unsafe { C.mkdir(&char(head.str), 0o755) } == 0
+	mut written := []string{cap: fixture.base.len + fixture.head.len}
+	defer {
+		for path in written {
+			os.rm(path) or {}
+		}
+		unsafe {
+			C.rmdir(&char(base.str))
+			C.rmdir(&char(head.str))
+			C.rmdir(&char(root.str))
+		}
+	}
+	for file, content in fixture.base {
+		written << base + '/' + file
+		os.write_file(written.last(), content) or { panic(err) }
+	}
+	for file, content in fixture.head {
+		written << head + '/' + file
+		os.write_file(written.last(), content) or { panic(err) }
+	}
+	return run_compare(base, head, '', RunOptions{})
+}
+
 fn cmp_counts(rep RunReport) []int {
 	c := rep.compare
 	return [c.added, c.policy, c.uncertain, c.existing, c.resolved, c.hidden]
@@ -1565,7 +1597,7 @@ fn test_compare_shared_scoped_reads_are_classified_within_two_seconds() {
 	recipes := 300
 	policy := cmp_policy('build-fast-math-fp-conflict=warn', 'build-prod-assert-hazard=warn',
 		'build-prod-lto-perf=warn')
-	for shape in ['aliases', 'mixed', 'replaced', 'quoted-list'] {
+	for shape in ['aliases', 'mixed', 'replaced', 'quoted-list', 'split-quote'] {
 		// vlint:allow(mem-builder-buf-leak): released with the scratch arena
 		mut shared := strings.new_builder(recipes * 48)
 		// vlint:allow(mem-builder-buf-leak): released with the scratch arena
@@ -1577,13 +1609,18 @@ fn test_compare_shared_scoped_reads_are_classified_within_two_seconds() {
 			shared.writeln('OPT = $(U)')
 		}
 		for i in 0 .. recipes {
-			if shape != 'quoted-list' {
+			if shape == 'split-quote' {
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				shared.writeln('F${i} = -d feature${i}\nVFLAGS += $(F${i})')
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				targets.writeln('r${i}: VFLAGS += -Dr${i}" -prod\nr${i}:\n\tv -o r${i} .')
+			} else if shape != 'quoted-list' {
 				// vlint:allow(mem-loop-alloc): released with the scratch arena
 				shared.writeln('F${i} = $(OPT) -d feature${i}\nVFLAGS += $(F${i})')
 				// vlint:allow(mem-loop-alloc): released with the scratch arena
 				other := if shape == 'aliases' { '' } else { 'r${i}: U = -d u${i}\n' }
 				// vlint:allow(mem-loop-alloc): released with the scratch arena
-				targets.writeln('r${i}: OPT = -prod\n${other}r${i}:\n\tv -o r${i} .')
+				targets.writeln('r${i}: OPT = -prod -d u${i}\n${other}r${i}:\n\tv -o r${i} .')
 			} else {
 				// vlint:allow(mem-loop-alloc): released with the scratch arena
 				shared.write_string('$(F${i}) ')
@@ -1593,6 +1630,8 @@ fn test_compare_shared_scoped_reads_are_classified_within_two_seconds() {
 		}
 		if shape == 'quoted-list' {
 			shared.writeln('"')
+		} else if shape == 'split-quote' {
+			shared.writeln('VFLAGS += -cflags "')
 		}
 		if shape == 'mixed' {
 			targets.writeln('special: OPT = $(U)\nspecial:\n\tv .')
@@ -1609,7 +1648,7 @@ fn test_compare_shared_scoped_reads_are_classified_within_two_seconds() {
 			'vlint.toml': policy
 		})
 		watch := time.new_stopwatch()
-		rep := cmp_report('shared-reads', fixture, RunOptions{})
+		rep := cmp_flat_report('shared-reads', fixture)
 		elapsed := watch.elapsed()
 		sanitized := os.getenv('ASAN_OPTIONS') != '' || os.getenv('TSAN_OPTIONS') != ''
 		limit := if sanitized { cmp_time_limit } else { 2 * time.second }
@@ -1625,6 +1664,7 @@ fn test_compare_shared_scoped_reads_are_classified_within_two_seconds() {
 				'aliases' { 2 * recipes + 1, 3 }
 				'mixed' { 2 * recipes + 1, 4 }
 				'replaced' { 2 * recipes + 2, 4 }
+				'split-quote' { 2 * recipes + 2, 3 }
 				else { 2, 3 }
 			}
 			assert f.line == first + stride * recipe, '${shape}: ${f.line}'
