@@ -11,6 +11,7 @@ import time
 import v.pref
 import x.json2
 import vlint.config
+import vlint.rules as origin_rules
 
 const cmp_loop_source = 'module demo\nfn work(xs []string) int {\n\tmut n := 0\n\tfor s in xs {\n\t\tn += s.split(",").len\n\t}\n\treturn n\n}\n'
 
@@ -1263,4 +1264,129 @@ fn test_compare_variable_heavy_build_change_is_classified_within_two_seconds() {
 	for rule in ['build-prod-assert-hazard', 'build-prod-lto-perf'] {
 		assert rules_seen[rule] == recipes
 	}
+}
+
+// cmp_origin_makefile generates build lines of the constructs that the origin pass reads.
+fn cmp_origin_makefile(mut state []u32, lines int) string {
+	names := ['A', 'B', 'V', 'VFLAGS', 'CFLAGS', 'MODE_FLAGS']
+	ops := ['=', ':=', '::=', '+=', '+=', '+=', '?=']
+	words := ['-prod', '-prod', '-prod', '-g', '-cflags', '-ldflags', '-o', '-path', 'run', 'test',
+		'$(A)', '\${B}', '$(A)', '$(B)', '$(VFLAGS)', '$(CFLAGS)', '"-prod"', "'$(A)'", '"$(B) -prod"',
+		'"', "'", '\\', '#', ';', '&&', '|', '>&', 'x-prod', '-prod-x', '.', '$(', ')', 'v', '\r']
+	starts := ['v', 'v', 'v', './v', '/usr/bin/v', '$(V)', '\${V}', '@v', '-v', '+v', 'env v',
+		'ccache v', 'FOO=1 v', "FOO='a b' v", 'FOO="a \\" b" v', 'echo v', 'cc', 'v vet', 'v fmt',
+		'v run', 'cd x && v', 'true; v', '# v']
+	mut out := strings.new_builder(lines * 32)
+	defer { unsafe { out.free() } }
+	for _ in 0 .. lines {
+		kind := cmp_next(mut state, 10)
+		if kind < 4 {
+			prefix := ['', '', '', 't1: ', 't2: ', 't1:', 'export ', 'override ', ' ', '\t'][cmp_next(mut state, 10)]
+			out.write_string(prefix)
+			out.write_string(names[cmp_next(mut state, names.len)])
+			out.write_string([' ', ''][cmp_next(mut state, 2)])
+			out.write_string(ops[cmp_next(mut state, ops.len)])
+		} else if kind < 8 {
+			out.write_string(['\t', '\t', '\t@', '', 't1: dep; ', '  '][cmp_next(mut state, 6)])
+			out.write_string(starts[cmp_next(mut state, starts.len)])
+		} else if kind == 8 {
+			out.write_string(['t1:', 't2:', 't3: dep', 't1 : ', '', '#', '\r'][cmp_next(mut state, 7)])
+		}
+		for _ in 0 .. cmp_next(mut state, 5) {
+			out.write_string([' ', ' ', ' ', '\t', ''][cmp_next(mut state, 5)])
+			out.write_string(words[cmp_next(mut state, words.len)])
+		}
+		out.write_string(['\n', '\n', '\n', '\n', ' \\\n', '\r\n'][cmp_next(mut state, 6)])
+	}
+	return out.str()
+}
+
+fn cmp_next(mut state []u32, limit int) int {
+	state[0] = state[0] * 1664525 + 1013904223
+	return int((state[0] >> 8) % u32(limit))
+}
+
+// The comparison places -prod through its own indexed pass: it must name the lines and
+// recipe words that rules names.
+fn test_compare_prod_origins_match_the_rules() {
+	mut state := [u32(1)]
+	defer { unsafe { state.free() } }
+	mut found := 0
+	for round in 0 .. 3000 {
+		mut scratch := arena.new()
+		scratch.push()
+		content := cmp_origin_makefile(mut state, 4 + round % 24)
+		mut newlines := []int{cap: content.len}
+		for i, c in content {
+			if c == `\n` {
+				newlines << i
+			}
+		}
+		origins := prod_origins(content)
+		mut flags := map[int]bool{}
+		for offset, _ in origins.flags {
+			flags[line_of_offset(newlines, offset)] = true
+		}
+		mut got := flags.keys()
+		got.sort()
+		mut recipes := []string{cap: origins.recipes.len}
+		for word in origins.recipes {
+			line := line_of_offset(newlines, word.offset)
+			col := word.offset - if line > 1 { newlines[line - 2] } else { -1 }
+			// vlint:allow(mem-loop-alloc): released with the scratch arena
+			recipes << '${line}:${col}:${col + word.len}:${prod_variable_message}'
+		}
+		named := origin_rules.analyze_build_prod({
+			'Makefile': content
+		}).origins
+		mut want := []int{cap: named.len}
+		mut want_recipes := []string{cap: named.len}
+		for loc in named {
+			if loc.role == prod_flag_role {
+				want << loc.line
+			} else {
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				want_recipes << '${loc.line}:${loc.col}:${loc.end_col}:${loc.message}'
+			}
+		}
+		assert got == want, content
+		assert recipes == want_recipes, content
+		found += recipes.len
+		scratch.pop()
+		scratch.free()
+	}
+	assert found > 3000 / 10
+}
+
+// A shared variable is walked only along what leads to a flag line, however many
+// variables it names, and target additions stay outside that shared walk.
+fn test_compare_variable_index_leaves_out_variables_without_flags() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	mut makefile := strings.new_builder(2048)
+	for i in 0 .. 20 {
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		makefile.writeln('OPT${i} = -DOPT${i}\nCFLAGS += $(OPT${i})')
+	}
+	makefile.writeln('CFLAGS += -ffast-math')
+	for i in 0 .. 20 {
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		makefile.writeln('r${i}: CFLAGS += -Ofast\nr${i}:\n\tv -cflags "$(CFLAGS)" -o app .')
+	}
+	file := index_build_file(makefile.str())
+	words := flag_words(file.code, flag_tokens(fast_math_rule))
+	mut own := map[int][]int{}
+	for i, loc in flag_lines('Makefile', words) {
+		own[file.line_of[loc.line - 1]] << i
+	}
+	mut index := file.variable_index(own)
+	reach := file.reach(own, mut index)
+	assert index.walks.len == 1
+	assert index.walks[0].names.len == 1
+	// The shared line and, per target, its own one.
+	assert reach.sets.all(it.len == 1)
+	batch_of := batch_flags(reach, words.len)
+	assert batch_of[0] >= 0 && batch_of[1..].all(it >= 0 && it != batch_of[0])
 }
