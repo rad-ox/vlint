@@ -1,5 +1,6 @@
 module rules
 
+import arena
 import strings
 import v.flat
 import v.token
@@ -667,13 +668,13 @@ pub fn check_build_file(file_path string, content string, pol config.Policy) []c
 	flags := if sev_prod_fp != .off { global_ffp_variables(content) } else { map[string]bool{} }
 	defer { unsafe { flags.free() } }
 	global_ffp_contract_off := flags['CFLAGS'] || flags['VFLAGS']
-	mut vars := if sev_fast_math != .off || sev_prod_lto != .off {
-		build_flag_variables(content)
-	} else {
-		BuildFlagVariables{}
+	// What the v and C compiler lines enable, per first line of a command.
+	mut verdicts := []u8{}
+	defer { unsafe { verdicts.free() } }
+	if sev_fast_math != .off || sev_prod_lto != .off {
+		verdicts = []u8{len: content.count('\n') + 1}
+		read_build_verdicts(content, sev_fast_math != .off, sev_prod_lto != .off, mut verdicts)
 	}
-	defer { vars.free() }
-	mut target := ''
 	mut out := []config.Finding{cap: (content.count('\n') + 1) * 4}
 	mut line_nr := 1
 	mut pos := 0
@@ -722,35 +723,28 @@ pub fn check_build_file(file_path string, content string, pol config.Policy) []c
 						raw_line)
 				}
 			}
-			if (sev_fast_math != .off || sev_prod_lto != .off) && command.len > 0 && command[0] != `#` {
-				if raw_line.len > 0 && raw_line[0] != `\t` && vars.scoped.len > 0 {
-					target = build_recipe_target(command) or { target }
+			verdict := if verdicts.len > 0 { verdicts[line_nr - 1] } else { u8(0) }
+			if verdict & fast_math_verdict != 0 {
+				out << config.Finding{
+					file:        file_path
+					line:        line_nr
+					col:         1
+					rule_id:     'build-fast-math-fp-conflict'
+					severity:    sev_fast_math
+					message:     'fast-math build flag (-ffast-math / -Ofast / /fp:fast) breaks IEEE-754 NaN/Inf guards (e.g. math.is_nan/is_inf); remove or isolate to a dedicated benchmark recipe'
+					fingerprint: config.make_fingerprint(file_path, 'build-fast-math-fp-conflict',
+						raw_line)
 				}
-				mut local := scoped_build_flags(target, vars)
-				defer { free_build_flag_values(mut local) }
-				if sev_fast_math != .off && recipe_enables_fast_math(command, vars.global, local) {
-					out << config.Finding{
-						file:        file_path
-						line:        line_nr
-						col:         1
-						rule_id:     'build-fast-math-fp-conflict'
-						severity:    sev_fast_math
-						message:     'fast-math build flag (-ffast-math / -Ofast / /fp:fast) breaks IEEE-754 NaN/Inf guards (e.g. math.is_nan/is_inf); remove or isolate to a dedicated benchmark recipe'
-						fingerprint: config.make_fingerprint(file_path, 'build-fast-math-fp-conflict',
-							raw_line)
-					}
-				}
-				if sev_prod_lto != .off && recipe_enables_prod_lto(command, vars.global, local) {
-					out << config.Finding{
-						file:        file_path
-						line:        line_nr
-						col:         1
-						rule_id:     'build-prod-lto-perf'
-						severity:    sev_prod_lto
-						message:     'v -prod enables LTO on monolithic C output; pass -cflags -fno-lto unless cross-TU LTO is intentional'
-						fingerprint: config.make_fingerprint(file_path, 'build-prod-lto-perf',
-							raw_line)
-					}
+			}
+			if verdict & prod_lto_verdict != 0 {
+				out << config.Finding{
+					file:        file_path
+					line:        line_nr
+					col:         1
+					rule_id:     'build-prod-lto-perf'
+					severity:    sev_prod_lto
+					message:     'v -prod enables LTO on monolithic C output; pass -cflags -fno-lto unless cross-TU LTO is intentional'
+					fingerprint: config.make_fingerprint(file_path, 'build-prod-lto-perf', raw_line)
 				}
 			}
 		}
@@ -881,96 +875,655 @@ fn build_recipe_target(line string) ?string {
 	return head.name
 }
 
+// BuildFlagValue is the value type of the reference reader in build_source_rules.v.
 struct BuildFlagValue {
 	text  string
 	owned bool
 }
 
-struct ScopedBuildAssignment {
-	target     string
-	assignment BuildAssignment
-}
+// The readers below expand variables as a v command would see them. A value is cut
+// into units that read the same on their own, and each read of a range of units is
+// kept, so that a value shared by many commands and targets is not read again for
+// each. Everything they allocate is released with the arena of the caller.
 
-struct BuildFlagVariables {
+const fast_math_verdict = u8(1)
+const prod_lto_verdict = u8(2)
+
+// BuildValue is the value of a variable: what its assignments contribute.
+struct BuildValue {
+	text   string
+	parts  []string // Views of the file, joined by one blank in text.
+	starts []int    // Where each part stands in text.
 mut:
-	global map[string]BuildFlagValue
-	scoped []ScopedBuildAssignment
+	cuts      []int // Unit boundaries, from 0 to the length of text.
+	ref_units []int // Units that name an assigned variable, ascending.
+	ref_names []int // The variable named there.
+	node      int   // First cache node of the units.
+	open      bool  // A quoted word runs past the end.
+	after     bool  // A target value that follows the global value of its variable.
 }
 
-fn free_build_flag_values(mut vars map[string]BuildFlagValue) {
-	unsafe {
-		for _, val in vars {
-			if val.owned {
-				val.text.free()
-			}
-		}
-		vars.free()
-	}
+// BuildTarget is what the recipes of one target see of the variables it assigns.
+struct BuildTarget {
+mut:
+	local map[int]int // Value per variable.
+	mask  []u64       // Bits of those variables.
 }
 
-fn (mut vars BuildFlagVariables) free() {
-	free_build_flag_values(mut vars.global)
-	unsafe { vars.scoped.free() }
+// BuildIndex holds the assignments of one build file.
+struct BuildIndex {
+	content string
+mut:
+	ids      map[string]int // Every assigned name.
+	defaults []int          // Value of the global assignments of a name, or -1.
+	values   []BuildValue
+	scoped   map[string][]BuildAssignment // Per target.
+	contexts map[string]int               // Targets built so far.
+	targets  []BuildTarget                // The first one assigns nothing.
+	nodes    int
+	bit      []int         // Bit of a name that some target assigns, or -1.
+	words    int           // Words of one bit set.
+	reached  []u64         // Per name, the bits its global value leads to.
+	masks    map[int][]u64 // The same per cache node.
 }
 
-fn record_build_flag(a BuildAssignment, mut values map[string]BuildFlagValue) {
-	old := values[a.name] or {
-		values[a.name] = BuildFlagValue{a.value, false}
+fn apply_value_part(a BuildAssignment, mut parts []string) {
+	if parts.len > 0 && a.op == '?=' {
 		return
 	}
-	if a.op == '?=' {
-		return
+	if a.op != '+=' {
+		parts.clear()
 	}
-	values[a.name] = if a.op == '+=' {
-		BuildFlagValue{old.text + ' ' + a.value, true}
-	} else {
-		BuildFlagValue{a.value, false}
-	}
-	if old.owned {
-		unsafe { old.text.free() }
-	}
+	parts << a.value
 }
 
-fn build_flag_variables(content string) BuildFlagVariables {
-	mut vars := BuildFlagVariables{}
+fn new_build_index(content string) &BuildIndex {
+	mut assigned := map[string][]string{}
+	mut index := &BuildIndex{
+		content: content
+	}
 	mut pos := 0
 	for pos < content.len {
 		end := build_command_end(content, pos)
 		if content[pos] != `\t` {
 			line := trim_ascii_spaces(unsafe { content.substr_unsafe(pos, end) })
 			if a := build_assignment(line) {
-				record_build_flag(a, mut vars.global)
+				if a.name !in assigned {
+					assigned[a.name] = []string{}
+				}
+				apply_value_part(a, mut assigned[a.name])
 			} else if head := build_target_head(line) {
 				if a := build_assignment(head.body) {
-					if vars.scoped.cap == 0 {
-						vars.scoped = []ScopedBuildAssignment{cap: 8}
-						unsafe { vars.scoped.flags.set(.noslices) }
-					}
-					vars.scoped << ScopedBuildAssignment{head.name, a}
+					index.scoped[head.name] << a
 				}
 			}
 		}
 		pos = end + 1
 	}
-	return vars
+	for name, _ in assigned {
+		index.ids[name] = index.ids.len
+	}
+	for _, items in index.scoped {
+		for a in items {
+			if a.name !in index.ids {
+				index.ids[a.name] = index.ids.len
+			}
+		}
+	}
+	index.defaults = []int{len: index.ids.len, init: -1}
+	for name, parts in assigned {
+		id := index.ids[name]
+		value := index.add_value(parts, false)
+		index.defaults[id] = value
+	}
+	index.targets << BuildTarget{}
+	index.index_target_names()
+	return index
 }
 
-struct FastMathFlags {
-mut:
-	fast            bool
-	finite          bool
-	msvc            bool
-	expansions_left int = 512
+// add_value cuts a value into units: each word that names an assigned variable is a
+// unit of its own, so that only those are read again for a target that differs.
+fn (mut index BuildIndex) add_value(parts []string, after bool) int {
+	mut starts := []int{cap: parts.len}
+	mut at := 0
+	for part in parts {
+		starts << at
+		at += part.len + 1
+	}
+	mut value := BuildValue{
+		text:   parts.join(' ')
+		parts:  parts
+		starts: starts
+		after:  after
+		node:   index.nodes
+	}
+	text := value.text
+	value.cuts << 0
+	at = 0
+	for at < text.len {
+		if text[at] in [` `, `\t`, `\n`, `\r`, `\\`] {
+			at++
+			continue
+		}
+		_, end, next := build_token(text, at, text.len)
+		if text[at] in [`'`, `"`] && end == text.len {
+			value.open = true
+		}
+		// The fast-math reader splits at quotes too, so it sees every name that the others do.
+		mut start := at
+		unit := if value.cuts.last() < at { value.cuts.len } else { value.cuts.len - 1 }
+		mut named := false
+		for start < end + 1 && start < text.len {
+			if build_word_break(text[start]) {
+				start++
+				continue
+			}
+			mut stop := start
+			for stop < text.len && !build_word_break(text[stop]) {
+				stop++
+			}
+			close := build_variable_end(unsafe { text.substr_unsafe(start, stop) }, 0)
+			if close >= 0 && close == stop - start - 1 {
+				if id := index.ids[unsafe { text.substr_unsafe(start + 2, stop - 1) }] {
+					value.ref_units << unit
+					value.ref_names << id
+					named = true
+				}
+			}
+			start = stop
+		}
+		if named {
+			if value.cuts.last() < at {
+				value.cuts << at
+			}
+			value.cuts << if next < text.len { next } else { text.len }
+		}
+		at = next
+	}
+	if value.cuts.len == 1 || value.cuts.last() < text.len {
+		value.cuts << text.len
+	}
+	index.nodes += 4 * value.cuts.len
+	index.values << value
+	return index.values.len - 1
 }
 
-fn build_word_break(c u8) bool {
-	return c in [` `, `\t`, `\n`, `\r`, `'`, `"`, `\\`, `;`, `&`, `|`, `<`, `>`]
+// build_token reads the word at a byte that is no blank: its start, its end and
+// where the next one can start.
+fn build_token(text string, at int, to int) (int, int, int) {
+	quote := text[at]
+	quoted := quote in [`'`, `"`]
+	word_start := if quoted { at + 1 } else { at }
+	mut end := word_start
+	for end < to && (if quoted {
+		text[end] != quote
+	} else {
+		!build_word_break(text[end])
+	}) {
+		end++
+	}
+	return word_start, end, if quoted || end == at { end + 1 } else { end }
 }
 
-fn (mut fp FastMathFlags) scan_flags(text string, global map[string]BuildFlagValue, local map[string]BuildFlagValue, depth int) {
-	if depth > 16 {
+// index_target_names records, per variable, the target-assigned names that its global
+// value can lead to. A read that leads to none of them is the same for every target.
+fn (mut index BuildIndex) index_target_names() {
+	index.bit = []int{len: index.ids.len, init: -1}
+	mut count := 0
+	for _, items in index.scoped {
+		for a in items {
+			id := index.ids[a.name]
+			if index.bit[id] < 0 {
+				index.bit[id] = count
+				count++
+			}
+		}
+	}
+	if count == 0 {
 		return
 	}
+	index.words = (count + 63) / 64
+	index.reached = []u64{len: index.ids.len * index.words}
+	mut edges := [][]int{len: index.ids.len}
+	for id in 0 .. index.ids.len {
+		if index.defaults[id] >= 0 {
+			edges[id] = index.values[index.defaults[id]].ref_names
+		}
+		bit := index.bit[id]
+		if bit >= 0 {
+			index.reached[id * index.words + bit / 64] |= u64(1) << (bit % 64)
+		}
+	}
+	spread_reached_bits(edges, mut index.reached, index.words)
+}
+
+// spread_reached_bits adds to the bit set of every node those of the nodes it leads
+// to. Sets take `words` words each. A graph without cycles is done in one pass.
+pub fn spread_reached_bits(edges [][]int, mut bits []u64, words int) {
+	// Every node after the ones it leads to, except along cycles.
+	mut order := []int{cap: edges.len}
+	mut seen := []bool{len: edges.len}
+	mut path := []int{cap: edges.len}
+	mut next := []int{len: edges.len}
+	for root in 0 .. edges.len {
+		if seen[root] {
+			continue
+		}
+		seen[root] = true
+		path << root
+		for path.len > 0 {
+			node := path.last()
+			if next[node] < edges[node].len {
+				child := edges[node][next[node]]
+				next[node]++
+				if !seen[child] {
+					seen[child] = true
+					path << child
+				}
+				continue
+			}
+			path.delete_last()
+			order << node
+		}
+	}
+	mut changed := true
+	for changed {
+		changed = false
+		for node in order {
+			for child in edges[node] {
+				for word in 0 .. words {
+					found := bits[child * words + word] & ~bits[node * words + word]
+					if found != 0 {
+						bits[node * words + word] |= found
+						changed = true
+					}
+				}
+			}
+		}
+	}
+}
+
+// context returns the number of a target, or 0 when it assigns nothing. A value that
+// only adds to the global one does not copy it: every target shares it.
+fn (mut index BuildIndex) context(target string) int {
+	if known := index.contexts[target] {
+		return known
+	}
+	items := index.scoped[target] or { return 0 }
+	mut parts := map[int][]string{}
+	mut after := map[int]bool{}
+	for a in items {
+		id := index.ids[a.name]
+		if id !in parts {
+			mut first := []string{}
+			if a.op == '+=' {
+				if index.defaults[id] >= 0 {
+					shared := index.values[index.defaults[id]]
+					// An open quoted word takes in what follows: read them as one.
+					if shared.open {
+						first << shared.parts
+					} else {
+						after[id] = true
+					}
+				} else {
+					first << ''
+				}
+			}
+			parts[id] = first
+		}
+		if a.op == '?=' {
+			if after[id] {
+				continue
+			}
+		} else if a.op != '+=' {
+			after[id] = false
+		}
+		apply_value_part(a, mut parts[id])
+	}
+	mut out := BuildTarget{
+		mask: []u64{len: index.words}
+	}
+	for id, list in parts {
+		value := index.add_value(list, after[id])
+		out.local[id] = value
+		bit := index.bit[id]
+		out.mask[bit / 64] |= u64(1) << (bit % 64)
+	}
+	index.targets << out
+	index.contexts[target] = index.targets.len - 1
+	return index.targets.len - 1
+}
+
+// named_at returns the first named unit of a value from low on, as an index in ref_units.
+fn named_at(value BuildValue, low int) int {
+	mut first := 0
+	mut last := value.ref_units.len
+	for first < last {
+		middle := (first + last) / 2
+		if value.ref_units[middle] < low {
+			first = middle + 1
+		} else {
+			last = middle
+		}
+	}
+	return first
+}
+
+// unit_mask is the bits that the units low..high of a value lead to.
+fn (mut index BuildIndex) unit_mask(value BuildValue, low int, high int, node int) []u64 {
+	key := value.node + node
+	if known := index.masks[key] {
+		return known
+	}
+	mut mask := []u64{len: index.words}
+	if high - low == 1 {
+		for i := named_at(value, low); i < value.ref_units.len && value.ref_units[i] < high; i++ {
+			for word in 0 .. index.words {
+				mask[word] |= index.reached[value.ref_names[i] * index.words + word]
+			}
+		}
+	} else {
+		middle := (low + high) / 2
+		left := index.unit_mask(value, low, middle, 2 * node)
+		right := index.unit_mask(value, middle, high, 2 * node + 1)
+		for word in 0 .. index.words {
+			mask[word] = left[word] | right[word]
+		}
+	}
+	index.masks[key] = mask
+	return mask
+}
+
+enum BuildReading {
+	fast_math
+	prod_lto
+	prod_origin
+}
+
+// BuildEffect is what reading some words changes. A later switch overrides an earlier one.
+struct BuildEffect {
+mut:
+	fast           i8 // 1 on, -1 off, 0 untouched.
+	finite         i8
+	msvc           i8
+	lto            i8
+	prod           bool
+	no_default_lto bool
+	object_input   bool
+}
+
+fn (mut e BuildEffect) add(next BuildEffect) {
+	if next.fast != 0 {
+		e.fast = next.fast
+	}
+	if next.finite != 0 {
+		e.finite = next.finite
+	}
+	if next.msvc != 0 {
+		e.msvc = next.msvc
+	}
+	if next.lto != 0 {
+		e.lto = next.lto
+	}
+	e.prod = e.prod || next.prod
+	e.no_default_lto = e.no_default_lto || next.no_default_lto
+	e.object_input = e.object_input || next.object_input
+}
+
+fn (mut e BuildEffect) add_cflag(word string) {
+	if word == '-fno-lto' {
+		e.lto = -1
+	} else if word == '-flto' || word.starts_with('-flto=') {
+		e.lto = 1
+	} else if !word.starts_with('-') && (word.ends_with('.o') || word.ends_with('.obj')) {
+		e.object_input = true
+	}
+}
+
+// BuildMemo is what reading some units did.
+struct BuildMemo {
+	budget  int // Expansions left before.
+	left    int // Expansions left after.
+	expect  bool
+	stopped bool // `run` or `test` ended the value.
+	effect  BuildEffect
+}
+
+// BuildSpan is a stretch of a build file.
+struct BuildSpan {
+	offset int
+	len    int
+}
+
+struct BuildReader {
+	reading BuildReading
+mut:
+	index      &BuildIndex = unsafe { nil }
+	context    int // Target of the command being read.
+	effect     BuildEffect
+	expect     bool // The next word is the value of an option.
+	expansions int
+	memo       map[u64]BuildMemo
+	cflags     map[int]BuildEffect // Per value passed as a quoted -cflags.
+	// The -prod origin reading: the words taken, and the first word of each line that
+	// takes one from a variable, in file order.
+	recipe     int = -1 // Word using the variable being read; -1 in recipe text.
+	recipe_len int
+	flags      map[int]bool
+	recipes    []BuildSpan
+	last       int = -1 // Offset of the line end after the last recipe.
+}
+
+// enter selects the variables that the recipes of a target see.
+fn (mut r BuildReader) enter(target string) {
+	r.context = r.index.context(target)
+}
+
+fn (mut r BuildReader) reset() {
+	r.effect = BuildEffect{}
+	r.expect = false
+	r.expansions = 512
+}
+
+// value_of returns the value that a reference to a variable stands for, or -1.
+fn (r &BuildReader) value_of(id int) int {
+	if r.context > 0 {
+		if local := r.index.targets[r.context].local[id] {
+			return local
+		}
+	}
+	return r.index.defaults[id]
+}
+
+fn (mut r BuildReader) variable(name string, depth int) {
+	id := r.index.ids[name] or { return }
+	at := r.value_of(id)
+	if at >= 0 {
+		r.read_value(id, at, depth)
+	}
+}
+
+// read_value reads the value that a reference, or a flag variable, stands for.
+fn (mut r BuildReader) read_value(id int, at int, depth int) {
+	value := r.index.values[at]
+	// An empty value has nothing to read.
+	if depth > 16 || (!value.after && value.text == '') {
+		return
+	}
+	if value.after {
+		shared := r.index.values[r.index.defaults[id]]
+		if r.read_units(shared, 0, shared.cuts.len - 1, 1, depth) {
+			return
+		}
+	}
+	r.read_units(value, 0, value.cuts.len - 1, 1, depth)
+}
+
+// read_units reads the units low..high of a value and reports whether `run` or `test`
+// ended it. A read is made once for all targets that resolve its names alike.
+fn (mut r BuildReader) read_units(value BuildValue, low int, high int, node int, depth int) bool {
+	mut key := u64(value.node + node) << 8 | u64(depth) << 3 | u64(r.expect) << 2
+	mut named := named_at(value, low)
+	pure := named >= value.ref_units.len || value.ref_units[named] >= high
+	if r.expansions == 0 {
+		// No reference is expanded any more, so no target differs.
+		key |= 2
+	} else if r.context > 0 && !pure {
+		mask := r.index.unit_mask(value, low, high, node)
+		own := r.index.targets[r.context].mask
+		for word in 0 .. r.index.words {
+			if mask[word] & own[word] != 0 {
+				key |= u64(r.context) << 40
+				break
+			}
+		}
+	}
+	if known := r.memo[key] {
+		// Or the expansion limit cuts the read at the same place again.
+		if pure || r.expansions == known.budget
+			|| (known.left > 0 && r.expansions > known.budget - known.left) {
+			r.expansions -= known.budget - known.left
+			r.expect = known.expect
+			r.effect.add(known.effect)
+			// The words are recorded; only the recipe that uses them can be new.
+			if known.effect.prod && r.reading == .prod_origin {
+				r.add_recipe(r.recipe, r.recipe_len)
+			}
+			return known.stopped
+		}
+	}
+	budget := r.expansions
+	before := r.effect
+	r.effect = BuildEffect{}
+	mut stopped := false
+	if high - low > 1 {
+		middle := (low + high) / 2
+		stopped = r.read_units(value, low, middle, 2 * node, depth)
+			|| r.read_units(value, middle, high, 2 * node + 1, depth)
+	} else if r.reading == .fast_math {
+		r.read_fast_words(value.text, value.cuts[low], value.cuts[high], depth)
+	} else {
+		stopped = r.read_v_words(value, value.cuts[low], value.cuts[high], depth)
+	}
+	r.memo[key] = BuildMemo{
+		budget:  budget
+		left:    r.expansions
+		expect:  r.expect
+		stopped: stopped
+		effect:  r.effect
+	}
+	mut effect := before
+	effect.add(r.effect)
+	r.effect = effect
+	return stopped
+}
+
+// read_fast_words reads compiler flags for the fast-math switches.
+fn (mut r BuildReader) read_fast_words(text string, from int, to int, depth int) {
+	mut start := from
+	for start < to {
+		if build_word_break(text[start]) {
+			start++
+			continue
+		}
+		mut end := start
+		for end < to && !build_word_break(text[end]) {
+			end++
+		}
+		word := unsafe { text.substr_unsafe(start, end) }
+		match word {
+			'-ffast-math', '-Ofast', '-fast-math' { r.effect.fast = 1 }
+			'-fno-fast-math' { r.effect.fast = -1 }
+			'-ffinite-math-only' { r.effect.finite = 1 }
+			'-fno-finite-math-only' { r.effect.finite = -1 }
+			'/fp:fast' { r.effect.msvc = 1 }
+			'/fp:precise', '/fp:strict' { r.effect.msvc = -1 }
+			else {
+				close := build_variable_end(word, 0)
+				if close >= 0 && close == word.len - 1 && r.expansions > 0 {
+					name := unsafe { word.substr_unsafe(2, close) }
+					if id := r.index.ids[name] {
+						at := r.value_of(id)
+						if at >= 0 && (r.index.values[at].after || r.index.values[at].text != '') {
+							r.expansions--
+							r.read_value(id, at, depth + 1)
+						}
+					}
+				}
+			}
+		}
+		start = end
+	}
+}
+
+// read_v_words reads V arguments, expanding the variables written as whole words, and
+// reports whether `run` or `test` ended them.
+fn (mut r BuildReader) read_v_words(value BuildValue, from int, to int, depth int) bool {
+	text := value.text
+	mut start := from
+	for start < to {
+		if text[start] in [` `, `\t`, `\n`, `\r`, `\\`] {
+			start++
+			continue
+		}
+		quoted := text[start] in [`'`, `"`]
+		word_start, end, next := build_token(text, start, to)
+		word := unsafe { text.substr_unsafe(word_start, end) }
+		start = next
+		close := build_variable_end(word, 0)
+		if close >= 0 && close == word.len - 1 && r.expansions > 0 {
+			name := unsafe { word.substr_unsafe(2, close) }
+			id := r.index.ids[name] or { continue }
+			at := r.value_of(id)
+			if at < 0 || (!r.index.values[at].after && r.index.values[at].text == '') {
+				continue
+			}
+			r.expansions--
+			if quoted && r.expect {
+				if r.reading == .prod_lto {
+					r.effect.add(r.cflags_of(id, at))
+				}
+				r.expect = false
+				continue
+			}
+			outer := r.reading == .prod_origin && r.recipe < 0
+			if outer {
+				r.recipe = r.offset_of(value, word_start)
+				r.recipe_len = word.len
+			}
+			r.read_value(id, at, depth + 1)
+			if outer {
+				r.recipe = -1
+			}
+		} else if r.expect {
+			if r.reading == .prod_lto {
+				r.effect.add_cflag_words(word)
+			}
+			r.expect = false
+		} else if word == '-cflags' || word == '-ldflags'
+			|| (r.reading == .prod_origin && (word == '-o' || word == '-path')) {
+			r.expect = true
+		} else if word == '-prod' {
+			r.effect.prod = true
+			if r.reading == .prod_origin {
+				flag := r.offset_of(value, word_start)
+				if flag >= 0 {
+					r.flags[flag] = true
+				}
+				r.add_recipe(r.recipe, r.recipe_len)
+			}
+		} else if r.reading == .prod_lto
+			&& word in ['-no-prod-options', '-parallel-cc', '-shared'] {
+			r.effect.no_default_lto = true
+		} else if word in ['run', 'test'] {
+			return true
+		}
+	}
+	return false
+}
+
+// add_cflag_words applies the C compiler flags of one -cflags or -ldflags value.
+fn (mut e BuildEffect) add_cflag_words(text string) {
 	mut start := 0
 	for start < text.len {
 		if build_word_break(text[start]) {
@@ -981,28 +1534,69 @@ fn (mut fp FastMathFlags) scan_flags(text string, global map[string]BuildFlagVal
 		for end < text.len && !build_word_break(text[end]) {
 			end++
 		}
-		word := unsafe { text.substr_unsafe(start, end) }
-		match word {
-			'-ffast-math', '-Ofast', '-fast-math' { fp.fast = true }
-			'-fno-fast-math' { fp.fast = false }
-			'-ffinite-math-only' { fp.finite = true }
-			'-fno-finite-math-only' { fp.finite = false }
-			'/fp:fast' { fp.msvc = true }
-			'/fp:precise', '/fp:strict' { fp.msvc = false }
-			else {
-				close := build_variable_end(word, 0)
-				if close >= 0 && close == word.len - 1 && fp.expansions_left > 0 {
-					name := unsafe { word.substr_unsafe(2, close) }
-					val := local[name] or { global[name] }
-					if val.text.len > 0 {
-						fp.expansions_left--
-						fp.scan_flags(val.text, global, local, depth + 1)
-					}
-				}
-			}
-		}
+		e.add_cflag(unsafe { text.substr_unsafe(start, end) })
 		start = end
 	}
+}
+
+// cflags_of is add_cflag_words of a whole value, made once.
+fn (mut r BuildReader) cflags_of(id int, at int) BuildEffect {
+	if known := r.cflags[at] {
+		return known
+	}
+	mut effect := BuildEffect{}
+	value := r.index.values[at]
+	if value.after {
+		effect = r.cflags_of(id, r.index.defaults[id])
+	}
+	effect.add_cflag_words(value.text)
+	r.cflags[at] = effect
+	return effect
+}
+
+// offset_of returns where a byte of a value stands in the file, or -1.
+fn (r &BuildReader) offset_of(value BuildValue, at int) int {
+	mut low := 0
+	mut high := value.starts.len
+	for low < high {
+		middle := (low + high) / 2
+		if value.starts[middle] <= at {
+			low = middle + 1
+		} else {
+			high = middle
+		}
+	}
+	if low == 0 || at >= value.starts[low - 1] + value.parts[low - 1].len {
+		return -1
+	}
+	return int(u64(value.parts[low - 1].str) - u64(r.index.content.str)) + at - value.starts[low - 1]
+}
+
+// add_recipe keeps the first recipe word of each line. Words come in file order.
+fn (mut r BuildReader) add_recipe(offset int, len int) {
+	if offset <= r.last {
+		return
+	}
+	r.recipes << BuildSpan{offset, len}
+	mut end := offset
+	for end < r.index.content.len && r.index.content[end] != `\n` {
+		end++
+	}
+	r.last = end
+}
+
+// recipe_target follows the rule lines: the target of the command at pos.
+fn recipe_target(content string, pos int, command string, current string) string {
+	blank := content[pos] == `\n` || (content[pos] == `\r`
+		&& (pos + 1 == content.len || content[pos + 1] == `\n`))
+	if blank || content[pos] == `\t` {
+		return current
+	}
+	return build_recipe_target(command) or { current }
+}
+
+fn build_word_break(c u8) bool {
+	return c in [` `, `\t`, `\n`, `\r`, `'`, `"`, `\\`, `;`, `&`, `|`, `<`, `>`]
 }
 
 fn next_build_shell_break(command string, start int) int {
@@ -1098,149 +1692,88 @@ fn build_compiler_args(command string, v_only bool) ?string {
 	return none
 }
 
-fn scoped_build_flags(target string, vars BuildFlagVariables) map[string]BuildFlagValue {
-	mut local := map[string]BuildFlagValue{}
-	for item in vars.scoped {
-		if target == item.target {
-			a := item.assignment
-			if a.op == '+=' && a.name !in local {
-				local[a.name] = BuildFlagValue{vars.global[a.name].text, false}
+fn (mut r BuildReader) recipe_enables_fast_math(part string) bool {
+	r.reset()
+	for name in ['CFLAGS', 'VFLAGS', 'MODE_FLAGS']! {
+		r.variable(name, 0)
+	}
+	r.read_fast_words(part, 0, part.len, 0)
+	return r.effect.fast > 0 || r.effect.finite > 0 || r.effect.msvc > 0
+}
+
+// recipe_enables_prod_lto reads one v command whose arguments are args.
+fn (mut r BuildReader) recipe_enables_prod_lto(args string) bool {
+	r.reset()
+	r.variable('VFLAGS', 0)
+	r.read_v_words(BuildValue{ text: args }, 0, args.len, 0)
+	flags := r.effect
+	return flags.prod && !flags.object_input && flags.lto >= 0
+		&& (!flags.no_default_lto || flags.lto > 0)
+}
+
+// read_build_verdicts marks, per first line of a command, what its compiler lines enable.
+fn read_build_verdicts(content string, fast_math bool, prod_lto bool, mut verdicts []u8) {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	index := new_build_index(content)
+	mut fast := BuildReader{
+		reading: .fast_math
+		index:   index
+	}
+	mut lto := BuildReader{
+		reading: .prod_lto
+		index:   index
+	}
+	mut target := ''
+	mut line := 0
+	mut pos := 0
+	for pos < content.len {
+		end := build_command_end(content, pos)
+		command := trim_ascii_spaces(unsafe { content.substr_unsafe(pos, end) })
+		if command.len > 0 && command[0] != `#` {
+			if index.scoped.len > 0 {
+				target = recipe_target(content, pos, command, target)
 			}
-			record_build_flag(a, mut local)
-		}
-	}
-	return local
-}
-
-fn recipe_enables_fast_math(command string, global map[string]BuildFlagValue, local map[string]BuildFlagValue) bool {
-	mut start := 0
-	for start < command.len {
-		end := next_build_shell_break(command, start)
-		part := unsafe { command.substr_unsafe(start, end) }
-		if _ := build_compiler_args(part, false) {
-			mut fp := FastMathFlags{}
-			for name in ['CFLAGS', 'VFLAGS', 'MODE_FLAGS']! {
-				val := local[name] or { global[name] }
-				fp.scan_flags(val.text, global, local, 0)
+			if fast_math {
+				fast.enter(target)
 			}
-			fp.scan_flags(part, global, local, 0)
-			if fp.fast || fp.finite || fp.msvc {
-				return true
+			if prod_lto {
+				lto.enter(target)
 			}
-		}
-		if end < command.len && command[end] == `#` {
-			break
-		}
-		start = end + 1
-	}
-	return false
-}
-
-struct ProdLtoFlags {
-mut:
-	prod            bool
-	no_default_lto  bool
-	lto             i8
-	object_input    bool
-	expect_cflags   bool
-	expansions_left int = 512
-}
-
-fn (mut flags ProdLtoFlags) scan_cflags(text string) {
-	mut start := 0
-	for start < text.len {
-		if build_word_break(text[start]) {
-			start++
-			continue
-		}
-		mut end := start
-		for end < text.len && !build_word_break(text[end]) {
-			end++
-		}
-		word := unsafe { text.substr_unsafe(start, end) }
-		if word == '-fno-lto' {
-			flags.lto = -1
-		} else if word == '-flto' || word.starts_with('-flto=') {
-			flags.lto = 1
-		} else if !word.starts_with('-') && (word.ends_with('.o') || word.ends_with('.obj')) {
-			flags.object_input = true
-		}
-		start = end
-	}
-}
-
-fn (mut flags ProdLtoFlags) scan_v_args(text string, global map[string]BuildFlagValue, local map[string]BuildFlagValue, depth int) {
-	if depth > 16 {
-		return
-	}
-	mut start := 0
-	for start < text.len {
-		if text[start] in [` `, `\t`, `\n`, `\r`, `\\`] {
-			start++
-			continue
-		}
-		quote := text[start]
-		quoted := quote in [`'`, `"`]
-		word_start := if quoted { start + 1 } else { start }
-		mut end := word_start
-		for end < text.len && (if quoted {
-			text[end] != quote
-		} else {
-			!build_word_break(text[end])
-		}) {
-			end++
-		}
-		word := unsafe { text.substr_unsafe(word_start, end) }
-		start = if quoted || end == start { end + 1 } else { end }
-		close := build_variable_end(word, 0)
-		if close >= 0 && close == word.len - 1 && flags.expansions_left > 0 {
-			name := unsafe { word.substr_unsafe(2, close) }
-			val := local[name] or { global[name] }
-			if val.text != '' {
-				flags.expansions_left--
-				if quoted && flags.expect_cflags {
-					flags.scan_cflags(val.text)
-					flags.expect_cflags = false
-				} else {
-					flags.scan_v_args(val.text, global, local, depth + 1)
+			mut start := 0
+			for start < command.len {
+				stop := next_build_shell_break(command, start)
+				part := unsafe { command.substr_unsafe(start, stop) }
+				if fast_math && verdicts[line] & fast_math_verdict == 0 {
+					if _ := build_compiler_args(part, false) {
+						if fast.recipe_enables_fast_math(part) {
+							verdicts[line] |= fast_math_verdict
+						}
+					}
 				}
-			}
-		} else if flags.expect_cflags {
-			flags.scan_cflags(word)
-			flags.expect_cflags = false
-		} else if word == '-cflags' || word == '-ldflags' {
-			flags.expect_cflags = true
-		} else if word == '-prod' {
-			flags.prod = true
-		} else if word in ['-no-prod-options', '-parallel-cc', '-shared'] {
-			flags.no_default_lto = true
-		} else if word in ['run', 'test'] {
-			break
-		}
-	}
-}
-
-fn recipe_enables_prod_lto(command string, global map[string]BuildFlagValue, local map[string]BuildFlagValue) bool {
-	mut start := 0
-	for start < command.len {
-		end := next_build_shell_break(command, start)
-		part := unsafe { command.substr_unsafe(start, end) }
-		if args := build_compiler_args(part, true) {
-			mut flags := ProdLtoFlags{}
-			vflags := local['VFLAGS'] or { global['VFLAGS'] }
-			flags.scan_v_args(vflags.text, global, local, 0)
-			flags.scan_v_args(args, global, local, 0)
-			if flags.prod && !flags.object_input && flags.lto >= 0
-				&& (!flags.no_default_lto || flags.lto > 0) {
-				return true
+				if prod_lto && verdicts[line] & prod_lto_verdict == 0 {
+					if args := build_compiler_args(part, true) {
+						if lto.recipe_enables_prod_lto(args) {
+							verdicts[line] |= prod_lto_verdict
+						}
+					}
+				}
+				if stop < command.len && command[stop] == `#` {
+					break
+				}
+				start = stop + 1
 			}
 		}
-		if end < command.len && command[end] == `#` {
-			break
+		for i in pos .. end {
+			if content[i] == `\n` {
+				line++
+			}
 		}
-		start = end + 1
+		line++
+		pos = end + 1
 	}
-	return false
 }
 
 fn trim_ascii_spaces(s string) string {

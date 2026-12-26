@@ -4,7 +4,6 @@ module engine
 // and only what the head tree introduces is reported.
 import arena
 import os
-import strings
 import v.flat
 import v.pref
 import vlint.config
@@ -818,7 +817,6 @@ mut:
 struct BuildVariable {
 mut:
 	refs  []string
-	ids   []int // Set by the variable index in place of refs.
 	flags []int // Flag lines they write.
 }
 
@@ -1009,51 +1007,119 @@ fn (file BuildFile) variables(own map[int][]int) map[string]BuildVariable {
 	return out
 }
 
-// VariableIndex holds the variables that can lead to a flag line. The others are left
-// out, so that a long shared variable without flags is never walked again.
-struct VariableIndex {
+// max_direct_additions bounds the target assignments that are linked one by one; past
+// it they are reached along the variables, which the targets then share.
+const max_direct_additions = 32
+
+// ReachGraph links every command to the flag lines that can change what it does. A
+// flag line, a variable and what a target adds to it are one node each, however many
+// commands and aliases lead there, so that no list of flag lines is copied. A variable
+// that cannot lead to a flag line has no node.
+struct ReachGraph {
 mut:
-	ids      map[string]int
-	defaults []BuildVariable // Global assignments per variable; ids name other variables.
-	targets  map[string]&TargetVariables
-	sets     [][]int // Distinct sorted flag line sets.
-	known    map[string]int
-	walks    []Closure
-	walk_of  []int            // Walk of a variable's global assignments, or -1.
-	reached  map[string][]int // Sets per target and list of variables.
+	edges     [][]int // Per node, the nodes it expands; the first ones are the flag lines.
+	commands  []int   // Node of every command, or -1.
+	ids       map[string]int
+	variables []int   // Node of the global assignments of a variable.
+	refs      [][]int // Variables that those name.
+	targets   map[string]int
+	scoped    []map[int]int // Per target, the node of what it assigns to a variable.
+	// What a target adds to everything a variable leads to, as a node per both.
+	additions map[u64]int
+	pending   []Addition // Additions whose edges are not made yet.
+	// Per variable, the bits of the target-assigned variables it leads to.
+	words   int
+	reached []u64
+	masks   []u64 // Per target, the bits of the variables it assigns.
+	named   []int // The variable of each bit.
 }
 
-// TargetVariables are the assignments made for one target.
-struct TargetVariables {
-mut:
-	named map[int]BuildVariable
+struct Addition {
+	node     int
+	target   int
+	variable int
 }
 
-// Closure is what the global assignments reach from one variable.
-struct Closure {
-	members map[int]bool
-	names   []int
-	set     int // Its flag lines, or -1.
+fn (mut graph ReachGraph) add_node() int {
+	graph.edges << []int{}
+	return graph.edges.len - 1
 }
 
-fn (file BuildFile) variable_index(own map[int][]int) VariableIndex {
+// link_addition links a node to what a target adds to everything a variable leads to.
+fn (mut graph ReachGraph) link_addition(node int, target int, variable int) {
+	mut found := false
+	for word in 0 .. graph.words {
+		if graph.reached[variable * graph.words + word] & graph.masks[target * graph.words + word] != 0 {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return
+	}
+	key := u64(target) << 32 | u64(variable)
+	if known := graph.additions[key] {
+		graph.edges[node] << known
+		return
+	}
+	added := graph.add_node()
+	graph.additions[key] = added
+	graph.edges[node] << added
+	graph.pending << Addition{added, target, variable}
+}
+
+// expand_additions makes the edges of an addition: to each assignment of the target
+// that its variable leads to, or, when those are many, along the variables it names.
+fn (mut graph ReachGraph) expand_additions() {
+	for i := 0; i < graph.pending.len; i++ {
+		addition := graph.pending[i]
+		scoped := unsafe { graph.scoped[addition.target] }
+		mut found := []int{cap: max_direct_additions + 1}
+		for word in 0 .. graph.words {
+			mut bits := graph.reached[addition.variable * graph.words + word] & graph.masks[addition.target * graph.words + word]
+			for bit := 0; bits != 0 && found.len <= max_direct_additions; bit++ {
+				if bits & 1 != 0 {
+					found << graph.named[word * 64 + bit]
+				}
+				bits >>= 1
+			}
+		}
+		if found.len <= max_direct_additions {
+			for variable in found {
+				graph.edges[addition.node] << scoped[variable]
+			}
+			continue
+		}
+		if node := scoped[addition.variable] {
+			graph.edges[addition.node] << node
+		}
+		for ref in graph.refs[addition.variable] {
+			graph.link_addition(addition.node, addition.target, ref)
+		}
+	}
+	graph.pending.clear()
+}
+
+// reach_graph builds the graph of one build file for count flag lines, given those that
+// each command writes.
+fn (file BuildFile) reach_graph(own map[int][]int, count int) ReachGraph {
 	variables := file.variables(own)
-	mut index := VariableIndex{}
+	mut ids := map[string]int{}
 	for key, _ in variables {
 		name := key.all_before('\x00')
-		if name !in index.ids {
-			index.ids[name] = index.ids.len
+		if name !in ids {
+			ids[name] = ids.len
 		}
 	}
 	// A variable leads to a flag line when any assignment writes one or names such one.
-	count := index.ids.len
-	mut leads := []bool{len: count}
-	mut users := [][]int{len: count}
-	mut queue := []int{cap: count}
+	total := ids.len
+	mut leads := []bool{len: total}
+	mut users := [][]int{len: total}
+	mut queue := []int{cap: total}
 	for key, variable in variables {
-		id := index.ids[key.all_before('\x00')]
+		id := ids[key.all_before('\x00')]
 		for name in variable.refs {
-			if ref := index.ids[name] {
+			if ref := ids[name] {
 				users[ref] << id
 			}
 		}
@@ -1070,355 +1136,226 @@ fn (file BuildFile) variable_index(own map[int][]int) VariableIndex {
 			}
 		}
 	}
-	index.defaults = []BuildVariable{len: count}
-	index.walk_of = []int{len: count, init: -1}
+
+	mut graph := ReachGraph{
+		edges:     [][]int{len: count, cap: count + total + file.commands.len}
+		commands:  []int{len: file.commands.len, init: -1}
+		variables: []int{len: total, init: -1}
+		refs:      [][]int{len: total}
+	}
+	for name, id in ids {
+		if leads[id] {
+			graph.ids[name] = id
+			graph.variables[id] = graph.add_node()
+		}
+	}
+	// The global assignments first: they give each variable its own edges.
+	mut scoped_refs := map[int][]int{} // Variables named per scoped node.
+	mut node_target := map[int]int{}
+	mut bit := []int{len: total, init: -1}
+	graph.scoped << map[int]int{} // The first target assigns nothing.
 	for key, variable in variables {
-		id := index.ids[key.all_before('\x00')]
-		mut ids := []int{cap: variable.refs.len}
+		id := ids[key.all_before('\x00')]
+		mut refs := []int{cap: variable.refs.len}
 		for name in variable.refs {
-			if ref := index.ids[name] {
+			if ref := ids[name] {
 				if leads[ref] {
-					ids << ref
+					refs << ref
 				}
 			}
-		}
-		node := BuildVariable{
-			ids:   ids
-			flags: variable.flags
 		}
 		target := key.all_after('\x00')
 		if target == '' {
-			index.defaults[id] = node
-		} else if node.flags.len > 0 || ids.len > 0 {
-			if target !in index.targets {
-				index.targets[target] = &TargetVariables{}
-			}
-			mut scoped := index.targets[target] or { continue }
-			scoped.named[id] = node
-		}
-	}
-	mut roots := map[string]int{}
-	for name, id in index.ids {
-		if leads[id] {
-			roots[name] = id
-		}
-	}
-	index.ids = roots.move()
-	return index
-}
-
-// add_set returns the number of a set of flag lines, or -1 for none.
-fn (mut index VariableIndex) add_set(flags []int) int {
-	if flags.len == 0 {
-		return -1
-	}
-	// vlint:allow(mem-loop-clone-alloc): sorts its own copy
-	mut sorted := flags.clone()
-	sorted.sort()
-	mut unique := []int{cap: sorted.len}
-	for flag in sorted {
-		if unique.len == 0 || unique.last() != flag {
-			unique << flag
-		}
-	}
-	key := int_key(unique)
-	if known := index.known[key] {
-		return known
-	}
-	index.known[key] = index.sets.len
-	index.sets << unique
-	return index.sets.len - 1
-}
-
-fn int_key(values []int) string {
-	mut key := strings.new_builder(values.len * 4)
-	defer { unsafe { key.free() } }
-	for value in values {
-		key.write_decimal(value)
-		key.write_u8(`,`)
-	}
-	return key.str()
-}
-
-// walk returns the number of the closure of one variable, made on first use.
-fn (mut index VariableIndex) walk(root int) int {
-	if index.walk_of[root] >= 0 {
-		return index.walk_of[root]
-	}
-	mut members := {
-		root: true
-	}
-	mut names := [root]
-	mut flags := []int{}
-	for i := 0; i < names.len; i++ {
-		variable := index.defaults[names[i]]
-		// vlint:allow(mem-append-uncapped-alloc): released with the comparison arena
-		flags << variable.flags
-		for ref in variable.ids {
-			if ref !in members {
-				members[ref] = true
-				names << ref
-			}
-		}
-	}
-	index.walk_of[root] = index.walks.len
-	index.walks << Closure{
-		members: members
-		names:   names
-		set:     index.add_set(flags)
-	}
-	return index.walks.len - 1
-}
-
-// reached_sets returns the sets of flag lines that the named variables hold, for one
-// target too. The global part of each variable is collected once for all commands.
-fn (mut index VariableIndex) reached_sets(names []string, target string) []int {
-	mut roots := []int{cap: names.len}
-	mut seen := map[int]bool{}
-	for name in names {
-		if id := index.ids[name] {
-			if id !in seen {
-				seen[id] = true
-				roots << id
-			}
-		}
-	}
-	// A target without assignments of its own expands like any other.
-	scope := if target in index.targets { target } else { '' }
-	key := '${int_key(roots)};${scope}'
-	if known := index.reached[key] {
-		return known
-	}
-	scoped := index.targets[scope] or { &TargetVariables{} }
-	mut held := map[int]bool{} // Sets found.
-	mut flags := []int{} // Lines written by the assignments of the target.
-	mut applied := map[int]bool{}
-	for i := 0; i < roots.len; i++ {
-		closure := index.walks[index.walk(roots[i])]
-		if closure.set >= 0 {
-			held[closure.set] = true
-		}
-		if scoped.named.len == 0 {
-			continue
-		}
-		mut found := []int{}
-		if closure.names.len <= scoped.named.len {
-			for name in closure.names {
-				if name in scoped.named {
-					// vlint:allow(mem-append-uncapped-alloc): released with the comparison arena
-					found << name
-				}
-			}
-		} else {
-			for name, _ in scoped.named {
-				if name in closure.members {
-					// vlint:allow(mem-append-uncapped-alloc): released with the comparison arena
-					found << name
-				}
-			}
-		}
-		for name in found {
-			if name in applied {
+			if !leads[id] {
 				continue
 			}
-			applied[name] = true
-			variable := scoped.named[name]
-			// vlint:allow(mem-append-uncapped-alloc): released with the comparison arena
-			flags << variable.flags
-			for ref in variable.ids {
-				if ref !in seen {
-					seen[ref] = true
-					roots << ref
-				}
+			graph.refs[id] = refs
+			node := graph.variables[id]
+			graph.edges[node] << variable.flags
+			for ref in refs {
+				graph.edges[node] << graph.variables[ref]
+			}
+		} else if variable.flags.len > 0 || refs.len > 0 {
+			if target !in graph.targets {
+				graph.targets[target] = graph.scoped.len
+				graph.scoped << map[int]int{}
+			}
+			number := graph.targets[target]
+			node := graph.add_node()
+			graph.scoped[number][id] = node
+			graph.edges[node] << variable.flags
+			for ref in refs {
+				graph.edges[node] << graph.variables[ref]
+			}
+			scoped_refs[node] = refs
+			node_target[node] = number
+			if bit[id] < 0 {
+				bit[id] = graph.named.len
+				graph.named << id
 			}
 		}
 	}
-	added := index.add_set(flags)
-	if added >= 0 {
-		held[added] = true
+
+	if graph.named.len > 0 {
+		graph.words = (graph.named.len + 63) / 64
+		graph.reached = []u64{len: total * graph.words}
+		graph.masks = []u64{len: graph.scoped.len * graph.words}
+		for id, at in bit {
+			if at >= 0 {
+				graph.reached[id * graph.words + at / 64] |= u64(1) << (at % 64)
+			}
+		}
+		rules.spread_reached_bits(graph.refs, mut graph.reached, graph.words)
+		for number, scoped in graph.scoped {
+			for id, _ in scoped {
+				at := bit[id]
+				graph.masks[number * graph.words + at / 64] |= u64(1) << (at % 64)
+			}
+		}
+		for node, refs in scoped_refs {
+			for ref in refs {
+				graph.link_addition(node, node_target[node], ref)
+			}
+		}
 	}
-	mut sets := held.keys()
-	sets.sort()
-	index.reached[key] = sets
-	return sets
-}
 
-// FlagReader is what commands reach: flag lines they write and shared sets.
-struct FlagReader {
-	own  []int
-	sets []int
-}
-
-// Reach lists, per command, the flag lines that can change what it does. They are kept
-// as shared sets, so that a long shared variable is not copied for every command.
-struct Reach {
-mut:
-	sets    [][]int
-	readers []FlagReader
-	of      []int // Reader of every command.
-}
-
-// reach collects what each command reaches: its own flag lines, those of its rule line
-// and those of the variables it can expand.
-fn (file BuildFile) reach(own map[int][]int, mut index VariableIndex) Reach {
-	mut out := Reach{
-		readers: []FlagReader{cap: file.commands.len + 1}
-		of:      []int{len: file.commands.len}
-	}
-	out.readers << FlagReader{} // Commands without code.
-	mut known := map[string]int{}
+	mut headers := map[int]int{} // Node of the flag lines of a rule line.
 	for i, command in file.commands {
 		// vlint:allow(mem-loop-alloc): released with the comparison arena
 		if command.code.trim_space() == '' {
 			continue
 		}
+		node := graph.add_node()
+		graph.commands[i] = node
+		graph.edges[node] << own[i]
+		if command.header >= 0 && command.header != i && own[command.header].len > 0 {
+			if command.header !in headers {
+				header := graph.add_node()
+				graph.edges[header] << own[command.header]
+				headers[command.header] = header
+			}
+			graph.edges[node] << headers[command.header]
+		}
 		// These three apply without being referenced.
 		mut names := ['VFLAGS', 'CFLAGS', 'MODE_FLAGS']
 		add_references(command.code, mut names)
-		// vlint:allow(mem-loop-clone-alloc): the reader extends its own copy
-		mut sets := index.reached_sets(names, command.target).clone()
-		if command.header >= 0 && command.header != i {
-			header := index.add_set(own[command.header])
-			if header >= 0 && header !in sets {
-				sets << header
-				sets.sort()
-			}
-		}
-		flags := own[i]
-		// Commands that write a flag line are alone in doing so.
-		// vlint:allow(mem-loop-alloc): released with the comparison arena
-		key := if flags.len > 0 { ':${i}' } else { int_key(sets) }
-		if reader := known[key] {
-			out.of[i] = reader
-			continue
-		}
-		known[key] = out.readers.len
-		out.of[i] = out.readers.len
-		out.readers << FlagReader{flags, sets}
-	}
-	out.sets = index.sets
-	return out
-}
-
-// batch_flags puts the flag lines into batches such that no command reaches two lines of
-// one batch: one run then tells the effect of every line of a batch. A line that fits
-// none of the max_flag_batches gets -1.
-fn batch_flags(reach Reach, count int) []int {
-	mut holding := [][]int{len: count} // Sets per flag line.
-	mut writing := [][]int{len: count} // Readers that write it.
-	for set, flags in reach.sets {
-		for flag in flags {
-			holding[flag] << set
-		}
-	}
-	// Readers with the same sets share one list: its first reader stands for it.
-	mut known := map[string]int{}
-	mut lists := []int{cap: reach.readers.len}
-	mut list_of := []int{len: reach.readers.len}
-	mut listing := [][]int{len: reach.sets.len} // Lists that have a set.
-	for r, reader in reach.readers {
-		for flag in reader.own {
-			writing[flag] << r
-		}
-		// vlint:allow(mem-loop-alloc): released with the comparison arena
-		key := int_key(reader.sets)
-		if list := known[key] {
-			list_of[r] = list
-			continue
-		}
-		known[key] = lists.len
-		list_of[r] = lists.len
-		for set in reader.sets {
-			listing[set] << lists.len
-		}
-		lists << r
-	}
-	mut batch := []int{len: count, init: -1}
-	mut in_list := []u64{len: lists.len} // Lanes of the flag lines in the sets of a list.
-	mut in_reader := []u64{len: reach.readers.len} // Own flag lines only.
-	mut near := []u64{len: reach.sets.len} // Lanes that the readers of a set reach.
-	for flag in 0 .. count {
-		mut taken := u64(0)
-		for set in holding[flag] {
-			taken |= near[set]
-		}
-		for r in writing[flag] {
-			taken |= in_reader[r] | in_list[list_of[r]]
-		}
-		for lane in 0 .. max_flag_batches {
-			bit := u64(1) << lane
-			if taken & bit == 0 {
-				batch[flag] = lane
-				// The flag lines of a set that a list has take distinct lanes, and so do
-				// those of a reader, so neither loop runs more than once per lane for one.
-				for set in holding[flag] {
-					for list in listing[set] {
-						// A lane reaches the sets of a list once.
-						if in_list[list] & bit == 0 {
-							in_list[list] |= bit
-							for other in reach.readers[lists[list]].sets {
-								near[other] |= bit
-							}
-						}
-					}
+		target := graph.targets[command.target] or { 0 }
+		for name in names {
+			if id := graph.ids[name] {
+				graph.edges[node] << graph.variables[id]
+				if target > 0 {
+					graph.link_addition(node, target, id)
 				}
-				for r in writing[flag] {
-					in_reader[r] |= bit
-					for set in reach.readers[r].sets {
-						near[set] |= bit
-					}
-				}
-				break
 			}
 		}
 	}
-	return batch
+	graph.expand_additions()
+	return graph
 }
 
 // Batches answers, per command, which flag line of a batch it reaches.
 struct Batches {
-	reach    Reach
+	commands []int  // Node of every command, or -1.
 	of       []int  // Batch of every flag line.
-	members  []int  // Flag line of every set and batch, or -1.
-	unmapped []bool // Sets with a flag line in no batch.
+	members  []int  // Flag line of every node and batch, or -1.
+	unmapped []bool // Nodes leading to a flag line in no batch.
 }
 
-fn flag_batches(reach Reach, count int) Batches {
-	of := batch_flags(reach, count)
-	mut members := []int{len: reach.sets.len * max_flag_batches, init: -1}
-	mut unmapped := []bool{len: reach.sets.len}
-	for set, flags in reach.sets {
-		for flag in flags {
-			if of[flag] < 0 {
-				unmapped[set] = true
-			} else {
-				members[set * max_flag_batches + of[flag]] = flag
+// batch_flags puts the flag lines into batches such that no command reaches two lines of
+// one batch: one run then tells the effect of every line of a batch. Each takes, in file
+// order, the first batch that is free; one that fits none of the max_flag_batches gets
+// -1. A batch passes every edge at most once up and once down.
+fn batch_flags(graph ReachGraph, count int) Batches {
+	size := graph.edges.len
+	mut users := [][]int{len: size}
+	for node, edges in graph.edges {
+		for child in edges {
+			users[child] << node
+		}
+	}
+	mut command := []bool{len: size}
+	for node in graph.commands {
+		if node >= 0 {
+			command[node] = true
+		}
+	}
+	mut of := []int{len: count, init: -1}
+	mut members := []int{len: size * max_flag_batches, init: -1}
+	mut reaches := []u8{len: size} // Batches of the flag lines that a node leads to.
+	mut around := []u8{len: size} // Batches that the commands leading to a node reach.
+	mut up := []int{cap: size}
+	mut down := []int{cap: size}
+	for flag in 0 .. count {
+		for lane in 0 .. max_flag_batches {
+			bit := u8(1) << lane
+			if around[flag] & bit != 0 {
+				continue
+			}
+			of[flag] = lane
+			reaches[flag] |= bit
+			members[flag * max_flag_batches + lane] = flag
+			up << flag
+			for up.len > 0 {
+				node := up.pop()
+				if command[node] && around[node] & bit == 0 {
+					around[node] |= bit
+					down << node
+					for down.len > 0 {
+						parent := down.pop()
+						for child in graph.edges[parent] {
+							if around[child] & bit == 0 {
+								around[child] |= bit
+								down << child
+							}
+						}
+					}
+				}
+				for user in users[node] {
+					if reaches[user] & bit == 0 {
+						reaches[user] |= bit
+						members[user * max_flag_batches + lane] = flag
+						up << user
+					}
+				}
+			}
+			break
+		}
+	}
+	mut unmapped := []bool{len: size}
+	for flag in 0 .. count {
+		if of[flag] < 0 {
+			unmapped[flag] = true
+			up << flag
+		}
+	}
+	for up.len > 0 {
+		node := up.pop()
+		for user in users[node] {
+			if !unmapped[user] {
+				unmapped[user] = true
+				up << user
 			}
 		}
 	}
-	return Batches{reach, of, members, unmapped}
+	return Batches{graph.commands, of, members, unmapped}
+}
+
+// holds reports whether a node leads to a flag line of some batch. A node that a
+// command leads to has at most one flag line per batch.
+fn (batches Batches) holds(node int, flag int) bool {
+	lane := batches.of[flag]
+	return lane >= 0 && batches.members[node * max_flag_batches + lane] == flag
 }
 
 // member returns the flag line of one batch among those a command reaches, or -1.
 fn (batches Batches) member(command int, batch int) int {
-	reader := batches.reach.readers[batches.reach.of[command]]
-	for flag in reader.own {
-		if batches.of[flag] == batch {
-			return flag
-		}
-	}
-	for set in reader.sets {
-		flag := batches.members[set * max_flag_batches + batch]
-		if flag >= 0 {
-			return flag
-		}
-	}
-	return -1
+	node := batches.commands[command]
+	return if node < 0 { -1 } else { batches.members[node * max_flag_batches + batch] }
 }
 
 fn (batches Batches) any_unmapped(command int) bool {
-	reader := batches.reach.readers[batches.reach.of[command]]
-	return reader.own.any(batches.of[it] < 0) || reader.sets.any(batches.unmapped[it])
+	node := batches.commands[command]
+	return node >= 0 && batches.unmapped[node]
 }
 
 // flag_diagnostics returns what the rules of one flag kind report, by rule and line.
@@ -1466,9 +1403,8 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 	for i, loc in locs {
 		own[file.line_of[loc.line - 1]] << i
 	}
-	mut index := file.variable_index(own)
-	reach := file.reach(own, mut index)
-	by_command := flag_batches(reach, locs.len)
+	graph := file.reach_graph(own, locs.len)
+	by_command := batch_flags(graph, locs.len)
 	batch_of := by_command.of
 	mut batches := []map[int]bool{cap: max_flag_batches}
 	for i, batch in batch_of {
@@ -1545,8 +1481,8 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 			for loc in mapped {
 				// A flag written in the recipe is not taken from a variable.
 				if file.line_of[loc.line - 1] != d.command {
-					out.recipes[loc.line] << file.fast_recipe(path, d.command, locs, loc.line, mut
-						index)
+					out.recipes[loc.line] << file.fast_recipe(path, d.command, locs, loc.line, graph,
+						by_command)
 				}
 			}
 		}
@@ -1555,31 +1491,24 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 	// With one batch enabled, the -prod that v commands take and the recipes that take
 	// it from a variable are unambiguous.
 	mut taken := map[int]bool{}
-	mut newlines := []int{cap: file.line_of.len}
-	for i, c in file.code {
-		if c == `\n` {
-			newlines << i
-		}
-	}
 	for batch, lines in batches {
 		run.push()
-		origins := prod_origins(mask_flags(file.code, words, lines, true))
+		origins := rules.build_prod_origins(path, mask_flags(file.code, words, lines, true))
 		run.pop()
-		for offset, _ in origins.flags {
-			taken[line_of_offset(newlines, offset)] = true
-		}
-		for recipe in origins.recipes {
-			line := line_of_offset(newlines, recipe.offset)
-			flag := by_command.member(file.line_of[line - 1], batch)
+		for origin in origins {
+			if origin.role == prod_flag_role {
+				taken[origin.line] = true
+				continue
+			}
+			flag := by_command.member(file.line_of[origin.line - 1], batch)
 			if flag >= 0 {
-				col := recipe.offset - if line > 1 { newlines[line - 2] } else { -1 }
 				out.recipes[locs[flag].line] << config.RelatedLocation{
 					role:     prod_recipe_role
 					file:     path
-					line:     line
-					col:      col
-					end_line: line
-					end_col:  col + recipe.len
+					line:     origin.line
+					col:      origin.col
+					end_line: origin.end_line
+					end_col:  origin.end_col
 					message:  prod_variable_message
 				}
 			}
@@ -1590,24 +1519,9 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 	return out
 }
 
-// has_flag searches a set of flag lines, which add_set keeps sorted.
-fn has_flag(set []int, flag int) bool {
-	mut low := 0
-	mut high := set.len
-	for low < high {
-		middle := (low + high) / 2
-		if set[middle] < flag {
-			low = middle + 1
-		} else {
-			high = middle
-		}
-	}
-	return low < set.len && set[low] == flag
-}
-
 // fast_recipe locates the reference through which a command takes the flag line, or
 // its first word when the variable applies without being referenced.
-fn (file BuildFile) fast_recipe(path string, index int, locs []config.RelatedLocation, line int, mut variables VariableIndex) config.RelatedLocation {
+fn (file BuildFile) fast_recipe(path string, index int, locs []config.RelatedLocation, line int, graph ReachGraph, batches Batches) config.RelatedLocation {
 	// Flag locations are one per line, in line order.
 	mut wanted := 0
 	mut high := locs.len
@@ -1635,9 +1549,15 @@ fn (file BuildFile) fast_recipe(path string, index int, locs []config.RelatedLoc
 			continue
 		}
 		// vlint:allow(mem-loop-alloc): released with the comparison arena
-		named := [text[i + 2..close]]
-		sets := variables.reached_sets(named, command.target)
-		if sets.any(has_flag(variables.sets[it], wanted)) {
+		id := graph.ids[text[i + 2..close]] or { continue }
+		mut takes := batches.holds(graph.variables[id], wanted)
+		if !takes {
+			target := graph.targets[command.target] or { 0 }
+			if node := graph.additions[u64(target) << 32 | u64(id)] {
+				takes = batches.holds(node, wanted)
+			}
+		}
+		if takes {
 			start = i
 			end = close + 1
 			break
@@ -1655,651 +1575,6 @@ fn (file BuildFile) fast_recipe(path string, index int, locs []config.RelatedLoc
 		end_col:  col + end - start
 		message:  fast_recipe_message
 	}
-}
-
-// The -prod origin pass of the comparison reads a build file as
-// rules.analyze_build_prod does, and must stay in step with it. That one rescans the
-// file for every -prod it places, which a large build change cannot afford.
-
-// ProdOrigins holds the offsets of the -prod words that v commands take, and of the
-// words that take one from a variable: the first of each line, in file order.
-struct ProdOrigins {
-mut:
-	flags   map[int]bool
-	recipes []ProdWord
-	last    int = -1 // Offset of the line end after the last recipe.
-}
-
-struct ProdWord {
-	offset int
-	len    int
-}
-
-struct ProdAssignment {
-	name  string
-	op    string
-	value string // A view of the file.
-}
-
-// ProdValue is the text of a variable and where each of its parts stands in the file.
-struct ProdValue {
-	text   string
-	parts  []string // Views of the file, joined by one blank in text.
-	starts []int
-mut:
-	cuts  []int // Ends of the units: pieces of text that read the same on their own.
-	node  int   // First cache node of the units.
-	open  bool  // A quoted word runs past the end.
-	after bool  // A target value that follows the global value of its variable.
-}
-
-// ProdRead is what reading some units of a value did, so that it is not done again.
-struct ProdRead {
-	budget  int // Expansions left before.
-	left    int // Expansions left after.
-	expect  bool
-	prod    bool
-	stopped bool // `run` or `test` ended the value.
-	tainted bool // It resolved a name that the target of the read assigns itself.
-	// Else the names it resolved that some target assigns.
-	names map[string]bool
-}
-
-struct ProdScan {
-	content string
-	global  map[string]ProdValue
-	scoped  map[string]bool // Names that some target assigns.
-mut:
-	local         map[string]ProdValue
-	context       int // Number of the target of local, or 0 without one.
-	out           ProdOrigins
-	recipe        int = -1 // Word using the variable being scanned; -1 in recipe text.
-	recipe_len    int
-	prod          bool
-	expect_cflags bool
-	expansions    int
-	nodes         int
-	tainted       bool // The read in progress depends on the current target.
-	names         map[string]bool
-	reads         map[u64]ProdRead
-}
-
-fn prod_value(parts []string) ProdValue {
-	mut starts := []int{cap: parts.len}
-	mut at := 0
-	for part in parts {
-		starts << at
-		at += part.len + 1
-	}
-	return ProdValue{
-		text:   parts.join(' ')
-		parts:  parts
-		starts: starts
-	}
-}
-
-// prod_variable is the value of a variable, cut into units between parts that no
-// quoted word spans.
-fn prod_variable(parts []string, node int) ProdValue {
-	mut value := prod_value(parts)
-	text := value.text
-	mut cuts := []int{cap: parts.len + 1}
-	cuts << 0
-	mut part := 1
-	mut at := 0
-	for at < text.len {
-		// Every quote that closes no word opens one.
-		if text[at] !in [`'`, `"`] {
-			at++
-			continue
-		}
-		mut end := at + 1
-		for end < text.len && text[end] != text[at] {
-			end++
-		}
-		for part < value.starts.len && value.starts[part] <= end {
-			if value.starts[part] <= at {
-				cuts << value.starts[part]
-			}
-			part++
-		}
-		if end == text.len {
-			value.open = true
-		}
-		at = end + 1
-	}
-	for part < value.starts.len && value.starts[part] < text.len {
-		cuts << value.starts[part]
-		part++
-	}
-	cuts << text.len
-	value.cuts = cuts
-	value.node = node
-	return value
-}
-
-// prod_nodes is how many cache nodes the tree over the units of a value can need.
-fn prod_nodes(value ProdValue) int {
-	return 4 * value.cuts.len
-}
-
-fn prod_trim(s string) string {
-	mut left := 0
-	mut right := s.len
-	for left < right && s[left] in [` `, `\t`] {
-		left++
-	}
-	for right > left && s[right - 1] in [` `, `\t`] {
-		right--
-	}
-	return unsafe { s.substr_unsafe(left, right) }
-}
-
-fn prod_assignment(raw string) ?ProdAssignment {
-	mut line := raw
-	if line.starts_with('export ') || line.starts_with('override ') {
-		start := if line.starts_with('export ') { 7 } else { 9 }
-		line = prod_trim(unsafe { line.substr_unsafe(start, line.len) })
-	}
-	mut name_end := 0
-	for name_end < line.len && (line[name_end].is_alnum() || line[name_end] in [`_`, `-`, `.`]) {
-		name_end++
-	}
-	if name_end == 0 {
-		return none
-	}
-	rest := prod_trim(unsafe { line.substr_unsafe(name_end, line.len) })
-	for op in ['=', ':=', '::=', '+=', '?=']! {
-		if rest.starts_with(op) {
-			end := rest.index_u8(`#`)
-			return ProdAssignment{
-				name:  unsafe { line.substr_unsafe(0, name_end) }
-				op:    op
-				value: unsafe { rest.substr_unsafe(op.len, if end < 0 { rest.len } else { end }) }
-			}
-		}
-	}
-	return none
-}
-
-// prod_target_head splits a rule line into its target and what follows the colon.
-fn prod_target_head(line string) ?(string, string) {
-	colon := line.index_u8(`:`)
-	if colon < 0 {
-		return none
-	}
-	name := prod_trim(unsafe { line.substr_unsafe(0, colon) })
-	if name == '' || name.contains('=') || name.contains('#') {
-		return none
-	}
-	return name, prod_trim(unsafe { line.substr_unsafe(colon + 1, line.len) })
-}
-
-fn apply_prod_part(a ProdAssignment, mut parts []string) {
-	if parts.len > 0 && a.op == '?=' {
-		return
-	}
-	if a.op != '+=' {
-		parts.clear()
-	}
-	parts << a.value
-}
-
-// target_values are the variables that one target assigns, as its recipes see them.
-// A value that only adds to the global one does not copy it: every target shares it.
-fn (mut scan ProdScan) target_values(items []ProdAssignment) map[string]ProdValue {
-	mut parts := map[string][]string{}
-	mut after := map[string]bool{}
-	for a in items {
-		if a.name !in parts {
-			mut first := []string{}
-			if a.op == '+=' {
-				if value := scan.global[a.name] {
-					// An open quoted word takes in what follows: read them as one.
-					if value.open {
-						first << value.parts
-					} else {
-						after[a.name] = true
-					}
-				} else {
-					first << ''
-				}
-			}
-			parts[a.name] = first
-		}
-		if a.op == '?=' {
-			if after[a.name] {
-				continue
-			}
-		} else if a.op != '+=' {
-			after[a.name] = false
-		}
-		apply_prod_part(a, mut parts[a.name])
-	}
-	mut out := map[string]ProdValue{}
-	for name, list in parts {
-		mut value := prod_variable(list, scan.nodes)
-		value.after = after[name]
-		scan.nodes += prod_nodes(value)
-		out[name] = value
-	}
-	return out
-}
-
-fn prod_word_break(c u8) bool {
-	return c in [` `, `\t`, `\n`, `\r`, `'`, `"`, `\\`, `;`, `&`, `|`, `<`, `>`]
-}
-
-fn prod_shell_break(command string, start int) int {
-	mut quote := u8(0)
-	mut i := start
-	for i < command.len {
-		c := command[i]
-		if c == `\\` && quote != `'` {
-			i += 2
-			continue
-		}
-		if quote != 0 {
-			if c == quote {
-				quote = 0
-			}
-		} else if c in [`'`, `"`] {
-			quote = c
-		} else if c in [`;`, `|`] || (c == `&` && (i == start || command[i - 1] !in [
-			`<`,
-			`>`,
-		]))
-			|| (c == `#` && (i == start || prod_word_break(command[i - 1]))) {
-			return i
-		}
-		i++
-	}
-	return command.len
-}
-
-// prod_compiler returns where the V executable of a shell command starts and ends, and
-// where its arguments start, unless the command builds nothing.
-fn prod_compiler(command string) ?(int, int, int) {
-	mut start := 0
-	for start < command.len {
-		if prod_word_break(command[start]) || command[start] in [`@`, `-`, `+`] {
-			start++
-			continue
-		}
-		mut end := start
-		for end < command.len && !prod_word_break(command[end]) {
-			end++
-		}
-		word := unsafe { command.substr_unsafe(start, end) }
-		slash := word.last_index_u8(`/`)
-		name := unsafe { word.substr_unsafe(slash + 1, word.len) }
-		if name in ['v', 'v.exe', '$(V)', '\${V}'] {
-			mut args := end
-			for args < command.len && prod_word_break(command[args]) {
-				args++
-			}
-			mut sub_end := args
-			for sub_end < command.len && !prod_word_break(command[sub_end]) {
-				sub_end++
-			}
-			sub := unsafe { command.substr_unsafe(args, sub_end) }
-			if sub == '' || sub in ['version', 'vet', 'fmt', 'doctor', 'help', 'doc', 'repl', '-version',
-				'--version', '-h', '--help'] {
-				return none
-			}
-			return start, end, args
-		}
-		if word.contains('=') {
-			for end < command.len {
-				c := command[end]
-				if c in [`'`, `"`] {
-					end++
-					for end < command.len && command[end] != c {
-						if c == `"` && command[end] == `\\` && end + 1 < command.len {
-							end += 2
-							continue
-						}
-						end++
-					}
-					if end < command.len {
-						end++
-					}
-					continue
-				}
-				if prod_word_break(c) {
-					break
-				}
-				end++
-			}
-			start = end
-			continue
-		}
-		if name !in ['env', 'ccache', 'sccache', 'exec'] {
-			return none
-		}
-		start = end
-	}
-	return none
-}
-
-// offset returns where a byte of a value stands in the file, or -1.
-fn (scan &ProdScan) offset(value ProdValue, at int) int {
-	mut low := 0
-	mut high := value.starts.len
-	for low < high {
-		middle := (low + high) / 2
-		if value.starts[middle] <= at {
-			low = middle + 1
-		} else {
-			high = middle
-		}
-	}
-	if low == 0 || at >= value.starts[low - 1] + value.parts[low - 1].len {
-		return -1
-	}
-	return int(u64(value.parts[low - 1].str) - u64(scan.content.str)) + at - value.starts[low - 1]
-}
-
-// add_recipe keeps the first recipe word of each line. Words come in file order.
-fn (mut scan ProdScan) add_recipe(offset int, len int) {
-	if offset <= scan.out.last {
-		return
-	}
-	scan.out.recipes << ProdWord{offset, len}
-	mut end := offset
-	for end < scan.content.len && scan.content[end] != `\n` {
-		end++
-	}
-	scan.out.last = end
-}
-
-// scan_variable reads the value that a reference, or VFLAGS, stands for.
-fn (mut scan ProdScan) scan_variable(name string, value ProdValue, depth int) {
-	// An empty value, as of a variable never assigned, has nothing to read.
-	if depth > 16 || (!value.after && value.text == '') {
-		return
-	}
-	if value.after {
-		shared := scan.global[name] or { ProdValue{} }
-		if scan.scan_units(shared, 0, shared.cuts.len - 1, 1, depth) {
-			return
-		}
-	}
-	scan.scan_units(value, 0, value.cuts.len - 1, 1, depth)
-}
-
-// scan_units reads the units low..high of a value and reports whether `run` or `test`
-// ended it. A read is made once for the targets that resolve its names alike, and read
-// again only along the units where a target or the expansion limit makes a difference.
-fn (mut scan ProdScan) scan_units(value ProdValue, low int, high int, node int, depth int) bool {
-	key := u64(value.node + node) << 6 | u64(depth) << 1 | u64(scan.expect_cflags)
-	if read := scan.reads[key] {
-		if scan.fits(read) && !scan.overrides(read.names) {
-			return scan.repeat(read)
-		}
-	}
-	// Reads that depend on the assignments of a target are kept for that target.
-	own := u64(scan.context) << 40 | key
-	if scan.context > 0 {
-		if read := scan.reads[own] {
-			if scan.fits(read) {
-				return scan.repeat(read)
-			}
-		}
-	}
-	budget := scan.expansions
-	prod := scan.prod
-	tainted := scan.tainted
-	mut outer := scan.names.move()
-	scan.names = map[string]bool{}
-	scan.prod = false
-	scan.tainted = false
-	stopped := if high - low == 1 {
-		scan.scan_words(value, value.cuts[low], value.cuts[high], depth)
-	} else {
-		middle := (low + high) / 2
-		scan.scan_units(value, low, middle, 2 * node, depth)
-			|| scan.scan_units(value, middle, high, 2 * node + 1, depth)
-	}
-	// A read around a dependent one depends too: its names are never asked for.
-	if !scan.tainted {
-		for name, _ in scan.names {
-			outer[name] = true
-		}
-	}
-	scan.reads[if scan.tainted { own } else { key }] = ProdRead{
-		budget:  budget
-		left:    scan.expansions
-		expect:  scan.expect_cflags
-		prod:    scan.prod
-		stopped: stopped
-		tainted: scan.tainted
-		names:   scan.names.move()
-	}
-	scan.names = outer.move()
-	scan.prod = scan.prod || prod
-	scan.tainted = scan.tainted || tainted
-	return stopped
-}
-
-// fits reports whether the expansion limit cuts a read at the same place again.
-fn (scan &ProdScan) fits(read ProdRead) bool {
-	return scan.expansions == read.budget
-		|| (read.left > 0 && scan.expansions > read.budget - read.left)
-}
-
-// overrides reports whether the current target assigns one of the names.
-fn (scan &ProdScan) overrides(names map[string]bool) bool {
-	if names.len <= scan.local.len {
-		for name, _ in names {
-			if name in scan.local {
-				return true
-			}
-		}
-	} else {
-		for name, _ in scan.local {
-			if name in names {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// repeat applies an earlier read. Its -prod words are already recorded; only the recipe
-// word that uses them can be new.
-fn (mut scan ProdScan) repeat(read ProdRead) bool {
-	scan.expansions -= read.budget - read.left
-	scan.expect_cflags = read.expect
-	if read.prod {
-		scan.prod = true
-		scan.add_recipe(scan.recipe, scan.recipe_len)
-	}
-	if read.tainted {
-		scan.tainted = true
-	} else if !scan.tainted {
-		for name, _ in read.names {
-			scan.names[name] = true
-		}
-	}
-	return read.stopped
-}
-
-// scan_words reads V arguments, expanding the variables written as whole words, and
-// reports whether `run` or `test` ended them.
-fn (mut scan ProdScan) scan_words(value ProdValue, from int, to int, depth int) bool {
-	text := value.text
-	mut start := from
-	for start < to {
-		if text[start] in [` `, `\t`, `\n`, `\r`, `\\`] {
-			start++
-			continue
-		}
-		quote := text[start]
-		quoted := quote in [`'`, `"`]
-		word_start := if quoted { start + 1 } else { start }
-		mut end := word_start
-		for end < to && (if quoted {
-			text[end] != quote
-		} else {
-			!prod_word_break(text[end])
-		}) {
-			end++
-		}
-		word := unsafe { text.substr_unsafe(word_start, end) }
-		start = if quoted || end == start { end + 1 } else { end }
-		if scan.expansions > 0 && reference_end(word, 0) == word.len - 1 && word.len > 2 {
-			name := unsafe { word.substr_unsafe(2, word.len - 1) }
-			if name in scan.scoped {
-				if name in scan.local {
-					scan.tainted = true
-				} else {
-					scan.names[name] = true
-				}
-			}
-			variable := scan.local[name] or { scan.global[name] }
-			if variable.after || variable.text != '' {
-				scan.expansions--
-				if quoted && scan.expect_cflags {
-					scan.expect_cflags = false
-				} else {
-					outer := scan.recipe < 0
-					if outer {
-						scan.recipe = scan.offset(value, word_start)
-						scan.recipe_len = word.len
-					}
-					scan.scan_variable(name, variable, depth + 1)
-					if outer {
-						scan.recipe = -1
-					}
-				}
-			}
-		} else if scan.expect_cflags {
-			scan.expect_cflags = false
-		} else if word in ['-cflags', '-ldflags', '-o', '-path'] {
-			scan.expect_cflags = true
-		} else if word == '-prod' {
-			scan.prod = true
-			flag := scan.offset(value, word_start)
-			if flag >= 0 {
-				scan.out.flags[flag] = true
-			}
-			if scan.recipe >= 0 {
-				scan.add_recipe(scan.recipe, scan.recipe_len)
-			}
-		} else if word in ['run', 'test'] {
-			return true
-		}
-	}
-	return false
-}
-
-// scan_command reads every v command of one logical line.
-fn (mut scan ProdScan) scan_command(command string) {
-	mut start := 0
-	for start < command.len {
-		end := prod_shell_break(command, start)
-		part := unsafe { command.substr_unsafe(start, end) }
-		if first, last, args := prod_compiler(part) {
-			scan.prod = false
-			scan.expect_cflags = false
-			scan.expansions = 512
-			// VFLAGS applies without a reference: the command itself uses it.
-			mut word := first
-			for word < last && part[word] in [`@`, `-`, `+`] {
-				word++
-			}
-			scan.recipe = int(u64(part.str) - u64(scan.content.str)) + word
-			scan.recipe_len = last - word
-			vflags := scan.local['VFLAGS'] or { scan.global['VFLAGS'] }
-			scan.scan_variable('VFLAGS', vflags, 0)
-			scan.recipe = -1
-			rest := [unsafe { part.substr_unsafe(args, part.len) }]
-			text := prod_value(rest)
-			scan.scan_words(text, 0, text.text.len, 0)
-		}
-		if end < command.len && command[end] == `#` {
-			break
-		}
-		start = end + 1
-	}
-}
-
-// prod_origins reads the assignments of a build file once, then each command once.
-fn prod_origins(content string) ProdOrigins {
-	mut assigned := map[string][]string{}
-	mut scoped := map[string][]ProdAssignment{}
-	mut pos := 0
-	for pos < content.len {
-		end := logical_end(content, pos)
-		if content[pos] != `\t` {
-			line := prod_trim(unsafe { content.substr_unsafe(pos, end) })
-			if a := prod_assignment(line) {
-				if a.name !in assigned {
-					assigned[a.name] = []string{}
-				}
-				apply_prod_part(a, mut assigned[a.name])
-			} else if target, body := prod_target_head(line) {
-				if a := prod_assignment(body) {
-					scoped[target] << a
-				}
-			}
-		}
-		pos = end + 1
-	}
-	mut global := map[string]ProdValue{}
-	mut nodes := 0
-	for name, parts in assigned {
-		value := prod_variable(parts, nodes)
-		nodes += prod_nodes(value)
-		global[name] = value
-	}
-	mut targeted := map[string]bool{}
-	for _, items in scoped {
-		for a in items {
-			targeted[a.name] = true
-		}
-	}
-	mut scan := ProdScan{
-		content: content
-		global:  global
-		scoped:  targeted
-		nodes:   nodes
-	}
-	mut values := map[string]map[string]ProdValue{} // Per target, made on first use.
-	mut contexts := map[string]int{}
-	mut target := ''
-	pos = 0
-	for pos < content.len {
-		end := logical_end(content, pos)
-		command := prod_trim(unsafe { content.substr_unsafe(pos, end) })
-		if command.len > 0 && command[0] != `#` {
-			physical := content[pos] != `\n` && !(content[pos] == `\r`
-				&& (pos + 1 == content.len || content[pos + 1] == `\n`))
-			if physical && content[pos] != `\t` && scoped.len > 0
-				&& prod_assignment(command) == none {
-				if head, body := prod_target_head(command) {
-					if prod_assignment(body) == none {
-						target = head
-					}
-				}
-			}
-			if items := scoped[target] {
-				if target !in values {
-					values[target] = scan.target_values(items)
-					contexts[target] = values.len
-				}
-				scan.local = unsafe { values[target] }
-				scan.context = contexts[target]
-			} else {
-				scan.local = map[string]ProdValue{}
-				scan.context = 0
-			}
-			scan.scan_command(command)
-		}
-		pos = end + 1
-	}
-	return scan.out
 }
 
 // flag_map returns the map of one build file for the flags of a rule, made on first use.

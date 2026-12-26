@@ -1,6 +1,9 @@
 module rules
 
 import arena
+import os
+import strings
+import time
 import v.parser
 import v.pref
 import v.token
@@ -283,5 +286,677 @@ fn test_emit_helpers_release_owned_locations_they_do_not_keep() {
 				fc.findings.free()
 			}
 		}
+	}
+}
+
+// The readers below are the plain ones that the indexed readers replaced: every
+// command copies the variables of its target and expands them on its own.
+
+struct ScopedBuildAssignment {
+	target     string
+	assignment BuildAssignment
+}
+
+struct BuildFlagVariables {
+mut:
+	global map[string]BuildFlagValue
+	scoped []ScopedBuildAssignment
+}
+
+fn record_build_flag(a BuildAssignment, mut values map[string]BuildFlagValue) {
+	old := values[a.name] or {
+		values[a.name] = BuildFlagValue{a.value, false}
+		return
+	}
+	if a.op == '?=' {
+		return
+	}
+	values[a.name] = if a.op == '+=' {
+		BuildFlagValue{old.text + ' ' + a.value, true}
+	} else {
+		BuildFlagValue{a.value, false}
+	}
+}
+
+fn build_flag_variables(content string) BuildFlagVariables {
+	mut vars := BuildFlagVariables{}
+	mut pos := 0
+	for pos < content.len {
+		end := build_command_end(content, pos)
+		if content[pos] != `\t` {
+			line := trim_ascii_spaces(unsafe { content.substr_unsafe(pos, end) })
+			if a := build_assignment(line) {
+				record_build_flag(a, mut vars.global)
+			} else if head := build_target_head(line) {
+				if a := build_assignment(head.body) {
+					if vars.scoped.cap == 0 {
+						vars.scoped = []ScopedBuildAssignment{cap: 8}
+						unsafe { vars.scoped.flags.set(.noslices) }
+					}
+					vars.scoped << ScopedBuildAssignment{head.name, a}
+				}
+			}
+		}
+		pos = end + 1
+	}
+	return vars
+}
+
+struct FastMathFlags {
+mut:
+	fast            bool
+	finite          bool
+	msvc            bool
+	expansions_left int = 512
+}
+
+fn (mut fp FastMathFlags) scan_flags(text string, global map[string]BuildFlagValue, local map[string]BuildFlagValue, depth int) {
+	if depth > 16 {
+		return
+	}
+	mut start := 0
+	for start < text.len {
+		if build_word_break(text[start]) {
+			start++
+			continue
+		}
+		mut end := start
+		for end < text.len && !build_word_break(text[end]) {
+			end++
+		}
+		word := unsafe { text.substr_unsafe(start, end) }
+		match word {
+			'-ffast-math', '-Ofast', '-fast-math' { fp.fast = true }
+			'-fno-fast-math' { fp.fast = false }
+			'-ffinite-math-only' { fp.finite = true }
+			'-fno-finite-math-only' { fp.finite = false }
+			'/fp:fast' { fp.msvc = true }
+			'/fp:precise', '/fp:strict' { fp.msvc = false }
+			else {
+				close := build_variable_end(word, 0)
+				if close >= 0 && close == word.len - 1 && fp.expansions_left > 0 {
+					name := unsafe { word.substr_unsafe(2, close) }
+					val := local[name] or { global[name] }
+					if val.text.len > 0 {
+						fp.expansions_left--
+						fp.scan_flags(val.text, global, local, depth + 1)
+					}
+				}
+			}
+		}
+		start = end
+	}
+}
+
+fn scoped_build_flags(target string, vars BuildFlagVariables) map[string]BuildFlagValue {
+	mut local := map[string]BuildFlagValue{}
+	for item in vars.scoped {
+		if target == item.target {
+			a := item.assignment
+			if a.op == '+=' && a.name !in local {
+				local[a.name] = BuildFlagValue{vars.global[a.name].text, false}
+			}
+			record_build_flag(a, mut local)
+		}
+	}
+	return local
+}
+
+fn recipe_enables_fast_math(command string, global map[string]BuildFlagValue, local map[string]BuildFlagValue) bool {
+	mut start := 0
+	for start < command.len {
+		end := next_build_shell_break(command, start)
+		part := unsafe { command.substr_unsafe(start, end) }
+		if _ := build_compiler_args(part, false) {
+			mut fp := FastMathFlags{}
+			for name in ['CFLAGS', 'VFLAGS', 'MODE_FLAGS']! {
+				val := local[name] or { global[name] }
+				fp.scan_flags(val.text, global, local, 0)
+			}
+			fp.scan_flags(part, global, local, 0)
+			if fp.fast || fp.finite || fp.msvc {
+				return true
+			}
+		}
+		if end < command.len && command[end] == `#` {
+			break
+		}
+		start = end + 1
+	}
+	return false
+}
+
+struct ProdLtoFlags {
+mut:
+	prod            bool
+	no_default_lto  bool
+	lto             i8
+	object_input    bool
+	expect_cflags   bool
+	expansions_left int = 512
+}
+
+fn (mut flags ProdLtoFlags) scan_cflags(text string) {
+	mut start := 0
+	for start < text.len {
+		if build_word_break(text[start]) {
+			start++
+			continue
+		}
+		mut end := start
+		for end < text.len && !build_word_break(text[end]) {
+			end++
+		}
+		word := unsafe { text.substr_unsafe(start, end) }
+		if word == '-fno-lto' {
+			flags.lto = -1
+		} else if word == '-flto' || word.starts_with('-flto=') {
+			flags.lto = 1
+		} else if !word.starts_with('-') && (word.ends_with('.o') || word.ends_with('.obj')) {
+			flags.object_input = true
+		}
+		start = end
+	}
+}
+
+fn (mut flags ProdLtoFlags) scan_v_args(text string, global map[string]BuildFlagValue, local map[string]BuildFlagValue, depth int) {
+	if depth > 16 {
+		return
+	}
+	mut start := 0
+	for start < text.len {
+		if text[start] in [` `, `\t`, `\n`, `\r`, `\\`] {
+			start++
+			continue
+		}
+		quote := text[start]
+		quoted := quote in [`'`, `"`]
+		word_start := if quoted { start + 1 } else { start }
+		mut end := word_start
+		for end < text.len && (if quoted {
+			text[end] != quote
+		} else {
+			!build_word_break(text[end])
+		}) {
+			end++
+		}
+		word := unsafe { text.substr_unsafe(word_start, end) }
+		start = if quoted || end == start { end + 1 } else { end }
+		close := build_variable_end(word, 0)
+		if close >= 0 && close == word.len - 1 && flags.expansions_left > 0 {
+			name := unsafe { word.substr_unsafe(2, close) }
+			val := local[name] or { global[name] }
+			if val.text != '' {
+				flags.expansions_left--
+				if quoted && flags.expect_cflags {
+					flags.scan_cflags(val.text)
+					flags.expect_cflags = false
+				} else {
+					flags.scan_v_args(val.text, global, local, depth + 1)
+				}
+			}
+		} else if flags.expect_cflags {
+			flags.scan_cflags(word)
+			flags.expect_cflags = false
+		} else if word == '-cflags' || word == '-ldflags' {
+			flags.expect_cflags = true
+		} else if word == '-prod' {
+			flags.prod = true
+		} else if word in ['-no-prod-options', '-parallel-cc', '-shared'] {
+			flags.no_default_lto = true
+		} else if word in ['run', 'test'] {
+			break
+		}
+	}
+}
+
+fn recipe_enables_prod_lto(command string, global map[string]BuildFlagValue, local map[string]BuildFlagValue) bool {
+	mut start := 0
+	for start < command.len {
+		end := next_build_shell_break(command, start)
+		part := unsafe { command.substr_unsafe(start, end) }
+		if args := build_compiler_args(part, true) {
+			mut flags := ProdLtoFlags{}
+			vflags := local['VFLAGS'] or { global['VFLAGS'] }
+			flags.scan_v_args(vflags.text, global, local, 0)
+			flags.scan_v_args(args, global, local, 0)
+			if flags.prod && !flags.object_input && flags.lto >= 0
+				&& (!flags.no_default_lto || flags.lto > 0) {
+				return true
+			}
+		}
+		if end < command.len && command[end] == `#` {
+			break
+		}
+		start = end + 1
+	}
+	return false
+}
+
+// add_prod_origin turns the addresses of one hit into build file locations.
+fn oracle_add_prod_origin(path string, content string, target string, vars BuildFlagVariables, local map[string]BuildFlagValue, hit ProdHit, mut origins []config.RelatedLocation) {
+	mut flag := content_offset(content, hit.flag)
+	if flag < 0 {
+		flag = concatenated_offset(content, target, vars, local, hit.flag)
+	}
+	if flag >= 0 {
+		origins << oracle_location('flag', path, content, flag, '-prod'.len, trace_prod_flag_message)
+	}
+	if hit.recipe != 0 {
+		recipe := content_offset(content, hit.recipe)
+		if recipe >= 0 {
+			origins << oracle_location('recipe', path, content, recipe, hit.recipe_len,
+				trace_prod_recipe_message)
+		}
+	}
+}
+
+// concatenated_offset maps an address inside a `+=` joined value back to the
+// assignment in the build file that contributed it.
+fn concatenated_offset(content string, target string, vars BuildFlagVariables, local map[string]BuildFlagValue, address u64) int {
+	for name, value in local {
+		base := u64(value.text.str)
+		if value.owned && address >= base && address - base < u64(value.text.len) {
+			mut parts := global_value_parts(content, name)
+			// The parts are views of content: free only the arrays.
+			mut scoped := []string{cap: parts.len + vars.scoped.len + 1}
+			for item in vars.scoped {
+				if item.target == target && item.assignment.name == name {
+					if item.assignment.op == '+=' && scoped.len == 0 {
+						if parts.len == 0 {
+							scoped << ''
+						}
+						scoped << parts
+					}
+					apply_value_part(item.assignment, mut scoped)
+				}
+			}
+			return oracle_part_offset(content, scoped, int(address - base))
+		}
+	}
+	for name, value in vars.global {
+		base := u64(value.text.str)
+		if value.owned && address >= base && address - base < u64(value.text.len) {
+			mut parts := global_value_parts(content, name)
+			return oracle_part_offset(content, parts, int(address - base))
+		}
+	}
+	return -1
+}
+
+// global_value_parts follows record_build_flag, keeping each contributing slice.
+fn global_value_parts(content string, name string) []string {
+	// Every part comes from its own line, so the line count bounds the size.
+	mut parts := []string{cap: content.count('\n') + 1}
+	mut pos := 0
+	for pos < content.len {
+		end := build_command_end(content, pos)
+		if content[pos] != `\t` {
+			line := trim_ascii_spaces(unsafe { content.substr_unsafe(pos, end) })
+			if a := build_assignment(line) {
+				if a.name == name {
+					apply_value_part(a, mut parts)
+				}
+			}
+		}
+		pos = end + 1
+	}
+	return parts
+}
+
+fn oracle_part_offset(content string, parts []string, offset int) int {
+	mut start := 0
+	for part in parts {
+		if offset >= start && offset < start + part.len {
+			return content_offset(content, u64(part.str) + u64(offset - start))
+		}
+		start += part.len + 1
+	}
+	return -1
+}
+
+fn oracle_recipe_uses_prod(command string, global map[string]BuildFlagValue, local map[string]BuildFlagValue, collect bool, mut hits []ProdHit) bool {
+	mut found := false
+	mut start := 0
+	for start < command.len {
+		end := next_build_shell_break(command, start)
+		part := unsafe { command.substr_unsafe(start, end) }
+		if args := build_compiler_args(part, true) {
+			mut flags := ProdScanFlags{
+				collect: collect
+			}
+			unsafe { flags.hits.flags.set(.noslices) }
+			vflags := local['VFLAGS'] or { global['VFLAGS'] }
+			if collect {
+				// VFLAGS applies without a reference: the command itself uses it.
+				word := compiler_word(part, args)
+				flags.recipe = u64(word.str)
+				flags.recipe_len = word.len
+			}
+			flags.scan_v_args(vflags.text, global, local, 0)
+			flags.recipe = 0
+			flags.scan_v_args(args, global, local, 0)
+			if flags.prod {
+				found = true
+				if !collect {
+					return true
+				}
+				hits << flags.hits
+			}
+			unsafe { flags.hits.free() }
+		}
+		if end < command.len && command[end] == `#` {
+			break
+		}
+		start = end + 1
+	}
+	return found
+}
+
+fn oracle_location(role string, path string, content string, offset int, length int, message string) config.RelatedLocation {
+	mut line := 1
+	mut line_start := 0
+	for i in 0 .. offset {
+		if content[i] == `\n` {
+			line++
+			line_start = i + 1
+		}
+	}
+	col := offset - line_start + 1
+	return config.RelatedLocation{
+		role:     role
+		file:     path.clone()
+		line:     line
+		col:      col
+		end_line: line
+		end_col:  col + length
+		message:  message
+	}
+}
+
+// OracleRead is what reading every command on its own, with its own copy of the
+// variables, finds in a build file.
+struct OracleRead {
+mut:
+	origins []string
+	fast    []int
+	lto     []int
+}
+
+fn oracle_read(content string) OracleRead {
+	vars := build_flag_variables(content)
+	mut out := OracleRead{}
+	mut origins := []config.RelatedLocation{}
+	mut target := ''
+	mut pos := 0
+	mut line := 1
+	for pos < content.len {
+		end := build_command_end(content, pos)
+		command := trim_ascii_spaces(unsafe { content.substr_unsafe(pos, end) })
+		if command.len > 0 && command[0] != `#` {
+			if vars.scoped.len > 0 {
+				target = recipe_target(content, pos, command, target)
+			}
+			local := scoped_build_flags(target, vars)
+			mut hits := []ProdHit{}
+			oracle_recipe_uses_prod(command, vars.global, local, true, mut hits)
+			for hit in hits {
+				oracle_add_prod_origin('Makefile', content, target, vars, local, hit, mut
+					origins)
+			}
+			if recipe_enables_fast_math(command, vars.global, local) {
+				out.fast << line
+			}
+			if recipe_enables_prod_lto(command, vars.global, local) {
+				out.lto << line
+			}
+		}
+		line += content[pos..end].count('\n') + 1
+		pos = end + 1
+	}
+	origins.sort_with_compare(compare_origins)
+	compact_origins(mut origins)
+	out.origins = origins.map(origin_text(it))
+	return out
+}
+
+fn origin_text(loc config.RelatedLocation) string {
+	return '${loc.role}:${loc.line}:${loc.col}:${loc.end_line}:${loc.end_col}:${loc.message}'
+}
+
+// assert_reads_match compares the indexed readers with the oracle and returns how
+// many places they found.
+fn assert_reads_match(content string, policy config.Policy) int {
+	want := oracle_read(content)
+	sources := {
+		'Makefile': content
+	}
+	analysis := analyze_build_prod(sources)
+	assert analysis.origins.map(origin_text(it)) == want.origins, content
+	assert build_prod_origins('Makefile', content).map(origin_text(it)) == want.origins, content
+	assert build_sources_use_prod(sources) == analysis.uses_prod, content
+	findings := check_build_file('Makefile', content, policy)
+	assert findings.filter(it.rule_id == 'build-fast-math-fp-conflict').map(it.line) == want.fast, content
+	assert findings.filter(it.rule_id == 'build-prod-lto-perf').map(it.line) == want.lto, content
+	return want.origins.len + want.fast.len + want.lto.len
+}
+
+fn gen_next(mut state []u32, limit int) int {
+	state[0] = state[0] * 1664525 + 1013904223
+	return int((state[0] >> 8) % u32(limit))
+}
+
+fn gen_pick(mut state []u32, words []string) string {
+	return words[gen_next(mut state, words.len)]
+}
+
+// gen_build_lines generates lines of the constructs that the build readers know.
+fn gen_build_lines(mut state []u32, lines int) string {
+	names := ['A', 'B', 'V', 'VFLAGS', 'CFLAGS', 'MODE_FLAGS']
+	ops := ['=', ':=', '::=', '+=', '+=', '+=', '?=']
+	words := ['-prod', '-prod', '-prod', '-g', '-cflags', '-ldflags', '-o', '-path', 'run', 'test',
+		'$(A)', '\${B}', '$(A)', '$(B)', '$(VFLAGS)', '$(CFLAGS)', '"-prod"', "'$(A)'", '"$(B) -prod"',
+		'"', "'", '\\', '#', ';', '&&', '|', '>&', 'x-prod', '-prod-x', '.', '$(', ')', 'v', '\r',
+		'-ffast-math', '-fno-fast-math', '-Ofast', '-ffinite-math-only', '/fp:fast', '/fp:strict',
+		'-fno-lto', '-flto', '-flto=thin', 'x.o', '-shared', '-no-prod-options', '"$(A)"', '$(NONE)']
+	starts := ['v', 'v', 'v', './v', '/usr/bin/v', '$(V)', '\${V}', '@v', '-v', '+v', 'env v',
+		'ccache v', 'FOO=1 v', "FOO='a b' v", 'FOO="a \\" b" v', 'echo v', 'cc', '$(CC)', 'v vet',
+		'v fmt', 'v run', 'cd x && v', 'true; v', '# v']
+	mut out := []string{cap: lines}
+	for _ in 0 .. lines {
+		mut line := ''
+		kind := gen_next(mut state, 10)
+		if kind < 4 {
+			line = gen_pick(mut state, ['', '', '', 't1: ', 't2: ', 't1:', 'export ', 'override ',
+				' ', '\t']) + gen_pick(mut state, names) + gen_pick(mut state, [' ', '']) +
+				gen_pick(mut state, ops)
+		} else if kind < 8 {
+			line = gen_pick(mut state, ['\t', '\t', '\t@', '', 't1: dep; ', '  ']) +
+				gen_pick(mut state, starts)
+		} else if kind == 8 {
+			line = gen_pick(mut state, ['t1:', 't2:', 't3: dep', 't1 : ', '', '#', '\r'])
+		}
+		for _ in 0 .. gen_next(mut state, 5) {
+			// vlint:allow(mem-loop-concat-alloc): released with the scratch arena
+			line += gen_pick(mut state, [' ', ' ', ' ', '\t', '']) + gen_pick(mut state, words)
+		}
+		out << line + gen_pick(mut state, ['\n', '\n', '\n', '\n', ' \\\n', '\r\n'])
+	}
+	return out.join('')
+}
+
+// gen_value_words writes words of a shared value: mostly references and flags, and
+// with the share of percent the words that change how the others are read.
+fn gen_value_words(mut state []u32, mut out []string, percent int, max int) {
+	names := ['A', 'B', 'C', 'S', 'VFLAGS', 'CFLAGS']
+	plain := ['-prod', '-prod', '-g', '-d', 'x', '.', '-fno-lto', '-flto', 'y.o', '-Ofast',
+		'-fno-fast-math']
+	odd := ['-cflags', '-o', '-path', 'run', 'test', '"', "'", '"-prod"', ';', '#', '\\', "'$(A)'",
+		'"$(B) -prod"']
+	for _ in 0 .. gen_next(mut state, max) {
+		kind := gen_next(mut state, 100)
+		if kind < percent {
+			out << ' ' + gen_pick(mut state, odd)
+		} else if kind < 55 {
+			out << ' ' + gen_pick(mut state, ['$(', '$(', '"$(']) + gen_pick(mut state, names) + ')'
+		} else {
+			out << ' ' + gen_pick(mut state, plain)
+		}
+	}
+}
+
+// gen_shared_values generates long shared values under targets that assign some of
+// their names; a large one passes the expansion limit, and a deep one the depth limit.
+fn gen_shared_values(mut state []u32, round int) string {
+	names := ['A', 'B', 'C', 'S', 'VFLAGS', 'CFLAGS']
+	ops := ['+=', '+=', '+=', '=', ':=', '?=']
+	percent := [0, 1, 3, 10][round % 4]
+	large := round % 50 == 0
+	// A large value writes a few thousand words.
+	mut out := []string{cap: 8192}
+	if large {
+		out << 'S = -d y\n'
+	}
+	if round % 7 == 0 {
+		for i in 0 .. 20 {
+			// vlint:allow(mem-loop-alloc): released with the scratch arena
+			out << 'X${i} += $(X${i + 1})' + gen_pick(mut state, ['', ' -prod']) + '\n'
+		}
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		out << 'X20 = -prod\nA += $(X${gen_next(mut state, 10)})\n'
+		if round % 14 == 0 {
+			// vlint:allow(mem-loop-alloc): released with the scratch arena
+			out << 't1: X${gen_next(mut state, 21)} = -Ofast\n'
+		}
+	}
+	targets := 1 + gen_next(mut state, 6)
+	for _ in 0 .. 4 + gen_next(mut state, if large { 90 } else { 40 }) {
+		kind := gen_next(mut state, 20)
+		if kind < 11 {
+			name := if large && gen_next(mut state, 3) > 0 {
+				'VFLAGS'
+			} else {
+				gen_pick(mut state, names)
+			}
+			out << name + ' +='
+			gen_value_words(mut state, mut out, percent, 5)
+			if large {
+				for _ in 0 .. gen_next(mut state, 30) {
+					out << ' $(S)'
+				}
+			}
+		} else if kind < 14 {
+			// vlint:allow(mem-loop-alloc): released with the scratch arena
+			out << 't${gen_next(mut state, targets)}: ' + gen_pick(mut state, names) + ' ' +
+				gen_pick(mut state, ops)
+			gen_value_words(mut state, mut out, percent, 4)
+		} else {
+			if gen_next(mut state, 2) == 0 {
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				out << 't${gen_next(mut state, targets)}:\n'
+			}
+			out << gen_pick(mut state, ['\tv', '\tv', '\tcc'])
+			gen_value_words(mut state, mut out, percent, 7)
+		}
+		out << gen_pick(mut state, ['\n', '\n', '\n', ' \\\n'])
+	}
+	return out.join('')
+}
+
+fn sanitized_build() bool {
+	mut found := false
+	for name in ['ASAN_OPTIONS', 'TSAN_OPTIONS']! {
+		value := os.getenv(name)
+		found = found || value != ''
+		unsafe { value.free() }
+	}
+	return found
+}
+
+fn oracle_policy() config.Policy {
+	return config.Policy{
+		rules: {
+			'build-fast-math-fp-conflict': config.Severity.warn
+			'build-prod-lto-perf':         config.Severity.warn
+		}
+	}
+}
+
+// The indexed readers share what commands and targets read alike: they must find what
+// reading every command on its own finds.
+fn test_indexed_readers_match_reading_every_command() {
+	rounds := if sanitized_build() { 100 } else { 600 }
+	policy := oracle_policy()
+	defer { unsafe { policy.rules.free() } }
+	mut state := [u32(1)]
+	defer { unsafe { state.free() } }
+	mut found := 0
+	for round in 0 .. rounds {
+		mut scratch := arena.new()
+		scratch.push()
+		found += assert_reads_match(gen_build_lines(mut state, 4 + round % 24), policy)
+		found += assert_reads_match(gen_shared_values(mut state, round), policy)
+		scratch.pop()
+		scratch.free()
+	}
+	assert found > rounds
+}
+
+// Thousands of targets add to a long shared value, or assign a name it reads, and one
+// target has thousands of recipes: the shared part is read once for all of them, by
+// the origin, fast-math and LTO readers alike.
+fn test_build_readers_read_a_shared_value_once() {
+	count := 3000
+	limit := if sanitized_build() { 120 * time.second } else { 1500 * time.millisecond }
+	policy := oracle_policy()
+	defer { unsafe { policy.rules.free() } }
+	for shape in ['own-value', 'read-name', 'one-target', 'long-value'] {
+		mut scratch := arena.new()
+		scratch.push()
+		mut shared := strings.new_builder(count * 48)
+		mut recipes := strings.new_builder(count * 48)
+		if shape == 'long-value' {
+			shared.writeln('VFLAGS = $(OPT)' + ' -d abc'.repeat(count))
+		}
+		for i in 0 .. count {
+			match shape {
+				'own-value' {
+					shared.writeln('VFLAGS += -d feature')
+					// vlint:allow(mem-loop-alloc): four shapes, released with the scratch arena
+					recipes.writeln('r${i}: VFLAGS += -prod\nr${i}:\n\tv -o app .')
+				}
+				'read-name' {
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					shared.writeln('O${i} = -d f${i}\nVFLAGS += $(O${i})')
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					recipes.writeln('r${i}: O${i % 100} = -prod\nr${i}:\n\tv -o app .')
+				}
+				'long-value' {
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					recipes.writeln('r${i}: OPT = -prod\nr${i}:\n\tv -o app .')
+				}
+				else {
+					shared.writeln('VFLAGS += -d feature')
+					recipes.writeln('all: VFLAGS += -prod\n\tv -o app .')
+				}
+			}
+		}
+		content := shared.str() + 'all:\n' + recipes.str()
+		mut watch := time.new_stopwatch()
+		origins := build_prod_origins('Makefile', content)
+		read_origins := watch.elapsed()
+		watch = time.new_stopwatch()
+		findings := check_build_file('Makefile', content, policy)
+		checked := watch.elapsed()
+		recipe_count := origins.count(it.role == 'recipe')
+		flag_count := origins.count(it.role == 'flag')
+		lto_count := findings.count(it.rule_id == 'build-prod-lto-perf')
+		scratch.pop()
+		scratch.free()
+		assert read_origins < limit, '${shape}: ${read_origins}'
+		assert checked < limit, '${shape}: ${checked}'
+		assert recipe_count == count, shape
+		assert flag_count == if shape == 'read-name' { 100 * (count / 100) } else { count }, shape
+		assert lto_count == count, shape
 	}
 }
