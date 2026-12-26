@@ -1311,56 +1311,61 @@ fn batch_flags(reach Reach, count int) []int {
 			holding[flag] << set
 		}
 	}
-	mut together := []map[int]bool{len: reach.sets.len} // Sets one reader has.
-	mut listed := map[string]bool{} // Lists of sets already entered in together.
+	// Readers with the same sets share one list: its first reader stands for it.
+	mut known := map[string]int{}
+	mut lists := []int{cap: reach.readers.len}
+	mut list_of := []int{len: reach.readers.len}
+	mut listing := [][]int{len: reach.sets.len} // Lists that have a set.
 	for r, reader in reach.readers {
 		for flag in reader.own {
 			writing[flag] << r
 		}
 		// vlint:allow(mem-loop-alloc): released with the comparison arena
-		list := int_key(reader.sets)
-		if list !in listed {
-			listed[list] = true
-			for a in reader.sets {
-				for b in reader.sets {
-					together[a][b] = true
-				}
-			}
+		key := int_key(reader.sets)
+		if list := known[key] {
+			list_of[r] = list
+			continue
 		}
+		known[key] = lists.len
+		list_of[r] = lists.len
+		for set in reader.sets {
+			listing[set] << lists.len
+		}
+		lists << r
 	}
-	full := (u64(1) << max_flag_batches) - 1
 	mut batch := []int{len: count, init: -1}
-	mut in_set := []u64{len: reach.sets.len}
+	mut in_list := []u64{len: lists.len} // Lanes of the flag lines in the sets of a list.
 	mut in_reader := []u64{len: reach.readers.len} // Own flag lines only.
-	mut beside := []u64{len: reach.sets.len} // Own flag lines of the readers of a set.
+	mut near := []u64{len: reach.sets.len} // Lanes that the readers of a set reach.
 	for flag in 0 .. count {
 		mut taken := u64(0)
 		for set in holding[flag] {
-			taken |= beside[set]
-			for other, _ in together[set] {
-				taken |= in_set[other]
-			}
-			if taken == full {
-				break
-			}
+			taken |= near[set]
 		}
 		for r in writing[flag] {
-			taken |= in_reader[r]
-			for set in reach.readers[r].sets {
-				taken |= in_set[set]
-			}
+			taken |= in_reader[r] | in_list[list_of[r]]
 		}
 		for lane in 0 .. max_flag_batches {
 			bit := u64(1) << lane
 			if taken & bit == 0 {
 				batch[flag] = lane
+				// The flag lines of a set that a list has take distinct lanes, and so do
+				// those of a reader, so neither loop runs more than once per lane for one.
 				for set in holding[flag] {
-					in_set[set] |= bit
+					for list in listing[set] {
+						// A lane reaches the sets of a list once.
+						if in_list[list] & bit == 0 {
+							in_list[list] |= bit
+							for other in reach.readers[lists[list]].sets {
+								near[other] |= bit
+							}
+						}
+					}
 				}
 				for r in writing[flag] {
 					in_reader[r] |= bit
 					for set in reach.readers[r].sets {
-						beside[set] |= bit
+						near[set] |= bit
 					}
 				}
 				break
@@ -1585,6 +1590,21 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 	return out
 }
 
+// has_flag searches a set of flag lines, which add_set keeps sorted.
+fn has_flag(set []int, flag int) bool {
+	mut low := 0
+	mut high := set.len
+	for low < high {
+		middle := (low + high) / 2
+		if set[middle] < flag {
+			low = middle + 1
+		} else {
+			high = middle
+		}
+	}
+	return low < set.len && set[low] == flag
+}
+
 // fast_recipe locates the reference through which a command takes the flag line, or
 // its first word when the variable applies without being referenced.
 fn (file BuildFile) fast_recipe(path string, index int, locs []config.RelatedLocation, line int, mut variables VariableIndex) config.RelatedLocation {
@@ -1617,7 +1637,7 @@ fn (file BuildFile) fast_recipe(path string, index int, locs []config.RelatedLoc
 		// vlint:allow(mem-loop-alloc): released with the comparison arena
 		named := [text[i + 2..close]]
 		sets := variables.reached_sets(named, command.target)
-		if sets.any(wanted in variables.sets[it]) {
+		if sets.any(has_flag(variables.sets[it], wanted)) {
 			start = i
 			end = close + 1
 			break
@@ -1666,19 +1686,42 @@ struct ProdValue {
 	text   string
 	parts  []string // Views of the file, joined by one blank in text.
 	starts []int
+mut:
+	cuts  []int // Ends of the units: pieces of text that read the same on their own.
+	node  int   // First cache node of the units.
+	open  bool  // A quoted word runs past the end.
+	after bool  // A target value that follows the global value of its variable.
+}
+
+// ProdRead is what reading some units of a value did, so that it is not done again.
+struct ProdRead {
+	budget  int // Expansions left before.
+	left    int // Expansions left after.
+	expect  bool
+	prod    bool
+	stopped bool // `run` or `test` ended the value.
+	tainted bool // It resolved a name that the target of the read assigns itself.
+	// Else the names it resolved that some target assigns.
+	names map[string]bool
 }
 
 struct ProdScan {
 	content string
 	global  map[string]ProdValue
+	scoped  map[string]bool // Names that some target assigns.
 mut:
 	local         map[string]ProdValue
+	context       int // Number of the target of local, or 0 without one.
 	out           ProdOrigins
 	recipe        int = -1 // Word using the variable being scanned; -1 in recipe text.
 	recipe_len    int
 	prod          bool
 	expect_cflags bool
 	expansions    int
+	nodes         int
+	tainted       bool // The read in progress depends on the current target.
+	names         map[string]bool
+	reads         map[u64]ProdRead
 }
 
 fn prod_value(parts []string) ProdValue {
@@ -1688,7 +1731,56 @@ fn prod_value(parts []string) ProdValue {
 		starts << at
 		at += part.len + 1
 	}
-	return ProdValue{parts.join(' '), parts, starts}
+	return ProdValue{
+		text:   parts.join(' ')
+		parts:  parts
+		starts: starts
+	}
+}
+
+// prod_variable is the value of a variable, cut into units between parts that no
+// quoted word spans.
+fn prod_variable(parts []string, node int) ProdValue {
+	mut value := prod_value(parts)
+	text := value.text
+	mut cuts := []int{cap: parts.len + 1}
+	cuts << 0
+	mut part := 1
+	mut at := 0
+	for at < text.len {
+		// Every quote that closes no word opens one.
+		if text[at] !in [`'`, `"`] {
+			at++
+			continue
+		}
+		mut end := at + 1
+		for end < text.len && text[end] != text[at] {
+			end++
+		}
+		for part < value.starts.len && value.starts[part] <= end {
+			if value.starts[part] <= at {
+				cuts << value.starts[part]
+			}
+			part++
+		}
+		if end == text.len {
+			value.open = true
+		}
+		at = end + 1
+	}
+	for part < value.starts.len && value.starts[part] < text.len {
+		cuts << value.starts[part]
+		part++
+	}
+	cuts << text.len
+	value.cuts = cuts
+	value.node = node
+	return value
+}
+
+// prod_nodes is how many cache nodes the tree over the units of a value can need.
+fn prod_nodes(value ProdValue) int {
+	return 4 * value.cuts.len
 }
 
 fn prod_trim(s string) string {
@@ -1753,26 +1845,43 @@ fn apply_prod_part(a ProdAssignment, mut parts []string) {
 	parts << a.value
 }
 
-// prod_target_values are the variables as the recipes of one target see them.
-fn prod_target_values(items []ProdAssignment, global map[string]ProdValue) map[string]ProdValue {
+// target_values are the variables that one target assigns, as its recipes see them.
+// A value that only adds to the global one does not copy it: every target shares it.
+fn (mut scan ProdScan) target_values(items []ProdAssignment) map[string]ProdValue {
 	mut parts := map[string][]string{}
+	mut after := map[string]bool{}
 	for a in items {
 		if a.name !in parts {
 			mut first := []string{}
 			if a.op == '+=' {
-				if value := global[a.name] {
-					first << value.parts
+				if value := scan.global[a.name] {
+					// An open quoted word takes in what follows: read them as one.
+					if value.open {
+						first << value.parts
+					} else {
+						after[a.name] = true
+					}
 				} else {
 					first << ''
 				}
 			}
 			parts[a.name] = first
 		}
+		if a.op == '?=' {
+			if after[a.name] {
+				continue
+			}
+		} else if a.op != '+=' {
+			after[a.name] = false
+		}
 		apply_prod_part(a, mut parts[a.name])
 	}
 	mut out := map[string]ProdValue{}
 	for name, list in parts {
-		out[name] = prod_value(list)
+		mut value := prod_variable(list, scan.nodes)
+		value.after = after[name]
+		scan.nodes += prod_nodes(value)
+		out[name] = value
 	}
 	return out
 }
@@ -1904,14 +2013,124 @@ fn (mut scan ProdScan) add_recipe(offset int, len int) {
 	scan.out.last = end
 }
 
-// scan_value reads V arguments, expanding the variables written as whole words.
-fn (mut scan ProdScan) scan_value(value ProdValue, depth int) {
-	if depth > 16 {
+// scan_variable reads the value that a reference, or VFLAGS, stands for.
+fn (mut scan ProdScan) scan_variable(name string, value ProdValue, depth int) {
+	// An empty value, as of a variable never assigned, has nothing to read.
+	if depth > 16 || (!value.after && value.text == '') {
 		return
 	}
+	if value.after {
+		shared := scan.global[name] or { ProdValue{} }
+		if scan.scan_units(shared, 0, shared.cuts.len - 1, 1, depth) {
+			return
+		}
+	}
+	scan.scan_units(value, 0, value.cuts.len - 1, 1, depth)
+}
+
+// scan_units reads the units low..high of a value and reports whether `run` or `test`
+// ended it. A read is made once for the targets that resolve its names alike, and read
+// again only along the units where a target or the expansion limit makes a difference.
+fn (mut scan ProdScan) scan_units(value ProdValue, low int, high int, node int, depth int) bool {
+	key := u64(value.node + node) << 6 | u64(depth) << 1 | u64(scan.expect_cflags)
+	if read := scan.reads[key] {
+		if scan.fits(read) && !scan.overrides(read.names) {
+			return scan.repeat(read)
+		}
+	}
+	// Reads that depend on the assignments of a target are kept for that target.
+	own := u64(scan.context) << 40 | key
+	if scan.context > 0 {
+		if read := scan.reads[own] {
+			if scan.fits(read) {
+				return scan.repeat(read)
+			}
+		}
+	}
+	budget := scan.expansions
+	prod := scan.prod
+	tainted := scan.tainted
+	mut outer := scan.names.move()
+	scan.names = map[string]bool{}
+	scan.prod = false
+	scan.tainted = false
+	stopped := if high - low == 1 {
+		scan.scan_words(value, value.cuts[low], value.cuts[high], depth)
+	} else {
+		middle := (low + high) / 2
+		scan.scan_units(value, low, middle, 2 * node, depth)
+			|| scan.scan_units(value, middle, high, 2 * node + 1, depth)
+	}
+	// A read around a dependent one depends too: its names are never asked for.
+	if !scan.tainted {
+		for name, _ in scan.names {
+			outer[name] = true
+		}
+	}
+	scan.reads[if scan.tainted { own } else { key }] = ProdRead{
+		budget:  budget
+		left:    scan.expansions
+		expect:  scan.expect_cflags
+		prod:    scan.prod
+		stopped: stopped
+		tainted: scan.tainted
+		names:   scan.names.move()
+	}
+	scan.names = outer.move()
+	scan.prod = scan.prod || prod
+	scan.tainted = scan.tainted || tainted
+	return stopped
+}
+
+// fits reports whether the expansion limit cuts a read at the same place again.
+fn (scan &ProdScan) fits(read ProdRead) bool {
+	return scan.expansions == read.budget
+		|| (read.left > 0 && scan.expansions > read.budget - read.left)
+}
+
+// overrides reports whether the current target assigns one of the names.
+fn (scan &ProdScan) overrides(names map[string]bool) bool {
+	if names.len <= scan.local.len {
+		for name, _ in names {
+			if name in scan.local {
+				return true
+			}
+		}
+	} else {
+		for name, _ in scan.local {
+			if name in names {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// repeat applies an earlier read. Its -prod words are already recorded; only the recipe
+// word that uses them can be new.
+fn (mut scan ProdScan) repeat(read ProdRead) bool {
+	scan.expansions -= read.budget - read.left
+	scan.expect_cflags = read.expect
+	if read.prod {
+		scan.prod = true
+		scan.add_recipe(scan.recipe, scan.recipe_len)
+	}
+	if read.tainted {
+		scan.tainted = true
+	} else if !scan.tainted {
+		for name, _ in read.names {
+			scan.names[name] = true
+		}
+	}
+	return read.stopped
+}
+
+// scan_words reads V arguments, expanding the variables written as whole words, and
+// reports whether `run` or `test` ended them.
+fn (mut scan ProdScan) scan_words(value ProdValue, from int, to int, depth int) bool {
 	text := value.text
-	mut start := 0
-	for start < text.len {
+	mut start := from
+	for start < to {
 		if text[start] in [` `, `\t`, `\n`, `\r`, `\\`] {
 			start++
 			continue
@@ -1920,7 +2139,7 @@ fn (mut scan ProdScan) scan_value(value ProdValue, depth int) {
 		quoted := quote in [`'`, `"`]
 		word_start := if quoted { start + 1 } else { start }
 		mut end := word_start
-		for end < text.len && (if quoted {
+		for end < to && (if quoted {
 			text[end] != quote
 		} else {
 			!prod_word_break(text[end])
@@ -1931,8 +2150,15 @@ fn (mut scan ProdScan) scan_value(value ProdValue, depth int) {
 		start = if quoted || end == start { end + 1 } else { end }
 		if scan.expansions > 0 && reference_end(word, 0) == word.len - 1 && word.len > 2 {
 			name := unsafe { word.substr_unsafe(2, word.len - 1) }
+			if name in scan.scoped {
+				if name in scan.local {
+					scan.tainted = true
+				} else {
+					scan.names[name] = true
+				}
+			}
 			variable := scan.local[name] or { scan.global[name] }
-			if variable.text != '' {
+			if variable.after || variable.text != '' {
 				scan.expansions--
 				if quoted && scan.expect_cflags {
 					scan.expect_cflags = false
@@ -1942,7 +2168,7 @@ fn (mut scan ProdScan) scan_value(value ProdValue, depth int) {
 						scan.recipe = scan.offset(value, word_start)
 						scan.recipe_len = word.len
 					}
-					scan.scan_value(variable, depth + 1)
+					scan.scan_variable(name, variable, depth + 1)
 					if outer {
 						scan.recipe = -1
 					}
@@ -1962,9 +2188,10 @@ fn (mut scan ProdScan) scan_value(value ProdValue, depth int) {
 				scan.add_recipe(scan.recipe, scan.recipe_len)
 			}
 		} else if word in ['run', 'test'] {
-			break
+			return true
 		}
 	}
+	return false
 }
 
 // scan_command reads every v command of one logical line.
@@ -1985,10 +2212,11 @@ fn (mut scan ProdScan) scan_command(command string) {
 			scan.recipe = int(u64(part.str) - u64(scan.content.str)) + word
 			scan.recipe_len = last - word
 			vflags := scan.local['VFLAGS'] or { scan.global['VFLAGS'] }
-			scan.scan_value(vflags, 0)
+			scan.scan_variable('VFLAGS', vflags, 0)
 			scan.recipe = -1
-			text := [unsafe { part.substr_unsafe(args, part.len) }]
-			scan.scan_value(prod_value(text), 0)
+			rest := [unsafe { part.substr_unsafe(args, part.len) }]
+			text := prod_value(rest)
+			scan.scan_words(text, 0, text.text.len, 0)
 		}
 		if end < command.len && command[end] == `#` {
 			break
@@ -2020,14 +2248,26 @@ fn prod_origins(content string) ProdOrigins {
 		pos = end + 1
 	}
 	mut global := map[string]ProdValue{}
+	mut nodes := 0
 	for name, parts in assigned {
-		global[name] = prod_value(parts)
+		value := prod_variable(parts, nodes)
+		nodes += prod_nodes(value)
+		global[name] = value
+	}
+	mut targeted := map[string]bool{}
+	for _, items in scoped {
+		for a in items {
+			targeted[a.name] = true
+		}
 	}
 	mut scan := ProdScan{
 		content: content
 		global:  global
+		scoped:  targeted
+		nodes:   nodes
 	}
 	mut values := map[string]map[string]ProdValue{} // Per target, made on first use.
+	mut contexts := map[string]int{}
 	mut target := ''
 	pos = 0
 	for pos < content.len {
@@ -2046,11 +2286,14 @@ fn prod_origins(content string) ProdOrigins {
 			}
 			if items := scoped[target] {
 				if target !in values {
-					values[target] = prod_target_values(items, global)
+					values[target] = scan.target_values(items)
+					contexts[target] = values.len
 				}
 				scan.local = unsafe { values[target] }
+				scan.context = contexts[target]
 			} else {
 				scan.local = map[string]ProdValue{}
+				scan.context = 0
 			}
 			scan.scan_command(command)
 		}

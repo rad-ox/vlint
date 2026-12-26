@@ -1306,6 +1306,47 @@ fn cmp_next(mut state []u32, limit int) int {
 	return int((state[0] >> 8) % u32(limit))
 }
 
+// cmp_assert_origins checks that the comparison names the -prod lines and recipe words
+// that rules names, and returns the number of recipe words.
+fn cmp_assert_origins(content string) int {
+	mut newlines := []int{cap: content.len}
+	for i, c in content {
+		if c == `\n` {
+			newlines << i
+		}
+	}
+	origins := prod_origins(content)
+	mut flags := map[int]bool{}
+	for offset, _ in origins.flags {
+		flags[line_of_offset(newlines, offset)] = true
+	}
+	mut got := flags.keys()
+	got.sort()
+	mut recipes := []string{cap: origins.recipes.len}
+	for word in origins.recipes {
+		line := line_of_offset(newlines, word.offset)
+		col := word.offset - if line > 1 { newlines[line - 2] } else { -1 }
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		recipes << '${line}:${col}:${col + word.len}:${prod_variable_message}'
+	}
+	named := origin_rules.analyze_build_prod({
+		'Makefile': content
+	}).origins
+	mut want := []int{cap: named.len}
+	mut want_recipes := []string{cap: named.len}
+	for loc in named {
+		if loc.role == prod_flag_role {
+			want << loc.line
+		} else {
+			// vlint:allow(mem-loop-alloc): released with the scratch arena
+			want_recipes << '${loc.line}:${loc.col}:${loc.end_col}:${loc.message}'
+		}
+	}
+	assert got == want, content
+	assert recipes == want_recipes, content
+	return recipes.len
+}
+
 // The comparison places -prod through its own indexed pass: it must name the lines and
 // recipe words that rules names.
 fn test_compare_prod_origins_match_the_rules() {
@@ -1315,47 +1356,266 @@ fn test_compare_prod_origins_match_the_rules() {
 	for round in 0 .. 3000 {
 		mut scratch := arena.new()
 		scratch.push()
-		content := cmp_origin_makefile(mut state, 4 + round % 24)
-		mut newlines := []int{cap: content.len}
-		for i, c in content {
-			if c == `\n` {
-				newlines << i
-			}
-		}
-		origins := prod_origins(content)
-		mut flags := map[int]bool{}
-		for offset, _ in origins.flags {
-			flags[line_of_offset(newlines, offset)] = true
-		}
-		mut got := flags.keys()
-		got.sort()
-		mut recipes := []string{cap: origins.recipes.len}
-		for word in origins.recipes {
-			line := line_of_offset(newlines, word.offset)
-			col := word.offset - if line > 1 { newlines[line - 2] } else { -1 }
-			// vlint:allow(mem-loop-alloc): released with the scratch arena
-			recipes << '${line}:${col}:${col + word.len}:${prod_variable_message}'
-		}
-		named := origin_rules.analyze_build_prod({
-			'Makefile': content
-		}).origins
-		mut want := []int{cap: named.len}
-		mut want_recipes := []string{cap: named.len}
-		for loc in named {
-			if loc.role == prod_flag_role {
-				want << loc.line
-			} else {
-				// vlint:allow(mem-loop-alloc): released with the scratch arena
-				want_recipes << '${loc.line}:${loc.col}:${loc.end_col}:${loc.message}'
-			}
-		}
-		assert got == want, content
-		assert recipes == want_recipes, content
-		found += recipes.len
+		found += cmp_assert_origins(cmp_origin_makefile(mut state, 4 + round % 24))
 		scratch.pop()
 		scratch.free()
 	}
 	assert found > 3000 / 10
+}
+
+// cmp_value_words writes words of a shared value: mostly references and -prod, and with
+// the share of percent the words that change how the others are read.
+fn cmp_value_words(mut state []u32, mut out strings.Builder, percent int, max int) {
+	names := ['A', 'B', 'C', 'S', 'VFLAGS', 'CFLAGS']
+	plain := ['-prod', '-prod', '-g', '-d', 'x', '.']
+	odd := ['-cflags', '-o', '-path', 'run', 'test', '"', "'", '"-prod"', ';', '#', '\\', "'$(A)'",
+		'"$(B) -prod"']
+	for _ in 0 .. cmp_next(mut state, max) {
+		out.write_string(' ')
+		kind := cmp_next(mut state, 100)
+		if kind < percent {
+			out.write_string(odd[cmp_next(mut state, odd.len)])
+		} else if kind < 55 {
+			out.write_string(['$(', '$(', '"$('][cmp_next(mut state, 3)])
+			out.write_string(names[cmp_next(mut state, names.len)])
+			out.write_string(')')
+		} else {
+			out.write_string(plain[cmp_next(mut state, plain.len)])
+		}
+	}
+}
+
+// cmp_shared_makefile generates long shared values under targets that assign some of
+// their names; a large one passes the expansion limit, and a deep one the depth limit.
+fn cmp_shared_makefile(mut state []u32, round int) string {
+	names := ['A', 'B', 'C', 'S', 'VFLAGS', 'CFLAGS']
+	ops := ['+=', '+=', '+=', '=', ':=', '?=']
+	percent := [0, 1, 3, 10][round % 4]
+	large := round % 50 == 0
+	mut out := strings.new_builder(8192)
+	defer { unsafe { out.free() } }
+	if large {
+		out.writeln('S = -d y')
+	}
+	if round % 7 == 0 {
+		for i in 0 .. 20 {
+			// vlint:allow(mem-loop-alloc): released with the scratch arena
+			out.writeln('X${i} += $(X${i + 1})' + ['', ' -prod'][cmp_next(mut state, 2)])
+		}
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		out.writeln('X20 = -prod\nA += $(X${cmp_next(mut state, 10)})')
+	}
+	targets := 1 + cmp_next(mut state, 6)
+	for _ in 0 .. 4 + cmp_next(mut state, if large { 90 } else { 40 }) {
+		kind := cmp_next(mut state, 20)
+		if kind < 11 {
+			name := if large && cmp_next(mut state, 3) > 0 {
+				'VFLAGS'
+			} else {
+				names[cmp_next(mut state, names.len)]
+			}
+			out.write_string(name)
+			out.write_string(' +=')
+			cmp_value_words(mut state, mut out, percent, 5)
+			if large {
+				for _ in 0 .. cmp_next(mut state, 30) {
+					out.write_string(' $(S)')
+				}
+			}
+		} else if kind < 14 {
+			// vlint:allow(mem-loop-alloc): released with the scratch arena
+			out.write_string('t${cmp_next(mut state, targets)}: ')
+			out.write_string(names[cmp_next(mut state, names.len)])
+			out.write_string(' ')
+			out.write_string(ops[cmp_next(mut state, ops.len)])
+			cmp_value_words(mut state, mut out, percent, 4)
+		} else {
+			if cmp_next(mut state, 2) == 0 {
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				out.writeln('t${cmp_next(mut state, targets)}:')
+			}
+			out.write_string('\tv')
+			cmp_value_words(mut state, mut out, percent, 7)
+		}
+		out.write_string(['\n', '\n', '\n', ' \\\n'][cmp_next(mut state, 4)])
+	}
+	return out.str()
+}
+
+// Targets share the reads of a long value: what a target assigns, a quoted word that
+// spans assignments and the expansion limit must still read as rules reads them.
+fn test_compare_shared_prod_origins_match_the_rules() {
+	mut state := [u32(7)]
+	defer { unsafe { state.free() } }
+	mut found := 0
+	for round in 0 .. 300 {
+		mut scratch := arena.new()
+		scratch.push()
+		found += cmp_assert_origins(cmp_shared_makefile(mut state, round))
+		scratch.pop()
+		scratch.free()
+	}
+	assert found > 300
+}
+
+// cmp_scaling_limit is for work that takes a tenth of it or less, and many times it
+// when done again for every recipe or variable. Sanitizers are several times slower.
+fn cmp_scaling_limit() time.Duration {
+	sanitized := os.getenv('ASAN_OPTIONS') != '' || os.getenv('TSAN_OPTIONS') != ''
+	return if sanitized { cmp_time_limit } else { 1500 * time.millisecond }
+}
+
+// Thousands of targets add to a long shared value, or assign a name it reads, and one
+// target has thousands of recipes: the shared part is read once for all of them.
+fn test_compare_prod_origins_read_a_shared_value_once() {
+	count := 3000
+	for shape in ['own-value', 'read-name', 'one-target'] {
+		mut scratch := arena.new()
+		scratch.push()
+		mut shared := strings.new_builder(count * 48)
+		mut recipes := strings.new_builder(count * 48)
+		for i in 0 .. count {
+			match shape {
+				'own-value' {
+					shared.writeln('VFLAGS += -d feature')
+					// vlint:allow(mem-loop-alloc): three shapes, released with the scratch arena
+					recipes.writeln('r${i}: VFLAGS += -prod\nr${i}:\n\tv -o app .')
+				}
+				'read-name' {
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					shared.writeln('O${i} = -d f${i}\nVFLAGS += $(O${i})')
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					recipes.writeln('r${i}: O${i % 100} = -prod\nr${i}:\n\tv -o app .')
+				}
+				else {
+					shared.writeln('VFLAGS += -d feature')
+					recipes.writeln('all: VFLAGS += -prod\n\tv -o app .')
+				}
+			}
+		}
+		content := shared.str() + 'all:\n' + recipes.str()
+		watch := time.new_stopwatch()
+		origins := prod_origins(content)
+		elapsed := watch.elapsed()
+		limit := cmp_scaling_limit()
+		found := origins.recipes.len
+		lines := origins.flags.len
+		scratch.pop()
+		scratch.free()
+		assert elapsed < limit, '${shape}: ${elapsed}'
+		assert found == count, shape
+		assert lines == if shape == 'read-name' { 100 * (count / 100) } else { count }, shape
+	}
+}
+
+// cmp_first_free_lanes is batch_flags written from its rule: each flag line takes the
+// first lane that no flag line reached by one of its readers has taken.
+fn cmp_first_free_lanes(reach Reach, count int) []int {
+	reached := reach.readers.map(fn [reach] (r FlagReader) []int {
+		mut flags := r.own.clone()
+		for set in r.sets {
+			flags << reach.sets[set]
+		}
+		return flags
+	})
+	mut lanes := []int{len: count, init: -1}
+	for flag in 0 .. count {
+		mut taken := map[int]bool{}
+		for flags in reached {
+			if flag in flags {
+				for other in flags {
+					taken[lanes[other]] = true
+				}
+			}
+		}
+		for lane in 0 .. max_flag_batches {
+			if lane !in taken {
+				lanes[flag] = lane
+				break
+			}
+		}
+	}
+	return lanes
+}
+
+// Lanes are the first free ones in flag order, and thousands of sets in one reader are
+// not paired with each other.
+fn test_compare_batch_flags_takes_the_first_free_lane() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	mut state := [u32(3)]
+	for round in 0 .. 2000 {
+		count := 1 + cmp_next(mut state, 30)
+		mut reach := Reach{}
+		for _ in 0 .. cmp_next(mut state, 8) {
+			mut set := []int{cap: count}
+			for flag in 0 .. count {
+				if cmp_next(mut state, 4) == 0 {
+					set << flag
+				}
+			}
+			reach.sets << set
+		}
+		for r in 0 .. 1 + cmp_next(mut state, 10) {
+			mut sets := []int{cap: reach.sets.len}
+			for set in 0 .. reach.sets.len {
+				if cmp_next(mut state, 3) == 0 {
+					sets << set
+				}
+			}
+			// A flag line is written by one command.
+			own := if r < count && cmp_next(mut state, 2) == 0 { [r] } else { []int{} }
+			reach.readers << FlagReader{own, sets}
+		}
+		assert batch_flags(reach, count) == cmp_first_free_lanes(reach, count), round.str()
+	}
+	count := 4000
+	mut wide := Reach{
+		sets: [][]int{len: count, init: [index]}
+	}
+	wide.readers << FlagReader{[]int{}, []int{len: count, init: index}}
+	watch := time.new_stopwatch()
+	lanes := batch_flags(wide, count)
+	elapsed := watch.elapsed()
+	assert elapsed < cmp_scaling_limit(), elapsed.str()
+	assert lanes == []int{len: count, init: if index < max_flag_batches { index } else { -1 }}
+}
+
+// A recipe with many references in front of its flag variable searches the flag lines
+// of each, it does not scan them.
+fn test_compare_fast_recipe_searches_long_flag_sets() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	count := 12000
+	mut makefile := strings.new_builder(count * 32)
+	makefile.writeln('FAST = -ffast-math')
+	for _ in 0 .. count {
+		makefile.writeln('OTHER += -Ofast')
+	}
+	others := '$(OTHER) '.repeat(count)
+	makefile.writeln('all:\n\tv ${others}$(FAST) .')
+	file := index_build_file(makefile.str())
+	words := flag_words(file.code, flag_tokens(fast_math_rule))
+	locs := flag_lines('Makefile', words)
+	mut own := map[int][]int{}
+	for i, loc in locs {
+		own[file.line_of[loc.line - 1]] << i
+	}
+	mut index := file.variable_index(own)
+	recipe := file.line_of[count + 2]
+	watch := time.new_stopwatch()
+	mut found := []config.RelatedLocation{cap: 3}
+	for _ in 0 .. 3 {
+		found << file.fast_recipe('Makefile', recipe, locs, 1, mut index)
+	}
+	elapsed := watch.elapsed()
+	assert elapsed < cmp_scaling_limit(), elapsed.str()
+	col := '\tv '.len + others.len + 1
+	assert found.all(it.line == count + 3 && it.col == col && it.end_col == col + '$(FAST)'.len)
 }
 
 // A shared variable is walked only along what leads to a flag line, however many
