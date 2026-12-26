@@ -1005,7 +1005,7 @@ fn scoped_shape(shape string, count int) string {
 	}
 	for i in 0 .. count {
 		match shape {
-			'aliases', 'unrelated', 'mixed', 'replaced' {
+			'aliases', 'indirect', 'unrelated', 'mixed', 'replaced' {
 				// vlint:allow(mem-loop-alloc): released with the scratch arena
 				shared.writeln('F${i} = $(OPT) -d feature${i}\nVFLAGS += $(F${i})')
 				// The second shape also gives every target a value of its own.
@@ -1017,8 +1017,15 @@ fn scoped_shape(shape string, count int) string {
 					'mixed', 'replaced' { 'r${i}: U = -d u${i}\n' }
 					else { '' }
 				}
+				// Each target its own global value, also through another one.
 				// vlint:allow(mem-loop-alloc): released with the scratch arena
-				recipes.writeln('r${i}: OPT = -prod\n${other}r${i}:\n\tv -o app .')
+				suffix := if shape == 'indirect' { ' -d $(E${i})' } else { '' }
+				if shape == 'indirect' {
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					recipes.writeln('D${i} = u${i}\nE${i} = $(D${i})')
+				}
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				recipes.writeln('r${i}: OPT = -prod${suffix}\n${other}r${i}:\n\tv -o app .')
 			}
 			'quoted-list' {
 				// vlint:allow(mem-loop-alloc): released with the scratch arena
@@ -1049,7 +1056,7 @@ fn scoped_shape(shape string, count int) string {
 fn test_build_readers_keep_shared_scoped_reads_linear() {
 	count := 4000
 	limit := if sanitized_build() { 120 * time.second } else { 1500 * time.millisecond }
-	for shape in ['aliases', 'unrelated', 'mixed', 'replaced', 'quoted-list', 'distinct'] {
+	for shape in ['aliases', 'indirect', 'unrelated', 'mixed', 'replaced', 'quoted-list', 'distinct'] {
 		mut scratch := arena.new()
 		scratch.push()
 		content := scoped_shape(shape, count)
@@ -1106,6 +1113,100 @@ fn test_origins_of_shared_reads_stay_on_the_lines_of_each_target() {
 			}
 			assert assert_reads_match(chain, policy) > 0, chain
 		}
+	}
+}
+
+// gen_named_globals writes targets that each name global values of their own, which
+// read alike or not: through another name, in a cycle, empty, with a flag, or assigned
+// by a target after all. A large one runs out of expansions inside them.
+fn gen_named_globals(mut state []u32, round int) string {
+	leaves := ['', 'u', 'w', '-d u', '-prod', '-g', '-fno-lto', '-flto', 'x.o', '-Ofast',
+		'-fno-fast-math', 'run', '-cflags', '-o', '"-flto"', '-cflags "', '$(NONE)', '$(G0)', '$(G1)',
+		'"$(G1)"', '$(OPT)', '$(G2) $(G3)', '$(G3) $(G2)']
+	count := 3 + gen_next(mut state, 4)
+	mut out := []string{cap: 2048}
+	for i in 0 .. 4 {
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		out << 'G${i} = ' + gen_pick(mut state, ['-flto', '-fno-lto', '-Ofast', '-d g', 'x.o',
+			'']) +
+			'\n'
+	}
+	out << 'P = -prod\n'
+	for i in 0 .. count {
+		// A few kinds of value, so that names often read alike.
+		mut value := gen_pick(mut state, leaves)
+		if gen_next(mut state, 3) == 0 {
+			// vlint:allow(mem-loop-concat-alloc): released with the scratch arena
+			value += ' ' + gen_pick(mut state, leaves)
+		}
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		out << 'D${i} = ${value}\n'
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		wrap := gen_pick(mut state, ['$(D${i})', '$(D${i})', '"$(D${i})"', '$(E${i}) $(D${i})',
+			// vlint:allow(mem-loop-alloc): released with the scratch arena
+			'$(D${i}) -flto', '$(OPT)', '$(G0) $(P)'])
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		out << 'E${i} = ${wrap}\n'
+	}
+	mut shared := 'VFLAGS = $(F)'
+	if round % 3 == 0 {
+		// Enough references to pass the expansion limit part of the way.
+		shared += ' $(S)'.repeat(495 + gen_next(mut state, 20))
+		out << 'S = -d s\n'
+	}
+	before := gen_pick(mut state, ['', '-cflags', '-o', '-d'])
+	out << 'F = ${before} $(OPT) ' + gen_pick(mut state, ['', '-prod', '-flto', '-fno-lto']) + '\n' +
+		shared + '\nCFLAGS = $(OPT)\n'
+	for i in 0 .. count {
+		name := gen_pick(mut state, ['D', 'E'])
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		word := gen_pick(mut state, ['$(${name}${i})', '$(${name}${i})', '"$(${name}${i})"'])
+		head := gen_pick(mut state, ['-prod', '-cflags', '-o', '-d', ''])
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		tail := gen_pick(mut state, ['', '-prod', '-flto', '$(E${gen_next(mut state, count)})'])
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		out << 't${i}: OPT = ${head} ${word} ${tail}\nt${i}:\n\tv .\n'
+	}
+	if gen_next(mut state, 4) == 0 {
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		out << 't0: D${gen_next(mut state, count)} = -prod\n'
+	}
+	return out.join('')
+}
+
+// Targets that name different global values share reads only when those read alike.
+fn test_indexed_readers_tell_named_global_values_apart() {
+	rounds := if sanitized_build() { 100 } else { 600 }
+	policy := oracle_policy()
+	defer { unsafe { policy.rules.free() } }
+	mut state := [u32(7)]
+	defer { unsafe { state.free() } }
+	mut found := 0
+	for round in 0 .. rounds {
+		mut scratch := arena.new()
+		scratch.push()
+		found += assert_reads_match(gen_named_globals(mut state, round), policy)
+		scratch.pop()
+		scratch.free()
+	}
+	assert found > rounds
+}
+
+// Global values that differ only in where their flag stands, or in that one is empty
+// and the other blank, which alone costs an expansion, do not stand for each other.
+fn test_origins_of_named_global_values_keep_what_tells_them_apart() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	policy := oracle_policy()
+	named := 'F = $(OPT)\nt0: OPT = $(D0)\nt0:\n\tv .\nt1: OPT = $(D1)\nt1:\n\tv .\n'
+	assert assert_reads_match('VFLAGS = $(F)\nD0 = -prod\nD1 = -prod\n' + named, policy) > 0
+	// The last reference is the 512th expansion of the target with the empty value.
+	long := 'VFLAGS = $(F)' + ' $(S)'.repeat(509) + ' $(LAST)\nS = x\nLAST = -prod\n'
+	for values in ['D0 =\nD1 = \\\n\n', 'D0 = \\\n\nD1 =\n']! {
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		assert assert_reads_match(long + values + named, policy) > 0, values
 	}
 }
 

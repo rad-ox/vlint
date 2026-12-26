@@ -964,11 +964,14 @@ mut:
 	interned map[string]int               // Target values by name and content.
 	shapes   map[string]int               // Target values by what reading them does.
 	nodes    int
-	bit      []int       // Bit of a name that some target assigns, or -1.
-	sets     BuildSets   // Sets of those bits.
-	words    []int       // Per name, the bits that reading its global value can lead to.
-	args     []int       // The same when it is read as V arguments.
-	masks    map[int]int // The same per cache node.
+	bit      []int     // Bit of a name that some target assigns, or -1.
+	sets     BuildSets // Sets of those bits.
+	// Per name, from 1, a number shared by the global values that no target assigns and
+	// that read alike; 0 for a name without one.
+	alike []int
+	words []int       // Per name, the bits that reading its global value can lead to.
+	args  []int       // The same when it is read as V arguments.
+	masks map[int]int // The same per cache node.
 	// The global values that some target replaces, per bit. words and args stop at
 	// them: whether they are read is up to the target.
 	cut     int
@@ -1036,6 +1039,10 @@ fn new_build_index(content string) &BuildIndex {
 		}
 	}
 	index.sets = new_build_sets(count)
+	index.alike = []int{len: index.defaults.len}
+	if count > 0 {
+		index.number_alike_globals()
+	}
 	index.targets << BuildTarget{}
 	for target, items in index.scoped {
 		index.add_target(target, items)
@@ -1072,9 +1079,6 @@ fn (mut index BuildIndex) add_value(parts []string, after bool, name int) int {
 		name:   name
 	}
 	text := value.text
-	// What reading a target value does, word by word.
-	mut shape := strings.new_builder(if name >= 0 { text.len * 2 + 64 } else { 0 })
-	defer { unsafe { shape.free() } }
 	if name >= 0 && after && index.values[index.defaults[name]].open {
 		at = index.continue_word(mut value, index.values[index.defaults[name]])
 	} else {
@@ -1097,13 +1101,8 @@ fn (mut index BuildIndex) add_value(parts []string, after bool, name int) int {
 		if reference >= 0 {
 			value.args.name_unit(at, if next < text.len { next } else { text.len }, reference)
 		}
-		mut new_line := false
 		if word == '-prod' {
-			new_line = value.prods.len == 0 || value.on_new_line(value.prods.last(), word_start)
 			value.prods << word_start
-		}
-		if name >= 0 {
-			write_argument_shape(mut shape, word, reference, quoted, new_line)
 		}
 		at = next
 	}
@@ -1121,19 +1120,8 @@ fn (mut index BuildIndex) add_value(parts []string, after bool, name int) int {
 		for stop < text.len && !build_word_break(text[stop]) {
 			stop++
 		}
-		word := unsafe { text.substr_unsafe(at, stop) }
-		mut switches := BuildEffect{}
-		if id := index.reference(word) {
+		if id := index.reference(unsafe { text.substr_unsafe(at, stop) }) {
 			value.words.name_unit(at, stop, id)
-			if name >= 0 {
-				shape.write_u8(`f`)
-				shape.write_decimal(id)
-				shape.write_u8(` `)
-			}
-		} else if name >= 0 && switches.add_fast_switch(word) {
-			shape.write_u8(`f`)
-			shape.write_string(word)
-			shape.write_u8(` `)
 		}
 		at = stop
 	}
@@ -1141,9 +1129,9 @@ fn (mut index BuildIndex) add_value(parts []string, after bool, name int) int {
 	index.nodes = value.words.finish(text.len, index.nodes)
 	value.same = index.values.len
 	if name >= 0 {
-		shape.write_string('${name} ${after} ${text == ''} ${value.continued} ')
-		shape.write_string('${value.skipped} ${value.tail.lto} ${value.tail.object_input}')
-		key := shape.str()
+		mut key := index.value_shape(value)
+		key += '${name} ${after} ${text == ''} ${value.continued} '
+		key += '${value.skipped} ${value.tail.lto} ${value.tail.object_input}'
 		if known := index.shapes[key] {
 			value.same = known
 		} else {
@@ -1152,6 +1140,117 @@ fn (mut index BuildIndex) add_value(parts []string, after bool, name int) int {
 	}
 	index.values << value
 	return index.values.len - 1
+}
+
+// value_shape writes what reading a value does, word by word: first as V arguments,
+// then as the fast-math reader takes it. A name with a number is written as that, so
+// that values naming any of the global values that read alike have one shape.
+fn (index &BuildIndex) value_shape(value BuildValue) string {
+	text := value.text
+	mut shape := strings.new_builder(text.len * 2 + 64)
+	defer { unsafe { shape.free() } }
+	mut at := value.args.cuts[0]
+	mut last_prod := -1
+	for at < text.len {
+		if text[at] in [` `, `\t`, `\n`, `\r`, `\\`] {
+			at++
+			continue
+		}
+		word_start, end, next := build_token(text, at, text.len)
+		word := unsafe { text.substr_unsafe(word_start, end) }
+		mut new_line := false
+		if word == '-prod' {
+			new_line = last_prod < 0 || value.on_new_line(last_prod, word_start)
+			last_prod = word_start
+		}
+		index.write_argument_shape(mut shape, word, text[at] in [`'`, `"`], new_line)
+		at = next
+	}
+	at = 0
+	for at < text.len {
+		if build_word_break(text[at]) {
+			at++
+			continue
+		}
+		mut stop := at
+		for stop < text.len && !build_word_break(text[stop]) {
+			stop++
+		}
+		word := unsafe { text.substr_unsafe(at, stop) }
+		mut switches := BuildEffect{}
+		if id := index.reference(word) {
+			shape.write_u8(`f`)
+			index.write_name(mut shape, id)
+			shape.write_u8(` `)
+		} else if switches.add_fast_switch(word) {
+			shape.write_u8(`f`)
+			shape.write_string(word)
+			shape.write_u8(` `)
+		}
+		at = stop
+	}
+	return shape.str()
+}
+
+// write_name writes a referenced variable as a shape tells it apart.
+fn (index &BuildIndex) write_name(mut shape strings.Builder, id int) {
+	if index.alike[id] > 0 {
+		shape.write_u8(`#`)
+		shape.write_decimal(index.alike[id])
+	} else {
+		shape.write_decimal(id)
+	}
+}
+
+// number_alike_globals numbers the global values that no target assigns and that read
+// alike, also when the expansion or depth limit cuts a read. A value that holds -prod
+// itself has no number, as the place of the flag matters, nor has one in a cycle. A
+// name written in a value counts by its number, else by itself, so the names that a
+// value writes are numbered before it.
+fn (mut index BuildIndex) number_alike_globals() {
+	count := index.defaults.len
+	mut waiting := []int{len: count} // Written names that may still get a number.
+	mut users := [][]int{len: count}
+	mut queue := []int{cap: count}
+	for id in 0 .. count {
+		at := index.defaults[id]
+		if at < 0 || index.bit[id] >= 0 {
+			continue
+		}
+		value := index.values[at]
+		// A name that some target assigns never has a number.
+		for names in [value.args.ref_names, value.words.ref_names]! {
+			for name in names {
+				if index.bit[name] < 0 {
+					waiting[id]++
+					users[name] << id
+				}
+			}
+		}
+		if waiting[id] == 0 {
+			queue << id
+		}
+	}
+	mut numbers := map[string]int{}
+	for i := 0; i < queue.len; i++ {
+		id := queue[i]
+		value := index.values[index.defaults[id]]
+		if value.prods.len == 0 {
+			// An empty value is not expanded at all.
+			mut key := index.value_shape(value)
+			key += if value.text == '' { 'empty' } else { '' }
+			if key !in numbers {
+				numbers[key] = numbers.len + 1
+			}
+			index.alike[id] = numbers[key]
+		}
+		for user in users[id] {
+			waiting[user]--
+			if waiting[user] == 0 {
+				queue << user
+			}
+		}
+	}
 }
 
 // open_word records the quoted word at a byte, which runs past the end of the value.
@@ -1189,10 +1288,11 @@ fn (value BuildValue) on_new_line(from int, to int) bool {
 
 // write_argument_shape writes what read_v_words can tell about a word: the variable it
 // names, the option it is, and what it does as the value of one.
-fn write_argument_shape(mut shape strings.Builder, word string, reference int, quoted bool, new_line bool) {
+fn (index &BuildIndex) write_argument_shape(mut shape strings.Builder, word string, quoted bool, new_line bool) {
+	reference := index.reference(word) or { -1 }
 	if reference >= 0 {
 		shape.write_u8(if quoted { `q` } else { `v` })
-		shape.write_decimal(reference)
+		index.write_name(mut shape, reference)
 	} else if word == '-prod' {
 		shape.write_u8(if new_line { `P` } else { `p` })
 	} else if word in ['-cflags', '-ldflags', '-o', '-path', '-no-prod-options', '-parallel-cc',

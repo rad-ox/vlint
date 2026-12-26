@@ -1597,7 +1597,8 @@ fn test_compare_shared_scoped_reads_are_classified_within_two_seconds() {
 	recipes := 300
 	policy := cmp_policy('build-fast-math-fp-conflict=warn', 'build-prod-assert-hazard=warn',
 		'build-prod-lto-perf=warn')
-	for shape in ['aliases', 'mixed', 'replaced', 'quoted-list', 'split-quote'] {
+	for shape in ['aliases', 'indirect', 'chained', 'wrapped', 'mixed', 'replaced', 'quoted-list',
+		'split-quote'] {
 		// vlint:allow(mem-builder-buf-leak): released with the scratch arena
 		mut shared := strings.new_builder(recipes * 48)
 		// vlint:allow(mem-builder-buf-leak): released with the scratch arena
@@ -1608,6 +1609,9 @@ fn test_compare_shared_scoped_reads_are_classified_within_two_seconds() {
 		if shape == 'replaced' {
 			shared.writeln('OPT = $(U)')
 		}
+		// Global values that the targets name, one each, directly or through another.
+		// vlint:allow(mem-builder-buf-leak): released with the scratch arena
+		mut globals := strings.new_builder(recipes * 48)
 		for i in 0 .. recipes {
 			if shape == 'split-quote' {
 				// vlint:allow(mem-loop-alloc): released with the scratch arena
@@ -1618,9 +1622,29 @@ fn test_compare_shared_scoped_reads_are_classified_within_two_seconds() {
 				// vlint:allow(mem-loop-alloc): released with the scratch arena
 				shared.writeln('F${i} = $(OPT) -d feature${i}\nVFLAGS += $(F${i})')
 				// vlint:allow(mem-loop-alloc): released with the scratch arena
-				other := if shape == 'aliases' { '' } else { 'r${i}: U = -d u${i}\n' }
+				other := if shape in ['mixed', 'replaced'] { 'r${i}: U = -d u${i}\n' } else { '' }
+				suffix := match shape {
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					'indirect' { '$(D${i})' }
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					'chained', 'wrapped' { '$(E${i})' }
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					else { 'u${i}' }
+				}
+				if shape in ['indirect', 'chained'] {
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					globals.writeln('D${i} = u${i}')
+				}
+				if shape == 'chained' {
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					globals.writeln('E${i} = $(D${i})')
+				} else if shape == 'wrapped' {
+					// Through a name that some target assigns, below.
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					globals.writeln('E${i} = $(U)')
+				}
 				// vlint:allow(mem-loop-alloc): released with the scratch arena
-				targets.writeln('r${i}: OPT = -prod -d u${i}\n${other}r${i}:\n\tv -o r${i} .')
+				targets.writeln('r${i}: OPT = -prod -d ${suffix}\n${other}r${i}:\n\tv -o r${i} .')
 			} else {
 				// vlint:allow(mem-loop-alloc): released with the scratch arena
 				shared.write_string('$(F${i}) ')
@@ -1635,9 +1659,11 @@ fn test_compare_shared_scoped_reads_are_classified_within_two_seconds() {
 		}
 		if shape == 'mixed' {
 			targets.writeln('special: OPT = $(U)\nspecial:\n\tv .')
+		} else if shape == 'wrapped' {
+			targets.writeln('special: U = -d special\nspecial:\n\tv .')
 		}
 		// vlint:allow(mem-builder-str-leak): released with the scratch arena
-		head := shared.str() + targets.str()
+		head := shared.str() + targets.str() + globals.str()
 		fixture := cmp_pair('build-prod-lto-perf=warn', {
 			'check.v':    cmp_assert_source
 			'Makefile':   head.replace('-prod', '-g').replace('-ffast-math', '-g')
@@ -1661,7 +1687,7 @@ fn test_compare_shared_scoped_reads_are_classified_within_two_seconds() {
 			recipe := if shape == 'quoted-list' { i } else { i / 2 }
 			// The line of the first target's flag and the lines of each target.
 			first, stride := match shape {
-				'aliases' { 2 * recipes + 1, 3 }
+				'aliases', 'indirect', 'chained', 'wrapped' { 2 * recipes + 1, 3 }
 				'mixed' { 2 * recipes + 1, 4 }
 				'replaced' { 2 * recipes + 2, 4 }
 				'split-quote' { 2 * recipes + 2, 3 }
