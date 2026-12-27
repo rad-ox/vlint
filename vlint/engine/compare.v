@@ -17,6 +17,7 @@ const prod_recipe_role = 'recipe'
 const fast_math_rule = 'build-fast-math-fp-conflict'
 const prod_assert_rule = 'build-prod-assert-hazard' // The V-source rule that -prod turns on.
 const fast_recipe_message = 'this recipe takes fast-math from a variable'
+const prod_variable_message = 'this v recipe takes -prod from a variable' // As rules words it.
 const affected_role = 'affected'
 const affected_message = 'affected by this build flag'
 const build_reason = 'build-file'
@@ -64,11 +65,11 @@ struct FnSpan {
 	last  int
 }
 
-// SpanCache holds the function spans of every file that has a finding.
+// SpanCache holds the enclosing function of every line of each file that has a finding.
 struct SpanCache {
 mut:
 	prefs &pref.Preferences = unsafe { nil }
-	files map[string][]FnSpan
+	files map[string][]string
 }
 
 enum PairKey {
@@ -507,13 +508,11 @@ fn compare_item(f config.Finding, silenced bool, input CompareInput, mut spans S
 		source = text
 		key := '${input.root}\x00${f.file}'
 		if key !in spans.files {
-			spans.files[key] = function_spans(spans.prefs, input.root, f.file, source)
+			spans.files[key] = function_names(function_spans(spans.prefs, input.root, f.file, source))
 		}
-		for span in spans.files[key] {
-			if f.line >= span.first && f.line <= span.last {
-				func = span.name
-				break
-			}
+		names := spans.files[key]
+		if f.line > 0 && f.line < names.len {
+			func = names[f.line]
 		}
 	} else {
 		source = input.build_sources[f.file] or { '' }
@@ -572,6 +571,26 @@ fn function_spans(prefs &pref.Preferences, root string, path string, src string)
 		}
 	}
 	return spans
+}
+
+// function_names indexes the spans by line, so that a finding does not search them all.
+// The first span that covers a line names it.
+fn function_names(spans []FnSpan) []string {
+	mut last := 0
+	for span in spans {
+		if span.last > last {
+			last = span.last
+		}
+	}
+	mut names := []string{len: last + 1}
+	for span in spans {
+		for line in span.first .. span.last + 1 {
+			if names[line] == '' {
+				names[line] = span.name
+			}
+		}
+	}
+	return names
 }
 
 // line_of_offset returns the 1-based line of a byte offset, given the newline offsets.
@@ -835,16 +854,7 @@ fn index_build_file(content string) BuildFile {
 	mut target := ''
 	mut pos := 0
 	for pos < content.len {
-		mut end := pos
-		for end < content.len {
-			if content[end] == `\n` {
-				last := if end > pos && content[end - 1] == `\r` { end - 1 } else { end }
-				if last == pos || content[last - 1] != `\\` {
-					break
-				}
-			}
-			end++
-		}
+		end := logical_end(content, pos)
 		text := content[pos..end]
 		index := file.commands.len
 		mut variable := ''
@@ -901,6 +911,21 @@ fn index_build_file(content string) BuildFile {
 	}
 	file.code = code.bytestr()
 	return file
+}
+
+// logical_end returns the end of the line at start, continuations included.
+fn logical_end(content string, start int) int {
+	mut end := start
+	for end < content.len {
+		if content[end] == `\n` {
+			last := if end > start && content[end - 1] == `\r` { end - 1 } else { end }
+			if last == start || content[last - 1] != `\\` {
+				break
+			}
+		}
+		end++
+	}
+	return end
 }
 
 // shell_code_len returns the length of a rule or recipe line up to its comment, a `#`
@@ -982,96 +1007,325 @@ fn (file BuildFile) variables(own map[int][]int) map[string]BuildVariable {
 	return out
 }
 
-// expand appends the flag lines that the named variables hold, for one target too.
-fn expand(mut names []string, target string, variables map[string]BuildVariable, mut flags []int) {
-	mut seen := map[string]bool{}
-	for i := 0; i < names.len; i++ {
-		name := names[i]
-		if name in seen {
-			continue
+// ReachGraph links every command to the flag lines that can change what it does. A
+// flag line, a variable and what a target adds to it are one node each, however many
+// commands and aliases lead there, so that no list of flag lines is copied. A variable
+// that cannot lead to a flag line has no node.
+struct ReachGraph {
+mut:
+	edges     [][]int // Per node, the nodes it expands; the first ones are the flag lines.
+	commands  []int   // Node of every command, or -1.
+	ids       map[string]int
+	variables []int   // Node of the global assignments of a variable.
+	refs      [][]int // Variables that those name.
+	targets   map[string]int
+	scoped    []map[int]int // Per target, the node of what it assigns to a variable.
+	// What a target adds to everything a variable leads to, as a node per both.
+	additions map[u64]int
+	sets      rules.BuildSets // Sets of the target-assigned variables.
+	reach     []int           // Per variable, those it leads to.
+	added     []int           // Per target, a map of them to the nodes of what it assigns.
+	joins     map[int]int     // Node of every such part of a map.
+}
+
+fn (mut graph ReachGraph) add_node() int {
+	graph.edges << []int{}
+	return graph.edges.len - 1
+}
+
+// link_addition links a node to what a target adds to everything a variable leads to.
+fn (mut graph ReachGraph) link_addition(node int, target int, variable int) {
+	found := graph.sets.restrict(graph.reach[variable], graph.added[target])
+	if found == 0 {
+		return
+	}
+	added := graph.join(graph.sets.height, found)
+	graph.additions[u64(target) << 32 | u64(variable)] = added
+	graph.edges[node] << added
+}
+
+// join returns the node leading to all nodes of a part of a target map. Variables that
+// lead to the same names of a target share it, as do the parts within.
+fn (mut graph ReachGraph) join(level int, part int) int {
+	if level == 0 {
+		return part - 1
+	}
+	if known := graph.joins[part] {
+		return known
+	}
+	left, right := graph.sets.children(part)
+	node := if left == 0 {
+		graph.join(level - 1, right)
+	} else if right == 0 {
+		graph.join(level - 1, left)
+	} else {
+		first := graph.join(level - 1, left)
+		second := graph.join(level - 1, right)
+		both := graph.add_node()
+		graph.edges[both] << first
+		graph.edges[both] << second
+		both
+	}
+	graph.joins[part] = node
+	return node
+}
+
+// reach_graph builds the graph of one build file for count flag lines, given those that
+// each command writes.
+fn (file BuildFile) reach_graph(own map[int][]int, count int) ReachGraph {
+	variables := file.variables(own)
+	mut ids := map[string]int{}
+	for key, _ in variables {
+		name := key.all_before('\x00')
+		if name !in ids {
+			ids[name] = ids.len
 		}
-		seen[name] = true
-		// Global assignments, then those of the command's own target.
-		for scope in ['', target] {
-			// vlint:allow(mem-loop-alloc): released with the comparison arena
-			variable := variables['${name}\x00${scope}'] or { BuildVariable{} }
-			names << variable.refs
-			flags << variable.flags
-			if target == '' {
-				break
+	}
+	// A variable leads to a flag line when any assignment writes one or names such one.
+	total := ids.len
+	mut leads := []bool{len: total}
+	mut users := [][]int{len: total}
+	mut queue := []int{cap: total}
+	for key, variable in variables {
+		id := ids[key.all_before('\x00')]
+		for name in variable.refs {
+			if ref := ids[name] {
+				users[ref] << id
+			}
+		}
+		if variable.flags.len > 0 && !leads[id] {
+			leads[id] = true
+			queue << id
+		}
+	}
+	for i := 0; i < queue.len; i++ {
+		for user in users[queue[i]] {
+			if !leads[user] {
+				leads[user] = true
+				queue << user
 			}
 		}
 	}
-}
 
-// reach lists, per command, the flag lines that can change what it does: its own,
-// those of its rule line and those of the variables it can expand.
-fn (file BuildFile) reach(own map[int][]int, variables map[string]BuildVariable) [][]int {
-	mut out := [][]int{len: file.commands.len}
+	mut graph := ReachGraph{
+		edges:     [][]int{len: count, cap: count + total + file.commands.len}
+		commands:  []int{len: file.commands.len, init: -1}
+		variables: []int{len: total, init: -1}
+		refs:      [][]int{len: total}
+	}
+	for name, id in ids {
+		if leads[id] {
+			graph.ids[name] = id
+			graph.variables[id] = graph.add_node()
+		}
+	}
+	// The global assignments first: they give each variable its own edges.
+	mut scoped_refs := map[int][]int{} // Variables named per scoped node.
+	mut node_target := map[int]int{}
+	mut bit := []int{len: total, init: -1}
+	mut names := 0 // Variables that some target assigns.
+	graph.scoped << map[int]int{} // The first target assigns nothing.
+	for key, variable in variables {
+		id := ids[key.all_before('\x00')]
+		mut refs := []int{cap: variable.refs.len}
+		for name in variable.refs {
+			if ref := ids[name] {
+				if leads[ref] {
+					refs << ref
+				}
+			}
+		}
+		target := key.all_after('\x00')
+		if target == '' {
+			if !leads[id] {
+				continue
+			}
+			graph.refs[id] = refs
+			node := graph.variables[id]
+			graph.edges[node] << variable.flags
+			for ref in refs {
+				graph.edges[node] << graph.variables[ref]
+			}
+		} else if variable.flags.len > 0 || refs.len > 0 {
+			if target !in graph.targets {
+				graph.targets[target] = graph.scoped.len
+				graph.scoped << map[int]int{}
+			}
+			number := graph.targets[target]
+			node := graph.add_node()
+			graph.scoped[number][id] = node
+			graph.edges[node] << variable.flags
+			for ref in refs {
+				graph.edges[node] << graph.variables[ref]
+			}
+			scoped_refs[node] = refs
+			node_target[node] = number
+			if bit[id] < 0 {
+				bit[id] = names
+				names++
+			}
+		}
+	}
+
+	if names > 0 {
+		graph.sets = rules.new_build_sets(names)
+		mut leaves := []int{len: total}
+		for id, at in bit {
+			if at >= 0 {
+				leaves[id] = graph.sets.leaf(at, 1)
+			}
+		}
+		graph.reach = graph.sets.reach(graph.refs, leaves)
+		graph.added = []int{len: graph.scoped.len}
+		for number, scoped in graph.scoped {
+			for id, node in scoped {
+				graph.added[number] = graph.sets.unite(graph.added[number], graph.sets.leaf(bit[id],
+					node + 1))
+			}
+		}
+		for node, refs in scoped_refs {
+			for ref in refs {
+				graph.link_addition(node, node_target[node], ref)
+			}
+		}
+	}
+
+	mut headers := map[int]int{} // Node of the flag lines of a rule line.
 	for i, command in file.commands {
 		// vlint:allow(mem-loop-alloc): released with the comparison arena
 		if command.code.trim_space() == '' {
 			continue
 		}
-		// vlint:allow(mem-loop-clone-alloc): the walk extends its own copy
-		mut flags := own[i].clone()
-		if command.header >= 0 && command.header != i {
-			flags << own[command.header]
+		node := graph.add_node()
+		graph.commands[i] = node
+		graph.edges[node] << own[i]
+		if command.header >= 0 && command.header != i && own[command.header].len > 0 {
+			if command.header !in headers {
+				header := graph.add_node()
+				graph.edges[header] << own[command.header]
+				headers[command.header] = header
+			}
+			graph.edges[node] << headers[command.header]
 		}
 		// These three apply without being referenced.
-		mut names := ['VFLAGS', 'CFLAGS', 'MODE_FLAGS']
-		add_references(command.code, mut names)
-		expand(mut names, command.target, variables, mut flags)
-		flags.sort()
-		mut unique := []int{cap: flags.len}
-		for flag in flags {
-			if unique.len == 0 || unique.last() != flag {
-				unique << flag
+		mut used := ['VFLAGS', 'CFLAGS', 'MODE_FLAGS']
+		add_references(command.code, mut used)
+		target := graph.targets[command.target] or { 0 }
+		for name in used {
+			if id := graph.ids[name] {
+				graph.edges[node] << graph.variables[id]
+				if target > 0 {
+					graph.link_addition(node, target, id)
+				}
 			}
 		}
-		out[i] = unique
 	}
-	return out
+	return graph
+}
+
+// Batches answers, per command, which flag line of a batch it reaches.
+struct Batches {
+	commands []int  // Node of every command, or -1.
+	of       []int  // Batch of every flag line.
+	members  []int  // Flag line of every node and batch, or -1.
+	unmapped []bool // Nodes leading to a flag line in no batch.
 }
 
 // batch_flags puts the flag lines into batches such that no command reaches two lines of
-// one batch: one run then tells the effect of every line of a batch. A line that fits
-// none of the max_flag_batches gets -1.
-fn batch_flags(reach [][]int, count int) []int {
-	mut readers := [][]int{len: count}
-	for command, flags in reach {
-		for flag in flags {
-			readers[flag] << command
+// one batch: one run then tells the effect of every line of a batch. Each takes, in file
+// order, the first batch that is free; one that fits none of the max_flag_batches gets
+// -1. A batch passes every edge at most once up and once down.
+fn batch_flags(graph ReachGraph, count int) Batches {
+	size := graph.edges.len
+	mut users := [][]int{len: size}
+	for node, edges in graph.edges {
+		for child in edges {
+			users[child] << node
 		}
 	}
-	mut batch := []int{len: count, init: -1}
-	mut used := []u64{len: reach.len}
-	for flag, commands in readers {
-		mut taken := u64(0)
-		for command in commands {
-			taken |= used[command]
+	mut command := []bool{len: size}
+	for node in graph.commands {
+		if node >= 0 {
+			command[node] = true
 		}
-		for free in 0 .. max_flag_batches {
-			if taken & (u64(1) << free) == 0 {
-				batch[flag] = free
-				for command in commands {
-					used[command] |= u64(1) << free
+	}
+	mut of := []int{len: count, init: -1}
+	mut members := []int{len: size * max_flag_batches, init: -1}
+	mut reaches := []u8{len: size} // Batches of the flag lines that a node leads to.
+	mut around := []u8{len: size} // Batches that the commands leading to a node reach.
+	mut up := []int{cap: size}
+	mut down := []int{cap: size}
+	for flag in 0 .. count {
+		for lane in 0 .. max_flag_batches {
+			bit := u8(1) << lane
+			if around[flag] & bit != 0 {
+				continue
+			}
+			of[flag] = lane
+			reaches[flag] |= bit
+			members[flag * max_flag_batches + lane] = flag
+			up << flag
+			for up.len > 0 {
+				node := up.pop()
+				if command[node] && around[node] & bit == 0 {
+					around[node] |= bit
+					down << node
+					for down.len > 0 {
+						parent := down.pop()
+						for child in graph.edges[parent] {
+							if around[child] & bit == 0 {
+								around[child] |= bit
+								down << child
+							}
+						}
+					}
 				}
-				break
+				for user in users[node] {
+					if reaches[user] & bit == 0 {
+						reaches[user] |= bit
+						members[user * max_flag_batches + lane] = flag
+						up << user
+					}
+				}
+			}
+			break
+		}
+	}
+	mut unmapped := []bool{len: size}
+	for flag in 0 .. count {
+		if of[flag] < 0 {
+			unmapped[flag] = true
+			up << flag
+		}
+	}
+	for up.len > 0 {
+		node := up.pop()
+		for user in users[node] {
+			if !unmapped[user] {
+				unmapped[user] = true
+				up << user
 			}
 		}
 	}
-	return batch
+	return Batches{graph.commands, of, members, unmapped}
 }
 
-// batch_member returns the flag line of one batch among those a command reaches, or -1.
-fn batch_member(flags []int, batch_of []int, batch int) int {
-	for flag in flags {
-		if batch_of[flag] == batch {
-			return flag
-		}
-	}
-	return -1
+// holds reports whether a node leads to a flag line of some batch. A node that a
+// command leads to has at most one flag line per batch.
+fn (batches Batches) holds(node int, flag int) bool {
+	lane := batches.of[flag]
+	return lane >= 0 && batches.members[node * max_flag_batches + lane] == flag
+}
+
+// member returns the flag line of one batch among those a command reaches, or -1.
+fn (batches Batches) member(command int, batch int) int {
+	node := batches.commands[command]
+	return if node < 0 { -1 } else { batches.members[node * max_flag_batches + batch] }
+}
+
+fn (batches Batches) any_unmapped(command int) bool {
+	node := batches.commands[command]
+	return node >= 0 && batches.unmapped[node]
 }
 
 // flag_diagnostics returns what the rules of one flag kind report, by rule and line.
@@ -1085,6 +1339,23 @@ fn flag_diagnostics(path string, content string, pol config.Policy, tokens []str
 		}
 	}
 	return out
+}
+
+// kind_policy is pol for one build file with only the rules of one flag kind on, so that
+// the mapping runs do not repeat the work of the others.
+fn kind_policy(path string, pol config.Policy, tokens []string) config.Policy {
+	mut enabled := map[string]config.Severity{}
+	for id in config.known_rule_ids() {
+		if flag_tokens(id) == tokens {
+			enabled[id] = pol.effective_severity(id, path)
+		}
+	}
+	return config.Policy{
+		...pol
+		rules:     enabled
+		overrides: []config.PathOverride{}
+		resolved:  unsafe { nil }
+	}
 }
 
 // map_flags finds, for one build file and one kind of flag, the flag lines that
@@ -1102,9 +1373,9 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 	for i, loc in locs {
 		own[file.line_of[loc.line - 1]] << i
 	}
-	variables := file.variables(own)
-	reach := file.reach(own, variables)
-	batch_of := batch_flags(reach, locs.len)
+	graph := file.reach_graph(own, locs.len)
+	by_command := batch_flags(graph, locs.len)
+	batch_of := by_command.of
 	mut batches := []map[int]bool{cap: max_flag_batches}
 	for i, batch in batch_of {
 		if batch < 0 {
@@ -1116,7 +1387,8 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 		batches[batch][locs[i].line] = true
 	}
 
-	keys := flag_diagnostics(path, file.code, pol, tokens)
+	only_kind := kind_policy(path, pol, tokens)
+	keys := flag_diagnostics(path, file.code, only_kind, tokens)
 	mut diagnostics := []BuildDiagnostic{cap: keys.len}
 	for key in keys {
 		diagnostics << BuildDiagnostic{
@@ -1124,6 +1396,8 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 			command: file.line_of[key.all_after('\x00').int() - 1]
 		}
 	}
+	// One batch holding every flag leaves the file as it is: that run is already done.
+	unmasked := batches.len == 1 && batch_of.all(it == 0)
 	// Each run has its own arena: only what is copied out of it stays.
 	mut run := arena.new()
 	defer { run.free() }
@@ -1133,17 +1407,28 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 			break
 		}
 		for batch, lines in batches {
+			// The flag line of this batch that each open diagnostic reaches.
+			// vlint:allow(mem-loop-alloc): released with the comparison arena
+			members := open.map(by_command.member(it.command, batch))
+			// A run that no open diagnostic can read is not made.
+			if members.all(it < 0) {
+				continue
+			}
 			run.push()
 			mut fired := map[string]bool{}
-			for key in flag_diagnostics(path, mask_flags(file.code, words, lines, keep),
-				pol, tokens) {
+			found := if keep && unmasked {
+				keys
+			} else {
+				flag_diagnostics(path, mask_flags(file.code, words, lines, keep), only_kind,
+					tokens)
+			}
+			for key in found {
 				fired[key] = true
 			}
 			run.pop()
-			for d in open {
-				flag := batch_member(reach[d.command], batch_of, batch)
-				if flag >= 0 && (d.key in fired) == keep {
-					out.flags[d.key] << locs[flag]
+			for i, d in open {
+				if members[i] >= 0 && (d.key in fired) == keep {
+					out.flags[d.key] << locs[members[i]]
 				}
 			}
 			run.reset()
@@ -1155,44 +1440,46 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 		found.sort(a.line < b.line)
 	}
 	for d in open {
-		if reach[d.command].any(batch_of[it] < 0) {
+		if by_command.any_unmapped(d.command) {
 			out.flags[d.key] = []config.RelatedLocation{}
 		}
 	}
 
 	if tokens == flag_tokens(fast_math_rule) {
 		for d in diagnostics {
-			for loc in out.flags[d.key] {
+			mapped := out.flags[d.key]
+			for loc in mapped {
 				// A flag written in the recipe is not taken from a variable.
 				if file.line_of[loc.line - 1] != d.command {
-					out.recipes[loc.line] << file.fast_recipe(path, d.command, locs, loc.line,
-						variables)
+					out.recipes[loc.line] << file.fast_recipe(path, d.command, locs, loc.line, graph,
+						by_command)
 				}
 			}
 		}
 		return out
 	}
-	// With one batch enabled, rules names the -prod that v commands take and the
-	// recipes that take it from a variable.
+	// With one batch enabled, the -prod that v commands take and the recipes that take
+	// it from a variable are unambiguous.
 	mut taken := map[int]bool{}
 	for batch, lines in batches {
 		run.push()
-		only := {
-			path: mask_flags(file.code, words, lines, true)
-		}
-		origins := rules.analyze_build_prod(only).origins
+		origins := rules.build_prod_origins(path, mask_flags(file.code, words, lines, true))
 		run.pop()
-		for loc in origins {
-			if loc.role == prod_flag_role {
-				taken[loc.line] = true
+		for origin in origins {
+			if origin.role == prod_flag_role {
+				taken[origin.line] = true
 				continue
 			}
-			flag := batch_member(reach[file.line_of[loc.line - 1]], batch_of, batch)
+			flag := by_command.member(file.line_of[origin.line - 1], batch)
 			if flag >= 0 {
 				out.recipes[locs[flag].line] << config.RelatedLocation{
-					...loc
-					file:    path
-					message: loc.message.clone()
+					role:     prod_recipe_role
+					file:     path
+					line:     origin.line
+					col:      origin.col
+					end_line: origin.end_line
+					end_col:  origin.end_col
+					message:  prod_variable_message
 				}
 			}
 		}
@@ -1204,7 +1491,18 @@ fn map_flags(path string, file BuildFile, tokens []string, pol config.Policy) &F
 
 // fast_recipe locates the reference through which a command takes the flag line, or
 // its first word when the variable applies without being referenced.
-fn (file BuildFile) fast_recipe(path string, index int, locs []config.RelatedLocation, line int, variables map[string]BuildVariable) config.RelatedLocation {
+fn (file BuildFile) fast_recipe(path string, index int, locs []config.RelatedLocation, line int, graph ReachGraph, batches Batches) config.RelatedLocation {
+	// Flag locations are one per line, in line order.
+	mut wanted := 0
+	mut high := locs.len
+	for wanted < high {
+		middle := (wanted + high) / 2
+		if locs[middle].line < line {
+			wanted = middle + 1
+		} else {
+			high = middle
+		}
+	}
 	command := file.commands[index]
 	text := command.code
 	mut start := 0
@@ -1220,10 +1518,16 @@ fn (file BuildFile) fast_recipe(path string, index int, locs []config.RelatedLoc
 		if close < 0 {
 			continue
 		}
-		mut names := [text[i + 2..close]]
-		mut flags := []int{}
-		expand(mut names, command.target, variables, mut flags)
-		if flags.any(locs[it].line == line) {
+		// vlint:allow(mem-loop-alloc): released with the comparison arena
+		id := graph.ids[text[i + 2..close]] or { continue }
+		mut takes := batches.holds(graph.variables[id], wanted)
+		if !takes {
+			target := graph.targets[command.target] or { 0 }
+			if node := graph.additions[u64(target) << 32 | u64(id)] {
+				takes = batches.holds(node, wanted)
+			}
+		}
+		if takes {
 			start = i
 			end = close + 1
 			break
@@ -1297,7 +1601,8 @@ struct BuildGroup {
 	line    config.RelatedLocation
 	rule_id string
 mut:
-	members []config.Finding
+	// Indices of the findings it lists: every finding can be in every group.
+	members []int
 }
 
 // build_groups turns the findings of one build change into one result per build line
@@ -1305,7 +1610,7 @@ mut:
 fn build_groups(findings []config.Finding, build_files map[string]BuildFile, pol config.Policy, mut maps map[string]&FlagMap) []config.Finding {
 	mut groups := []BuildGroup{cap: findings.len}
 	mut index := map[string]int{}
-	for f in findings {
+	for i, f in findings {
 		for loc in f.related {
 			// vlint:allow(mem-loop-alloc): released with the comparison arena
 			key := '${loc.file}\x00${loc.line}\x00${f.rule_id}'
@@ -1316,16 +1621,17 @@ fn build_groups(findings []config.Finding, build_files map[string]BuildFile, pol
 					rule_id: f.rule_id
 				}
 			}
-			groups[index[key]].members << f
+			groups[index[key]].members << i
 		}
 	}
 	mut out := []config.Finding{cap: groups.len}
 	for group in groups {
-		first := group.members[0]
+		first := findings[group.members[0]]
 		mut related := []config.RelatedLocation{cap: group.members.len * 2}
 		mut severity := first.severity
 		mut cause_code := false
-		for f in group.members {
+		for i in group.members {
+			f := findings[i]
 			if f.severity == .error {
 				severity = .error
 			}

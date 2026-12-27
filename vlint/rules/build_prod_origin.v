@@ -2,6 +2,7 @@ module rules
 
 // -prod detection over policy build files, with the build lines behind it for --trace.
 // Build files are only read as text: nothing in them is expanded by make or executed.
+import arena
 import vlint.config
 
 const trace_prod_flag_message = '-prod is set here'
@@ -45,71 +46,49 @@ fn scan_build_prod(build_sources map[string]string, trace bool) BuildProdAnalysi
 	for path, content in build_sources {
 		// V clones map keys for iteration and leaves releasing them to the body.
 		defer { unsafe { path.free() } }
-		mut vars := build_flag_variables(content)
-		defer { vars.free() }
+		mut words := read_build_prod(content, !trace)
+		if words.used {
+			uses_prod = true
+		}
+		if !trace {
+			words.free()
+			if uses_prod {
+				return BuildProdAnalysis{
+					uses_prod: true
+				}
+			}
+			continue
+		}
+		mut newlines := newline_offsets(content)
+		add_prod_origins(path, newlines, words, mut origins)
+		words.free()
 		makefile := is_makefile_path(path)
 		mut referenced := map[string]bool{}
 		defer { unsafe { referenced.free() } }
-		mut target := ''
 		mut recipe_prefix := u8(`\t`) // Only the script scan follows .RECIPEPREFIX.
 		mut pos := 0
-		mut command_end := -1
 		for pos < content.len {
-			mut end := pos
-			for end < content.len && content[end] != `\n` {
-				end++
-			}
-			mut line_end := end
-			if line_end > pos && content[line_end - 1] == `\r` {
-				line_end--
-			}
-			raw_line := unsafe { content.substr_unsafe(pos, line_end) }
-			if pos > command_end {
-				command_end = build_command_end(content, pos)
-				command := trim_ascii_spaces(unsafe { content.substr_unsafe(pos, command_end) })
-				if command.len > 0 && command[0] != `#` {
-					if raw_line.len > 0 && raw_line[0] != `\t` && vars.scoped.len > 0 {
-						target = build_recipe_target(command) or { target }
-					}
-					mut local := scoped_build_flags(target, vars)
-					mut hits := []ProdHit{}
-					unsafe { hits.flags.set(.noslices) }
-					matched := recipe_uses_prod(command, vars.global, local, trace, mut hits)
-					if matched {
-						uses_prod = true
-					}
-					for hit in hits {
-						add_prod_origin(path, content, target, vars, local, hit, mut origins)
-					}
-					unsafe { hits.free() }
-					free_build_flag_values(mut local)
-					if matched && !trace {
-						return BuildProdAnalysis{
-							uses_prod: true
-						}
-					}
-					if trace {
-						scan_recipe_functions(path, content, command, mut referenced, mut limits)
-						if !makefile {
-							scan_recipe_scripts(path, content, command, mut limits)
-						} else if raw_line.len > 0 && raw_line[0] == recipe_prefix {
-							// A tab is already trimmed off command; other prefixes are not.
-							skip := if recipe_prefix == `\t` { 0 } else { 1 }
-							body := unsafe { command.substr_unsafe(skip, command.len) }
-							scan_recipe_scripts(path, content, body, mut limits)
-						} else if a := build_assignment(command) {
-							recipe_prefix = next_recipe_prefix(a, recipe_prefix)
-						} else if inline := inline_recipe(command) {
-							scan_recipe_scripts(path, content, inline, mut limits)
-						}
-					}
+			end := build_command_end(content, pos)
+			command := trim_ascii_spaces(unsafe { content.substr_unsafe(pos, end) })
+			if command.len > 0 && command[0] != `#` {
+				scan_recipe_functions(path, content, newlines, command, mut referenced, mut limits)
+				if !makefile {
+					scan_recipe_scripts(path, content, newlines, command, mut limits)
+				} else if content[pos] == recipe_prefix {
+					// A tab is already trimmed off command; other prefixes are not.
+					skip := if recipe_prefix == `\t` { 0 } else { 1 }
+					body := unsafe { command.substr_unsafe(skip, command.len) }
+					scan_recipe_scripts(path, content, newlines, body, mut limits)
+				} else if a := build_assignment(command) {
+					recipe_prefix = next_recipe_prefix(a, recipe_prefix)
+				} else if inline := inline_recipe(command) {
+					scan_recipe_scripts(path, content, newlines, inline, mut limits)
 				}
 			}
-			pos = if end < content.len { end + 1 } else { content.len }
+			pos = end + 1
 		}
-		if trace {
-			scan_variable_functions(path, content, mut referenced, mut limits)
-		}
+		scan_variable_functions(path, content, newlines, mut referenced, mut limits)
+		unsafe { newlines.free() }
 	}
 	origins.sort_with_compare(compare_origins)
 	limits.sort_with_compare(compare_limits)
@@ -126,35 +105,96 @@ fn scan_build_prod(build_sources map[string]string, trace bool) BuildProdAnalysi
 	}
 }
 
-fn recipe_uses_prod(command string, global map[string]BuildFlagValue, local map[string]BuildFlagValue, collect bool, mut hits []ProdHit) bool {
+// build_prod_origins lists, for one build file, the lines whose -prod a v command takes
+// and the recipes that take it from a variable.
+pub fn build_prod_origins(path string, content string) []config.RelatedLocation {
+	mut origins := []config.RelatedLocation{}
+	unsafe { origins.flags.set(.noslices) }
+	mut words := read_build_prod(content, false)
+	defer { words.free() }
+	mut newlines := newline_offsets(content)
+	defer { unsafe { newlines.free() } }
+	add_prod_origins(path, newlines, words, mut origins)
+	origins.sort_with_compare(compare_origins)
+	unsafe { origins.flags.clear(.noslices) }
+	return origins
+}
+
+// BuildProdWords are the offsets of the -prod words that v commands take, and of the
+// words that take one from a variable.
+struct BuildProdWords {
+mut:
+	used    bool
+	flags   []int       // Ascending.
+	recipes []BuildSpan // The first of each line, ascending.
+}
+
+fn (mut words BuildProdWords) free() {
+	unsafe {
+		words.flags.free()
+		words.recipes.free()
+	}
+}
+
+// read_build_prod reads the assignments of a build file once, then its commands. With
+// stop_early it only answers whether -prod is used.
+fn read_build_prod(content string, stop_early bool) BuildProdWords {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	mut reader := BuildReader{
+		reading: .prod_origin
+		index:   new_build_index(content)
+	}
+	mut used := false
+	mut target := ''
+	mut pos := 0
+	for pos < content.len && !(used && stop_early) {
+		end := build_command_end(content, pos)
+		command := trim_ascii_spaces(unsafe { content.substr_unsafe(pos, end) })
+		if command.len > 0 && command[0] != `#` {
+			if reader.index.scoped.len > 0 {
+				target = recipe_target(content, pos, command, target)
+			}
+			reader.enter(target)
+			if reader.recipe_uses_prod(command) {
+				used = true
+			}
+		}
+		pos = end + 1
+	}
+	mut flags := reader.flags.keys()
+	flags.sort()
+	scratch.pop()
+	// The arena is still there to copy the results out of.
+	return BuildProdWords{
+		used:    used
+		flags:   flags.clone()
+		recipes: reader.recipes.clone()
+	}
+}
+
+fn (mut r BuildReader) recipe_uses_prod(command string) bool {
 	mut found := false
 	mut start := 0
 	for start < command.len {
 		end := next_build_shell_break(command, start)
 		part := unsafe { command.substr_unsafe(start, end) }
 		if args := build_compiler_args(part, true) {
-			mut flags := ProdScanFlags{
-				collect: collect
+			r.reset()
+			// VFLAGS applies without a reference: the command itself uses it.
+			word := compiler_word(part, args)
+			r.recipe = int(u64(word.str) - u64(r.index.content.str))
+			r.recipe_len = word.len
+			r.variable('VFLAGS', 0)
+			r.recipe = -1
+			text := BuildValue{
+				text:   args
+				parts:  [args]
+				starts: [0]
 			}
-			unsafe { flags.hits.flags.set(.noslices) }
-			vflags := local['VFLAGS'] or { global['VFLAGS'] }
-			if collect {
-				// VFLAGS applies without a reference: the command itself uses it.
-				word := compiler_word(part, args)
-				flags.recipe = u64(word.str)
-				flags.recipe_len = word.len
-			}
-			flags.scan_v_args(vflags.text, global, local, 0)
-			flags.recipe = 0
-			flags.scan_v_args(args, global, local, 0)
-			if flags.prod {
-				found = true
-				if !collect {
-					return true
-				}
-				hits << flags.hits
-			}
-			unsafe { flags.hits.free() }
+			r.read_v_words(text, 0, args.len, 0, 0)
+			found = found || r.effect.prod
 		}
 		if end < command.len && command[end] == `#` {
 			break
@@ -180,21 +220,20 @@ fn compiler_word(part string, args string) string {
 	return unsafe { part.substr_unsafe(start, end) }
 }
 
-// add_prod_origin turns the addresses of one hit into build file locations.
-fn add_prod_origin(path string, content string, target string, vars BuildFlagVariables, local map[string]BuildFlagValue, hit ProdHit, mut origins []config.RelatedLocation) {
-	mut flag := content_offset(content, hit.flag)
-	if flag < 0 {
-		flag = concatenated_offset(content, target, vars, local, hit.flag)
-	}
-	if flag >= 0 {
-		origins << build_location('flag', path, content, flag, '-prod'.len, trace_prod_flag_message)
-	}
-	if hit.recipe != 0 {
-		recipe := content_offset(content, hit.recipe)
-		if recipe >= 0 {
-			origins << build_location('recipe', path, content, recipe, hit.recipe_len,
-				trace_prod_recipe_message)
+// add_prod_origins locates the -prod words of a build file, the first of each line.
+fn add_prod_origins(path string, newlines []int, words BuildProdWords, mut origins []config.RelatedLocation) {
+	mut last := 0
+	for offset in words.flags {
+		line, _ := offset_line_col(newlines, offset)
+		if line != last {
+			last = line
+			origins << build_location('flag', path, newlines, offset, '-prod'.len,
+				trace_prod_flag_message)
 		}
+	}
+	for word in words.recipes {
+		origins << build_location('recipe', path, newlines, word.offset, word.len,
+			trace_prod_recipe_message)
 	}
 }
 
@@ -207,100 +246,35 @@ fn content_offset(content string, address u64) int {
 	}
 }
 
-// concatenated_offset maps an address inside a `+=` joined value back to the
-// assignment in the build file that contributed it.
-fn concatenated_offset(content string, target string, vars BuildFlagVariables, local map[string]BuildFlagValue, address u64) int {
-	for name, value in local {
-		defer { unsafe { name.free() } }
-		base := u64(value.text.str)
-		if value.owned && address >= base && address - base < u64(value.text.len) {
-			mut parts := global_value_parts(content, name)
-			// The parts are views of content: free only the arrays.
-			defer { unsafe { (&array(&parts)).free() } }
-			mut scoped := []string{cap: parts.len + vars.scoped.len + 1}
-			defer { unsafe { (&array(&scoped)).free() } }
-			for item in vars.scoped {
-				if item.target == target && item.assignment.name == name {
-					if item.assignment.op == '+=' && scoped.len == 0 {
-						if parts.len == 0 {
-							scoped << ''
-						}
-						scoped << parts
-					}
-					apply_value_part(item.assignment, mut scoped)
-				}
-			}
-			return part_offset(content, scoped, int(address - base))
+fn newline_offsets(content string) []int {
+	mut offsets := []int{cap: content.count('\n') + 1}
+	for i, c in content {
+		if c == `\n` {
+			offsets << i
 		}
 	}
-	for name, value in vars.global {
-		defer { unsafe { name.free() } }
-		base := u64(value.text.str)
-		if value.owned && address >= base && address - base < u64(value.text.len) {
-			mut parts := global_value_parts(content, name)
-			defer { unsafe { (&array(&parts)).free() } }
-			return part_offset(content, parts, int(address - base))
-		}
-	}
-	return -1
+	return offsets
 }
 
-// global_value_parts follows record_build_flag, keeping each contributing slice.
-fn global_value_parts(content string, name string) []string {
-	// Every part comes from its own line, so the line count bounds the size.
-	mut parts := []string{cap: content.count('\n') + 1}
-	mut pos := 0
-	for pos < content.len {
-		end := build_command_end(content, pos)
-		if content[pos] != `\t` {
-			line := trim_ascii_spaces(unsafe { content.substr_unsafe(pos, end) })
-			if a := build_assignment(line) {
-				if a.name == name {
-					apply_value_part(a, mut parts)
-				}
-			}
-		}
-		pos = end + 1
-	}
-	return parts
-}
-
-fn apply_value_part(a BuildAssignment, mut parts []string) {
-	if parts.len > 0 && a.op == '?=' {
-		return
-	}
-	if a.op != '+=' {
-		parts.clear()
-	}
-	parts << a.value
-}
-
-fn part_offset(content string, parts []string, offset int) int {
-	mut start := 0
-	for part in parts {
-		if offset >= start && offset < start + part.len {
-			return content_offset(content, u64(part.str) + u64(offset - start))
-		}
-		start += part.len + 1
-	}
-	return -1
-}
-
-fn offset_line_col(content string, offset int) (int, int) {
-	mut line := 1
-	mut line_start := 0
-	for i in 0 .. offset {
-		if content[i] == `\n` {
-			line++
-			line_start = i + 1
+// offset_line_col returns the 1-based line and column of an offset, given the
+// offsets of the line ends.
+fn offset_line_col(newlines []int, offset int) (int, int) {
+	mut low := 0
+	mut high := newlines.len
+	for low < high {
+		middle := (low + high) / 2
+		if newlines[middle] < offset {
+			low = middle + 1
+		} else {
+			high = middle
 		}
 	}
-	return line, offset - line_start + 1
+	return low + 1, offset - if low > 0 { newlines[low - 1] } else { -1 }
 }
 
 // build_location owns its strings, so the result does not borrow the build input.
-fn build_location(role string, path string, content string, offset int, length int, message string) config.RelatedLocation {
-	line, col := offset_line_col(content, offset)
+fn build_location(role string, path string, newlines []int, offset int, length int, message string) config.RelatedLocation {
+	line, col := offset_line_col(newlines, offset)
 	return config.RelatedLocation{
 		role:     role
 		file:     path.clone()
@@ -312,8 +286,8 @@ fn build_location(role string, path string, content string, offset int, length i
 	}
 }
 
-fn add_limit(code string, path string, content string, offset int, message string, mut limits []config.TraceLimit) {
-	line, _ := offset_line_col(content, offset)
+fn add_limit(code string, path string, newlines []int, offset int, message string, mut limits []config.TraceLimit) {
+	line, _ := offset_line_col(newlines, offset)
 	limits << config.TraceLimit{
 		code:    code
 		file:    path.clone()
@@ -433,19 +407,60 @@ fn is_flag_byte(c u8) bool {
 	return c.is_alnum() || c in [`-`, `_`]
 }
 
+// variable_reference returns the name of a `$(NAME)` or `${NAME}` at i.
+fn variable_reference(text string, i int) ?string {
+	end := build_variable_end(text, i)
+	if end < 0 {
+		return none
+	}
+	mut name_end := i + 2
+	for name_end < end && (text[name_end].is_alnum() || text[name_end] in [`_`, `-`, `.`]) {
+		name_end++
+	}
+	return if name_end == end { unsafe { text.substr_unsafe(i + 2, end) } } else { none }
+}
+
 // add_variable_references records every `$(NAME)` or `${NAME}` mentioned in text.
 fn add_variable_references(text string, mut referenced map[string]bool) {
 	for i := 0; text.len - i > 2; i++ {
-		end := build_variable_end(text, i)
-		if end < 0 {
-			continue
+		if name := variable_reference(text, i) {
+			referenced[name] = true
 		}
-		mut name_end := i + 2
-		for name_end < end && (text[name_end].is_alnum() || text[name_end] in [`_`, `-`, `.`]) {
-			name_end++
+	}
+}
+
+// follow_variables adds the variables that the referenced ones are defined through.
+// The assignments of a name are read once, when it is first reached.
+fn follow_variables(assignments []BuildAssignment, mut referenced map[string]bool) {
+	// The assignments of a name, chained from the last one; 0 ends a chain.
+	mut last := map[string]int{}
+	defer { unsafe { last.free() } }
+	mut previous := []int{len: assignments.len}
+	defer { unsafe { previous.free() } }
+	for i, a in assignments {
+		previous[i] = last[a.name]
+		last[a.name] = i + 1
+	}
+	mut queued := []bool{len: assignments.len}
+	defer { unsafe { queued.free() } }
+	mut queue := []int{cap: assignments.len}
+	defer { unsafe { queue.free() } }
+	for i, a in assignments {
+		if a.name in referenced {
+			queued[i] = true
+			queue << i
 		}
-		if name_end == end {
-			referenced[unsafe { text.substr_unsafe(i + 2, end) }] = true
+	}
+	for next := 0; next < queue.len; next++ {
+		value := assignments[queue[next]].value
+		for i := 0; value.len - i > 2; i++ {
+			if name := variable_reference(value, i) {
+				referenced[name] = true
+				for at := last[name]; at > 0 && !queued[at - 1]; at = previous[at - 1] {
+					queued[at - 1] = true
+					queue << at - 1
+				}
+			}
 		}
 	}
 }
@@ -493,16 +508,16 @@ fn mask_make_functions(command string) string {
 
 // scan_recipe_functions reports make functions written in a v recipe and records
 // which variables such recipes use.
-fn scan_recipe_functions(path string, content string, command string, mut referenced map[string]bool, mut limits []config.TraceLimit) {
+fn scan_recipe_functions(path string, content string, newlines []int, command string, mut referenced map[string]bool, mut limits []config.TraceLimit) {
 	masked := mask_make_functions(command)
 	defer { unsafe { masked.free() } }
 	// The command as written still shows a v command inside `$(shell ...)`.
-	scan_v_commands(path, content, command, command, mut referenced, mut limits)
-	scan_v_commands(path, content, command, masked, mut referenced, mut limits)
+	scan_v_commands(path, content, newlines, command, command, mut referenced, mut limits)
+	scan_v_commands(path, content, newlines, command, masked, mut referenced, mut limits)
 }
 
 // scan_v_commands finds the v commands in split and reads them at the same place in command.
-fn scan_v_commands(path string, content string, command string, split string, mut referenced map[string]bool, mut limits []config.TraceLimit) {
+fn scan_v_commands(path string, content string, newlines []int, command string, split string, mut referenced map[string]bool, mut limits []config.TraceLimit) {
 	mut start := 0
 	for start < split.len {
 		end := next_build_shell_break(split, start)
@@ -514,7 +529,7 @@ fn scan_v_commands(path string, content string, command string, split string, mu
 			for i in start .. end {
 				close := make_function_end(command, i)
 				if close >= 0 && mentions_prod(unsafe { command.substr_unsafe(i, close + 1) }) {
-					add_limit('make-function', path, content, content_offset(content,
+					add_limit('make-function', path, newlines, content_offset(content,
 						u64(command.str) + u64(i)), trace_make_function_message, mut limits)
 				}
 			}
@@ -527,7 +542,7 @@ fn scan_v_commands(path string, content string, command string, split string, mu
 }
 
 // scan_variable_functions reports make functions in the variables that v recipes use.
-fn scan_variable_functions(path string, content string, mut referenced map[string]bool, mut limits []config.TraceLimit) {
+fn scan_variable_functions(path string, content string, newlines []int, mut referenced map[string]bool, mut limits []config.TraceLimit) {
 	mut assignments := []BuildAssignment{cap: content.count('\n') + 1}
 	defer { unsafe { assignments.free() } }
 	mut pos := 0
@@ -545,16 +560,7 @@ fn scan_variable_functions(path string, content string, mut referenced map[strin
 		}
 		pos = end + 1
 	}
-	// Follow variables that are defined through other variables.
-	mut known := -1
-	for known != referenced.len {
-		known = referenced.len
-		for a in assignments {
-			if a.name in referenced {
-				add_variable_references(a.value, mut referenced)
-			}
-		}
-	}
+	follow_variables(assignments, mut referenced)
 	for a in assignments {
 		if a.name !in referenced {
 			continue
@@ -562,7 +568,7 @@ fn scan_variable_functions(path string, content string, mut referenced map[strin
 		for i in 0 .. a.value.len {
 			close := make_function_end(a.value, i)
 			if close >= 0 && mentions_prod(unsafe { a.value.substr_unsafe(i, close + 1) }) {
-				add_limit('make-function', path, content, content_offset(content,
+				add_limit('make-function', path, newlines, content_offset(content,
 					u64(a.value.str) + u64(i)), trace_make_function_message, mut limits)
 			}
 		}
@@ -620,7 +626,7 @@ fn inline_recipe(command string) ?string {
 
 // scan_recipe_scripts reports each word of a recipe command that names a .sh or .vsh
 // file, whether or not the command runs it. Shell comments are not read.
-fn scan_recipe_scripts(path string, content string, command string, mut limits []config.TraceLimit) {
+fn scan_recipe_scripts(path string, content string, newlines []int, command string, mut limits []config.TraceLimit) {
 	mut quote := u8(0) // A quoted `#` does not start a comment.
 	mut start := 0
 	mut i := 0
@@ -628,8 +634,8 @@ fn scan_recipe_scripts(path string, content string, command string, mut limits [
 		c := if i < command.len { command[i] } else { `\n` }
 		if c in [` `, `\t`, `\n`, `\r`, `;`, `&`, `|`, `<`, `>`, `(`, `)`, `,`] {
 			if is_script_word(unsafe { command.substr_unsafe(start, i) }) {
-				add_limit('external-script', path, content, content_offset(content, u64(command.str) +
-					u64(start)), trace_external_script_message, mut limits)
+				add_limit('external-script', path, newlines, content_offset(content,
+					u64(command.str) + u64(start)), trace_external_script_message, mut limits)
 			}
 			i++
 			start = i

@@ -357,6 +357,38 @@ fn cmp_report(name string, fixture CmpFixture, opts RunOptions) RunReport {
 	return cmp_run(root, opts)
 }
 
+// cmp_flat_report is cmp_report for trees of top-level files, made and removed as in
+// compare_lifetime_test.v: V 0.5.3 os.mkdir_all, os.rmdir_all, os.stat and os.getwd
+// leak under -gc none. The caller holds an arena.
+fn cmp_flat_report(name string, fixture CmpFixture) RunReport {
+	root := '.build/vlint-compare-${name}-${os.getpid()}'
+	base := root + '/base'
+	head := root + '/head'
+	assert unsafe { C.mkdir(&char(root.str), 0o755) } == 0
+	assert unsafe { C.mkdir(&char(base.str), 0o755) } == 0
+	assert unsafe { C.mkdir(&char(head.str), 0o755) } == 0
+	mut written := []string{cap: fixture.base.len + fixture.head.len}
+	defer {
+		for path in written {
+			os.rm(path) or {}
+		}
+		unsafe {
+			C.rmdir(&char(base.str))
+			C.rmdir(&char(head.str))
+			C.rmdir(&char(root.str))
+		}
+	}
+	for file, content in fixture.base {
+		written << base + '/' + file
+		os.write_file(written.last(), content) or { panic(err) }
+	}
+	for file, content in fixture.head {
+		written << head + '/' + file
+		os.write_file(written.last(), content) or { panic(err) }
+	}
+	return run_compare(base, head, '', RunOptions{})
+}
+
 fn cmp_counts(rep RunReport) []int {
 	c := rep.compare
 	return [c.added, c.policy, c.uncertain, c.existing, c.resolved, c.hidden]
@@ -1180,4 +1212,553 @@ fn test_compare_prints_trace_limits_only_with_trace() {
 		trace: true
 	})
 	assert format_text(traced).contains('trace-limit [external-script]')
+}
+
+// Every recipe gains -prod through its own variable, and a long shared variable gains
+// -ffast-math, above functions whose findings all move. A developer build stays well
+// under two seconds; sanitizer runs are several times slower and keep the wide limit.
+fn test_compare_variable_heavy_build_change_is_classified_within_two_seconds() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	recipes := 300
+	functions := 100
+	// vlint:allow(mem-builder-buf-leak): released with the scratch arena
+	mut shared := strings.new_builder(recipes * 32)
+	// vlint:allow(mem-builder-buf-leak): released with the scratch arena
+	mut makefile := strings.new_builder(recipes * 64)
+	// vlint:allow(mem-builder-buf-leak): released with the scratch arena
+	mut source := strings.new_builder(recipes * 128)
+	source.writeln('module demo\nfn check(n int) {\n\tassert n > 0\n}')
+	for i in 0 .. recipes {
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		shared.writeln('CFLAGS += -DOPT${i}')
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		makefile.writeln('F${i} = -prod\nr${i}:\n\tv $(F${i}) -cflags "$(CFLAGS)" -o app${i} .')
+	}
+	for i in 0 .. functions {
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		source.writeln('fn work${i}(xs []string) int {\n\tmut n := 0\n\tfor s in xs {\n\t\tn += s.split(",").len\n\t}\n\treturn n\n}')
+	}
+	shared.writeln('CFLAGS += -ffast-math')
+	// vlint:allow(mem-builder-str-leak): released with the scratch arena
+	head := shared.str() + makefile.str()
+	code := source.str()
+	policy := cmp_policy('build-fast-math-fp-conflict=warn', 'build-prod-assert-hazard=warn',
+		'build-prod-lto-perf=error', 'mem-loop-alloc=error')
+	// V 0.5.3 os.mkdir_all, os.rmdir_all, os.stat and os.getwd leak under -gc none, so
+	// the fixture is made as in compare_lifetime_test.v.
+	root := '.build/vlint-compare-heavy-${os.getpid()}'
+	base := root + '/base'
+	head_dir := root + '/head'
+	files := ['base/work.v', 'base/Makefile', 'base/vlint.toml', 'head/work.v', 'head/Makefile',
+		'head/vlint.toml']!
+	contents := [code, head.replace('-prod', '-g').replace('-ffast-math', '-g'), policy,
+		code.replace('module demo\n', 'module demo\n\n'), head, policy]!
+	assert unsafe { C.mkdir(&char(root.str), 0o755) } == 0
+	assert unsafe { C.mkdir(&char(base.str), 0o755) } == 0
+	assert unsafe { C.mkdir(&char(head_dir.str), 0o755) } == 0
+	defer {
+		for name in files {
+			os.rm(root + '/' + name) or {}
+		}
+		unsafe {
+			C.rmdir(&char(base.str))
+			C.rmdir(&char(head_dir.str))
+			C.rmdir(&char(root.str))
+		}
+	}
+	for i, name in files {
+		os.write_file(root + '/' + name, contents[i]) or { panic(err) }
+	}
+	sanitized := os.getenv('ASAN_OPTIONS') != '' || os.getenv('TSAN_OPTIONS') != ''
+	limit := if sanitized { cmp_time_limit } else { 2 * time.second }
+	watch := time.new_stopwatch()
+	rep := run_compare(base, head_dir, '', RunOptions{})
+	elapsed := watch.elapsed()
+	assert elapsed < limit, elapsed.str()
+	// Two groups per -prod line, one for fast-math; the moved loops stay existing.
+	assert cmp_counts(rep) == [2 * recipes + 1, 0, 0, functions, 0, 0]
+	assert rep.exit_code == 1
+	assert rep.findings.len == 2 * recipes + 1
+	assert rep.findings.all(it.grouped && it.status == .added && it.cause_build && !it.cause_code)
+	fast := rep.findings[0]
+	assert fast.rule_id == 'build-fast-math-fp-conflict'
+	assert fast.line == recipes + 1
+	assert fast.related.len == 2 * recipes
+	for i in 0 .. recipes {
+		// The recipe of variable i, below the shared block.
+		line := recipes + 1 + 3 * i + 3
+		affected := fast.related[i]
+		taken := fast.related[recipes + i]
+		assert affected.role == 'affected' && affected.line == line
+		assert taken.role == 'recipe' && taken.line == line
+		// `$(CFLAGS)` inside quotes, after `v $(F<i>) -cflags "`.
+		col := 19 + int(i >= 10) + int(i >= 100)
+		assert taken.col == col && taken.end_col == col + '$(CFLAGS)'.len
+	}
+	mut rules_seen := map[string]int{}
+	for i, f in rep.findings[1..] {
+		rules_seen[f.rule_id]++
+		line := recipes + 1 + 3 * (i / 2) + 1
+		assert f.line == line
+		asserted := f.rule_id == 'build-prod-assert-hazard'
+		affected := f.related[0]
+		recipe := f.related[1]
+		assert f.related.len == 2
+		assert affected.role == 'affected' && recipe.role == 'recipe'
+		assert affected.file == if asserted { 'work.v' } else { 'Makefile' }
+		assert affected.line == if asserted { 4 } else { line + 2 }
+		assert recipe.file == 'Makefile' && recipe.line == line + 2
+	}
+	for rule in ['build-prod-assert-hazard', 'build-prod-lto-perf'] {
+		assert rules_seen[rule] == recipes
+	}
+}
+
+fn cmp_next(mut state []u32, limit int) int {
+	state[0] = state[0] * 1664525 + 1013904223
+	return int((state[0] >> 8) % u32(limit))
+}
+
+// cmp_scaling_limit is for work that takes a tenth of it or less, and many times it
+// when done again for every recipe or variable. Sanitizers are several times slower.
+fn cmp_scaling_limit() time.Duration {
+	sanitized := os.getenv('ASAN_OPTIONS') != '' || os.getenv('TSAN_OPTIONS') != ''
+	return if sanitized { cmp_time_limit } else { 1500 * time.millisecond }
+}
+
+// cmp_reached_flags walks the graph from one node and returns the flag lines it meets.
+fn cmp_reached_flags(graph ReachGraph, from int, count int) []int {
+	mut seen := []bool{len: graph.edges.len}
+	mut queue := [from]
+	seen[from] = true
+	for i := 0; i < queue.len; i++ {
+		for child in graph.edges[queue[i]] {
+			if !seen[child] {
+				seen[child] = true
+				queue << child
+			}
+		}
+	}
+	mut flags := queue.filter(it < count)
+	flags.sort()
+	return flags
+}
+
+// cmp_first_free_lanes is batch_flags written from its rule: each flag line takes the
+// first lane that no flag line reached by one of its commands has taken.
+fn cmp_first_free_lanes(reached [][]int, count int) []int {
+	mut lanes := []int{len: count, init: -1}
+	for flag in 0 .. count {
+		mut taken := map[int]bool{}
+		for flags in reached {
+			if flag in flags {
+				for other in flags {
+					taken[lanes[other]] = true
+				}
+			}
+		}
+		for lane in 0 .. max_flag_batches {
+			if lane !in taken {
+				lanes[flag] = lane
+				break
+			}
+		}
+	}
+	return lanes
+}
+
+// Lanes are the first free ones in flag order, also through shared nodes and cycles,
+// and a command that reaches thousands of flag lines does not pair them.
+fn test_compare_batch_flags_takes_the_first_free_lane() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	mut state := [u32(3)]
+	for round in 0 .. 2000 {
+		count := 1 + cmp_next(mut state, 30)
+		shared := 1 + cmp_next(mut state, 8)
+		commands := 1 + cmp_next(mut state, 10)
+		mut graph := ReachGraph{
+			edges: [][]int{len: count + shared + commands}
+		}
+		for node in count .. count + shared + commands {
+			for flag in 0 .. count {
+				if cmp_next(mut state, 8) == 0 {
+					graph.edges[node] << flag
+				}
+			}
+			for other in count .. count + shared {
+				if cmp_next(mut state, 4) == 0 {
+					graph.edges[node] << other
+				}
+			}
+			if node >= count + shared {
+				graph.commands << node
+			}
+		}
+		reached := graph.commands.map(cmp_reached_flags(graph, it, count))
+		lanes := cmp_first_free_lanes(reached, count)
+		batches := batch_flags(graph, count)
+		assert batches.of == lanes, round.str()
+		for command, flags in reached {
+			assert batches.any_unmapped(command) == flags.any(lanes[it] < 0), round.str()
+			for lane in 0 .. max_flag_batches {
+				mut found := -1
+				for flag in flags {
+					if lanes[flag] == lane {
+						assert found < 0, round.str()
+						found = flag
+					}
+				}
+				assert batches.member(command, lane) == found, round.str()
+			}
+		}
+	}
+	count := 4000
+	mut wide := ReachGraph{
+		edges:    [][]int{len: 2 * count + 1}
+		commands: [2 * count]
+	}
+	for i in 0 .. count {
+		wide.edges[count + i] << i
+		wide.edges[2 * count] << count + i
+	}
+	watch := time.new_stopwatch()
+	batches := batch_flags(wide, count)
+	elapsed := watch.elapsed()
+	assert elapsed < cmp_scaling_limit(), elapsed.str()
+	assert batches.of == []int{len: count, init: if index < max_flag_batches { index } else { -1 }}
+}
+
+fn cmp_graph(content string, tokens []string) (BuildFile, []config.RelatedLocation, ReachGraph) {
+	file := index_build_file(content)
+	locs := flag_lines('Makefile', flag_words(file.code, tokens))
+	mut own := map[int][]int{}
+	for i, loc in locs {
+		own[file.line_of[loc.line - 1]] << i
+	}
+	return file, locs, file.reach_graph(own, locs.len)
+}
+
+// A recipe with many references in front of its flag variable asks the graph about
+// each, it does not search their flag lines.
+fn test_compare_fast_recipe_searches_long_flag_sets() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	count := 12000
+	mut makefile := strings.new_builder(count * 32)
+	makefile.writeln('FAST = -ffast-math')
+	for _ in 0 .. count {
+		makefile.writeln('OTHER += -Ofast')
+	}
+	others := '$(OTHER) '.repeat(count)
+	makefile.writeln('all:\n\tv ${others}$(FAST) .')
+	file, locs, graph := cmp_graph(makefile.str(), flag_tokens(fast_math_rule))
+	batches := batch_flags(graph, locs.len)
+	recipe := file.line_of[count + 2]
+	watch := time.new_stopwatch()
+	mut found := []config.RelatedLocation{cap: 3}
+	for _ in 0 .. 3 {
+		found << file.fast_recipe('Makefile', recipe, locs, 1, graph, batches)
+	}
+	elapsed := watch.elapsed()
+	assert elapsed < cmp_scaling_limit(), elapsed.str()
+	col := '\tv '.len + others.len + 1
+	assert found.all(it.line == count + 3 && it.col == col && it.end_col == col + '$(FAST)'.len)
+}
+
+// Only variables that lead to a flag line have a node, and what a target adds to a
+// shared variable stays outside the node that every command shares.
+fn test_compare_reach_graph_keeps_shared_values_once() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	mut makefile := strings.new_builder(2048)
+	for i in 0 .. 20 {
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		makefile.writeln('OPT${i} = -DOPT${i}\nCFLAGS += $(OPT${i})')
+	}
+	makefile.writeln('CFLAGS += -ffast-math')
+	for i in 0 .. 20 {
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		makefile.writeln('r${i}: CFLAGS += -Ofast\nr${i}:\n\tv -cflags "$(CFLAGS)" -o app .')
+	}
+	_, locs, graph := cmp_graph(makefile.str(), flag_tokens(fast_math_rule))
+	assert graph.ids.len == 1
+	assert graph.edges[graph.variables[graph.ids['CFLAGS']]] == [0]
+	batches := batch_flags(graph, locs.len)
+	assert batches.of[0] >= 0 && batches.of[1..].all(it >= 0 && it != batches.of[0])
+}
+
+// What a target adds through many variables is shared as a tree of them: a command of
+// the target reaches every flag line, another command none.
+fn test_compare_reach_graph_follows_many_target_additions() {
+	for count in [3, 64]! {
+		mut scratch := arena.new()
+		scratch.push()
+		mut makefile := strings.new_builder(count * 96)
+		for i in 0 .. count {
+			// vlint:allow(mem-loop-alloc): released with the scratch arena
+			makefile.writeln('N${i} = -g\nVFLAGS += $(N${i})')
+		}
+		for i in 0 .. count {
+			// vlint:allow(mem-loop-alloc): two sizes, released with the scratch arena
+			makefile.writeln('all: N${i} += -ffast-math')
+		}
+		makefile.writeln('all:\n\tv -o app .\nother:\n\tv -o app .')
+		file, locs, graph := cmp_graph(makefile.str(), flag_tokens(fast_math_rule))
+		scoped := cmp_reached_flags(graph, graph.commands[file.line_of[3 * count + 1]],
+			locs.len)
+		plain := cmp_reached_flags(graph, graph.commands[file.line_of[3 * count + 3]], locs.len)
+		total := locs.len
+		scratch.pop()
+		scratch.free()
+		assert total == count, count.str()
+		assert scoped.len == count, count.str()
+		assert plain.len == 0, count.str()
+	}
+}
+
+// cmp_graph_shape writes the shapes whose flag lines many aliases, targets or scoped
+// names share.
+fn cmp_graph_shape(shape string, count int) string {
+	// vlint:allow(mem-builder-buf-leak): released with the scratch arena
+	mut head := strings.new_builder(count * 64)
+	// vlint:allow(mem-builder-buf-leak): released with the scratch arena
+	mut tail := strings.new_builder(count * 64)
+	for i in 0 .. count {
+		match shape {
+			'aliases' {
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				head.writeln('O${i} = -prod\nCOMMON += $(O${i})\nF${i} = $(COMMON)')
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				tail.writeln('r${i}:\n\tv $(F${i}) . .')
+			}
+			'one-target' {
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				head.writeln('VFLAGS += $(O${i})\nall: O${i} = -prod\nF${i} = -prod')
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				tail.writeln('\tv $(F${i}) . .')
+			}
+			else {
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				head.writeln('O${i} = -d f${i}\nVFLAGS += $(O${i})')
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				tail.writeln('r${i}: O${i % 100} = -prod\nr${i}:\n\tv -o app .')
+			}
+		}
+	}
+	// vlint:allow(mem-builder-str-leak): released with the scratch arena
+	return head.str() + 'all:\n' + tail.str()
+}
+
+// The graph grows with the file, not with aliases or targets times flag lines.
+fn test_compare_reach_graph_grows_with_the_file() {
+	count := 4000
+	for shape in ['aliases', 'one-target', 'target-names'] {
+		mut scratch := arena.new()
+		scratch.push()
+		content := cmp_graph_shape(shape, count)
+		watch := time.new_stopwatch()
+		_, locs, graph := cmp_graph(content, ['-prod'])
+		batches := batch_flags(graph, locs.len)
+		elapsed := watch.elapsed()
+		limit := cmp_scaling_limit()
+		mut edges := 0
+		for list in graph.edges {
+			edges += list.len
+		}
+		nodes := graph.edges.len
+		lanes := batches.of.len
+		scratch.pop()
+		scratch.free()
+		assert lanes > 0, shape
+		assert nodes <= 12 * count, '${shape}: ${nodes}'
+		assert edges <= 20 * count, '${shape}: ${edges}'
+		assert elapsed < limit, '${shape}: ${elapsed}'
+	}
+}
+
+// Every target assigns the name that all aliases of the shared flags read, or one of the
+// names of a quoted list: what targets read alike is read once. A name that only another
+// target's value, or a replaced global one, refers to does not tell them apart.
+fn test_compare_shared_scoped_reads_are_classified_within_two_seconds() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	recipes := 300
+	policy := cmp_policy('build-fast-math-fp-conflict=warn', 'build-prod-assert-hazard=warn',
+		'build-prod-lto-perf=warn')
+	for shape in ['aliases', 'indirect', 'chained', 'wrapped', 'mixed', 'replaced', 'quoted-list',
+		'split-quote', 'prod-global', 'prod-nested'] {
+		// vlint:allow(mem-builder-buf-leak): released with the scratch arena
+		mut shared := strings.new_builder(recipes * 48)
+		// vlint:allow(mem-builder-buf-leak): released with the scratch arena
+		mut targets := strings.new_builder(recipes * 64)
+		if shape == 'quoted-list' {
+			shared.write_string('CFLAGS = "')
+		}
+		if shape == 'replaced' {
+			shared.writeln('OPT = $(U)')
+		}
+		// Global values that the targets name, one each, directly or through another.
+		// vlint:allow(mem-builder-buf-leak): released with the scratch arena
+		mut globals := strings.new_builder(recipes * 48)
+		for i in 0 .. recipes {
+			if shape in ['prod-global', 'prod-nested'] {
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				shared.writeln('F${i} = $(OPT) -d feature${i}\nVFLAGS += $(F${i})')
+				// The flag of each target is in a global value, also one level down.
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				value := if shape == 'prod-nested' {
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					'E${i} = $(D${i})\nr${i}: OPT = $(E${i})'
+				} else {
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					'r${i}: OPT = $(D${i})'
+				}
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				targets.writeln('D${i} = -prod\n${value}\nr${i}: F${i} = -g\nr${i}:\n\tv -o r${i} .')
+			} else if shape == 'split-quote' {
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				shared.writeln('F${i} = -d feature${i}\nVFLAGS += $(F${i})')
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				targets.writeln('r${i}: VFLAGS += -Dr${i}" -prod\nr${i}:\n\tv -o r${i} .')
+			} else if shape != 'quoted-list' {
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				shared.writeln('F${i} = $(OPT) -d feature${i}\nVFLAGS += $(F${i})')
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				other := if shape in ['mixed', 'replaced'] { 'r${i}: U = -d u${i}\n' } else { '' }
+				suffix := match shape {
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					'indirect' { '$(D${i})' }
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					'chained', 'wrapped' { '$(E${i})' }
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					else { 'u${i}' }
+				}
+				if shape in ['indirect', 'chained'] {
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					globals.writeln('D${i} = u${i}')
+				}
+				if shape == 'chained' {
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					globals.writeln('E${i} = $(D${i})')
+				} else if shape == 'wrapped' {
+					// Through a name that some target assigns, below.
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					globals.writeln('E${i} = $(U)')
+				}
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				targets.writeln('r${i}: OPT = -prod -d ${suffix}\n${other}r${i}:\n\tv -o r${i} .')
+			} else {
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				shared.write_string('$(F${i}) ')
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				targets.writeln('r${i}: F${i} = -ffast-math\nr${i}:\n\tv -o r${i} .')
+			}
+		}
+		if shape == 'quoted-list' {
+			shared.writeln('"')
+		} else if shape == 'split-quote' {
+			shared.writeln('VFLAGS += -cflags "')
+		}
+		if shape == 'mixed' {
+			targets.writeln('special: OPT = $(U)\nspecial:\n\tv .')
+		} else if shape == 'wrapped' {
+			targets.writeln('special: U = -d special\nspecial:\n\tv .')
+		}
+		// vlint:allow(mem-builder-str-leak): released with the scratch arena
+		head := shared.str() + targets.str() + globals.str()
+		fixture := cmp_pair('build-prod-lto-perf=warn', {
+			'check.v':    cmp_assert_source
+			'Makefile':   head.replace('-prod', '-g').replace('-ffast-math', '-g')
+			'vlint.toml': policy
+		}, {
+			'check.v':    cmp_assert_source
+			'Makefile':   head
+			'vlint.toml': policy
+		})
+		watch := time.new_stopwatch()
+		rep := cmp_flat_report('shared-reads', fixture)
+		elapsed := watch.elapsed()
+		sanitized := os.getenv('ASAN_OPTIONS') != '' || os.getenv('TSAN_OPTIONS') != ''
+		limit := if sanitized { cmp_time_limit } else { 2 * time.second }
+		assert elapsed < limit, '${shape}: ${elapsed}'
+		// Each flag line, of one target, groups what it changed.
+		groups := if shape == 'quoted-list' { recipes } else { 2 * recipes }
+		assert cmp_counts(rep) == [groups, 0, 0, 0, 0, 0], shape
+		assert rep.findings.len == groups, shape
+		for i, f in rep.findings {
+			recipe := if shape == 'quoted-list' { i } else { i / 2 }
+			// The line of the first target's flag and the lines of each target.
+			first, stride := match shape {
+				'aliases', 'indirect', 'chained', 'wrapped' { 2 * recipes + 1, 3 }
+				'mixed' { 2 * recipes + 1, 4 }
+				'replaced' { 2 * recipes + 2, 4 }
+				'split-quote' { 2 * recipes + 2, 3 }
+				'prod-global' { 2 * recipes + 1, 5 }
+				'prod-nested' { 2 * recipes + 1, 6 }
+				else { 2, 3 }
+			}
+			assert f.line == first + stride * recipe, '${shape}: ${f.line}'
+			assert f.grouped && f.status == .added && f.cause_build && !f.cause_code
+			if shape in ['prod-global', 'prod-nested'] {
+				// The recipe that takes the flag, and no other.
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				taken := f.related.filter(it.role == 'recipe')
+				assert taken.len == 1 && taken[0].line == f.line + stride - 1, '${shape}: ${f.line}'
+			}
+		}
+	}
+}
+
+// Targets that assign many names, reached through far more aliases than that, link
+// each of their assignments once.
+fn test_compare_reach_graph_shares_what_aliases_add() {
+	mut scratch := arena.new()
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	count := 300
+	names := 33
+	mut makefile := strings.new_builder(count * 900)
+	for i in 0 .. count {
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		makefile.writeln('F${i} = $(O${i % names})\nVFLAGS += $(F${i})')
+	}
+	for i in 0 .. count {
+		for j in 0 .. names {
+			// vlint:allow(mem-loop-alloc): released with the scratch arena
+			makefile.writeln('r${i}: O${j} = -prod')
+		}
+		// vlint:allow(mem-loop-alloc): released with the scratch arena
+		makefile.writeln('r${i}:\n\tv -o app .')
+	}
+	watch := time.new_stopwatch()
+	file, locs, graph := cmp_graph(makefile.str(), ['-prod'])
+	batches := batch_flags(graph, locs.len)
+	elapsed := watch.elapsed()
+	assert elapsed < cmp_scaling_limit(), elapsed.str()
+	assert locs.len == count * names
+	mut edges := 0
+	for list in graph.edges {
+		edges += list.len
+	}
+	lines := file.line_of.len
+	assert graph.edges.len <= 4 * lines, '${graph.edges.len} of ${lines}'
+	assert edges <= 7 * lines, '${edges} of ${lines}'
+	assert graph.sets.size() <= 20 * lines, '${graph.sets.size()} of ${lines}'
+	// The command of a target reaches its own flag lines and no other.
+	last := file.line_of[file.line_of.len - 2]
+	assert cmp_reached_flags(graph, graph.commands[last], locs.len) == []int{len: names, init: locs.len - names + index}
+	assert batches.any_unmapped(last)
 }
