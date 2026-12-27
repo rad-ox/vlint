@@ -1598,7 +1598,7 @@ fn test_compare_shared_scoped_reads_are_classified_within_two_seconds() {
 	policy := cmp_policy('build-fast-math-fp-conflict=warn', 'build-prod-assert-hazard=warn',
 		'build-prod-lto-perf=warn')
 	for shape in ['aliases', 'indirect', 'chained', 'wrapped', 'mixed', 'replaced', 'quoted-list',
-		'split-quote'] {
+		'split-quote', 'prod-global', 'prod-nested'] {
 		// vlint:allow(mem-builder-buf-leak): released with the scratch arena
 		mut shared := strings.new_builder(recipes * 48)
 		// vlint:allow(mem-builder-buf-leak): released with the scratch arena
@@ -1613,7 +1613,21 @@ fn test_compare_shared_scoped_reads_are_classified_within_two_seconds() {
 		// vlint:allow(mem-builder-buf-leak): released with the scratch arena
 		mut globals := strings.new_builder(recipes * 48)
 		for i in 0 .. recipes {
-			if shape == 'split-quote' {
+			if shape in ['prod-global', 'prod-nested'] {
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				shared.writeln('F${i} = $(OPT) -d feature${i}\nVFLAGS += $(F${i})')
+				// The flag of each target is in a global value, also one level down.
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				value := if shape == 'prod-nested' {
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					'E${i} = $(D${i})\nr${i}: OPT = $(E${i})'
+				} else {
+					// vlint:allow(mem-loop-alloc): released with the scratch arena
+					'r${i}: OPT = $(D${i})'
+				}
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				targets.writeln('D${i} = -prod\n${value}\nr${i}: F${i} = -g\nr${i}:\n\tv -o r${i} .')
+			} else if shape == 'split-quote' {
 				// vlint:allow(mem-loop-alloc): released with the scratch arena
 				shared.writeln('F${i} = -d feature${i}\nVFLAGS += $(F${i})')
 				// vlint:allow(mem-loop-alloc): released with the scratch arena
@@ -1691,10 +1705,18 @@ fn test_compare_shared_scoped_reads_are_classified_within_two_seconds() {
 				'mixed' { 2 * recipes + 1, 4 }
 				'replaced' { 2 * recipes + 2, 4 }
 				'split-quote' { 2 * recipes + 2, 3 }
+				'prod-global' { 2 * recipes + 1, 5 }
+				'prod-nested' { 2 * recipes + 1, 6 }
 				else { 2, 3 }
 			}
 			assert f.line == first + stride * recipe, '${shape}: ${f.line}'
 			assert f.grouped && f.status == .added && f.cause_build && !f.cause_code
+			if shape in ['prod-global', 'prod-nested'] {
+				// The recipe that takes the flag, and no other.
+				// vlint:allow(mem-loop-alloc): released with the scratch arena
+				taken := f.related.filter(it.role == 'recipe')
+				assert taken.len == 1 && taken[0].line == f.line + stride - 1, '${shape}: ${f.line}'
+			}
 		}
 	}
 }

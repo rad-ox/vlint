@@ -938,6 +938,7 @@ mut:
 	skipped   bool        // The whole word is a reference, to no variable.
 	prods     []int       // Where -prod stands as a V argument, ascending.
 	same      int         // The first value that a read cannot tell from this one.
+	numbered  bool        // A global value that stands for all that read alike.
 }
 
 // BuildTarget is what the recipes of one target see of the variables it assigns.
@@ -1203,10 +1204,10 @@ fn (index &BuildIndex) write_name(mut shape strings.Builder, id int) {
 }
 
 // number_alike_globals numbers the global values that no target assigns and that read
-// alike, also when the expansion or depth limit cuts a read. A value that holds -prod
-// itself has no number, as the place of the flag matters, nor has one in a cycle. A
-// name written in a value counts by its number, else by itself, so the names that a
-// value writes are numbered before it.
+// alike, also when the expansion or depth limit cuts a read. Where their -prod words
+// stand differs: reads keep those as holes. A value in a cycle has no number. A name
+// written in a value counts by its number, else by itself, so the names that a value
+// writes are numbered before it.
 fn (mut index BuildIndex) number_alike_globals() {
 	count := index.defaults.len
 	mut waiting := []int{len: count} // Written names that may still get a number.
@@ -1235,15 +1236,14 @@ fn (mut index BuildIndex) number_alike_globals() {
 	for i := 0; i < queue.len; i++ {
 		id := queue[i]
 		value := index.values[index.defaults[id]]
-		if value.prods.len == 0 {
-			// An empty value is not expanded at all.
-			mut key := index.value_shape(value)
-			key += if value.text == '' { 'empty' } else { '' }
-			if key !in numbers {
-				numbers[key] = numbers.len + 1
-			}
-			index.alike[id] = numbers[key]
+		// An empty value is not expanded at all.
+		mut key := index.value_shape(value)
+		key += if value.text == '' { 'empty' } else { '' }
+		if key !in numbers {
+			numbers[key] = numbers.len + 1
 		}
+		index.alike[id] = numbers[key]
+		index.values[index.defaults[id]].numbered = true
 		for user in users[id] {
 			waiting[user]--
 			if waiting[user] == 0 {
@@ -1763,6 +1763,17 @@ struct BuildMemo {
 	stopped bool // `run` or `test` ended the value.
 	effect  BuildEffect
 	holes   int // Its -prod words in target values, as a set of holes.
+	below   int // Those in the value itself or below its references, relative to it.
+}
+
+// BuildHoles is a set of -prod words that stand elsewhere for another target sharing
+// a read. It is one word of a value, the words below one of its references, or the
+// union of other sets, which are shared and never copied.
+struct BuildHoles {
+	name   int = -1 // The target value it starts at; -1 relative to the value read.
+	at     int   // Number of the -prod word, or of the reference.
+	child  int   // The set below that reference, or 0 for a -prod word.
+	joined []int // The sets of a union, ascending.
 }
 
 // BuildSpan is a stretch of a build file.
@@ -1788,13 +1799,18 @@ mut:
 	flags      map[int]bool
 	recipes    []BuildSpan
 	last       int = -1 // Offset of the line end after the last recipe.
-	// A -prod word in a target value stands elsewhere in the file for every target
-	// sharing a read of it, so reads keep it as a hole: its variable and number.
-	nesting   int     // Reads being made.
-	holes     []int   // Hole sets found by them.
-	hole_sets [][]u64 // Sorted; set i + 1.
-	hole_ids  map[string]int
-	replayed  map[u64]bool // Hole sets already placed, per target.
+	// A -prod word in a target value, or in a global one that reads like others,
+	// stands elsewhere in the file for another target sharing a read of it, so reads
+	// keep it as a hole: the references that lead to it and its number.
+	nesting   int          // Reads being made.
+	holes     []int        // Sets found by them that start at a target value.
+	below     []int        // Sets found by them relative to the value being read.
+	hole_sets []BuildHoles // Set i + 1.
+	leaf_ids  map[u64]int  // Set of one relative word or reference.
+	union_ids map[string]int
+	rooted    map[u64]int  // A relative set, started at a target value.
+	replayed  map[u64]bool // Sets already placed, per target.
+	placed    map[u64]bool // Relative sets already placed, per global value.
 }
 
 // enter selects the variables that the recipes of a target see.
@@ -1898,9 +1914,12 @@ fn (mut r BuildReader) read_units(value BuildValue, low int, high int, node int,
 			r.expansions -= known.budget - known.left
 			r.expect = known.expect
 			r.effect.add(known.effect)
-			// The words of global values are recorded; those of target values and
-			// the recipe that uses them can be new.
+			// Some words of global values, those of target values and the recipe that
+			// uses them can be new.
 			r.fill_holes(known.holes)
+			if known.below > 0 && r.nesting > 0 {
+				r.below << known.below
+			}
 			if known.effect.prod && r.reading == .prod_origin {
 				r.add_recipe(r.recipe, r.recipe_len)
 			}
@@ -1911,6 +1930,7 @@ fn (mut r BuildReader) read_units(value BuildValue, low int, high int, node int,
 	before := r.effect
 	r.effect = BuildEffect{}
 	mark := r.holes.len
+	mark_below := r.below.len
 	r.nesting++
 	mut stopped := false
 	if high - low > 1 {
@@ -1920,10 +1940,16 @@ fn (mut r BuildReader) read_units(value BuildValue, low int, high int, node int,
 	} else if r.reading == .fast_math {
 		r.read_fast_words(value.text, units.cuts[low], units.cuts[high], depth)
 	} else {
-		stopped = r.read_v_words(value, units.cuts[low], units.cuts[high], depth)
+		// A unit that names a variable is that one reference.
+		stopped = r.read_v_words(value, units.cuts[low], units.cuts[high], named, depth)
 	}
 	r.nesting--
-	holes := r.join_holes(mark)
+	mut below := r.take_holes(mut r.below, mark_below)
+	if below > 0 && value.name >= 0 {
+		r.holes << r.root_holes(value.name, below)
+		below = 0
+	}
+	holes := r.take_holes(mut r.holes, mark)
 	r.memo[key] = BuildMemo{
 		budget:  budget
 		left:    r.expansions
@@ -1931,6 +1957,7 @@ fn (mut r BuildReader) read_units(value BuildValue, low int, high int, node int,
 		stopped: stopped
 		effect:  r.effect
 		holes:   holes
+		below:   below
 	}
 	if holes > 0 {
 		// Reading them placed them for this target.
@@ -1939,55 +1966,88 @@ fn (mut r BuildReader) read_units(value BuildValue, low int, high int, node int,
 			r.holes << holes
 		}
 	}
+	if below > 0 && r.nesting > 0 {
+		r.below << below
+	}
 	mut effect := before
 	effect.add(r.effect)
 	r.effect = effect
 	return stopped
 }
 
-// hole_set returns the number of a sorted set of holes.
-fn (mut r BuildReader) hole_set(holes []u64) int {
-	key := holes.map(it.str()).join(',')
-	if known := r.hole_ids[key] {
+// hole_leaf returns the relative set of one -prod word, or of what a reference leads to.
+fn (mut r BuildReader) hole_leaf(at int, child int) int {
+	key := u64(at) << 32 | u64(child)
+	if known := r.leaf_ids[key] {
 		return known
 	}
-	r.hole_sets << holes
-	r.hole_ids[key] = r.hole_sets.len
+	r.hole_sets << BuildHoles{
+		at:    at
+		child: child
+	}
+	r.leaf_ids[key] = r.hole_sets.len
 	return r.hole_sets.len
 }
 
-// join_holes makes one set of those found from mark on, or 0. A read expands at most
-// 512 variables, which bounds the holes of a set.
-fn (mut r BuildReader) join_holes(mark int) int {
-	if r.holes.len == mark {
+// take_holes removes the sets found from mark on and returns their union.
+fn (mut r BuildReader) take_holes(mut found []int, mark int) int {
+	if found.len == mark {
 		return 0
 	}
-	mut found := r.holes[mark..].clone()
-	r.holes.trim(mark)
-	found.sort()
-	if found.first() == found.last() {
-		return found[0]
+	mut sets := found[mark..].clone()
+	found.trim(mark)
+	return r.join_holes(mut sets)
+}
+
+// join_holes returns the union of some sets, or 0 for none, without their members.
+fn (mut r BuildReader) join_holes(mut sets []int) int {
+	if sets.len == 0 {
+		return 0
 	}
-	mut total := 0
-	for set in found {
-		total += r.hole_sets[set - 1].len
-	}
-	mut all := []u64{cap: total}
-	for i, set in found {
-		if i == 0 || set != found[i - 1] {
-			all << r.hole_sets[set - 1]
-		}
-	}
-	all.sort()
-	mut kept := 0
-	for hole in all {
-		if kept == 0 || hole != all[kept - 1] {
-			all[kept] = hole
+	sets.sort()
+	mut kept := 1
+	for set in sets {
+		if set != sets[kept - 1] {
+			sets[kept] = set
 			kept++
 		}
 	}
-	all.trim(kept)
-	return r.hole_set(all)
+	sets.trim(kept)
+	if kept == 1 {
+		return sets[0]
+	}
+	key := sets.map(it.str()).join(',')
+	if known := r.union_ids[key] {
+		return known
+	}
+	r.hole_sets << BuildHoles{
+		joined: sets
+	}
+	r.union_ids[key] = r.hole_sets.len
+	return r.hole_sets.len
+}
+
+// root_holes starts a relative set at the target value of name.
+fn (mut r BuildReader) root_holes(name int, set int) int {
+	key := u64(name) << 32 | u64(set)
+	if known := r.rooted[key] {
+		return known
+	}
+	holes := r.hole_sets[set - 1]
+	mut root := 0
+	if holes.joined.len > 0 {
+		mut sets := holes.joined.map(r.root_holes(name, it))
+		root = r.join_holes(mut sets)
+	} else {
+		r.hole_sets << BuildHoles{
+			name:  name
+			at:    holes.at
+			child: holes.child
+		}
+		root = r.hole_sets.len
+	}
+	r.rooted[key] = root
+	return root
 }
 
 // fill_holes records the words of a hole set where the current target writes them.
@@ -1998,18 +2058,56 @@ fn (mut r BuildReader) fill_holes(set int) {
 	if r.nesting > 0 {
 		r.holes << set
 	}
+	r.replay_holes(set)
+}
+
+// replay_holes places a set that starts at target values, each part once per target.
+fn (mut r BuildReader) replay_holes(set int) {
 	key := u64(set) << 32 | u64(r.context)
 	if key in r.replayed {
 		return
 	}
 	r.replayed[key] = true
-	for hole in r.hole_sets[set - 1] {
-		name := int(hole >> 32)
-		local := r.index.values[r.index.targets[r.context].local[name]]
-		flag := r.target_offset(name, local.prods[int(hole & 0xffffffff)])
-		if flag >= 0 {
-			r.flags[flag] = true
+	holes := r.hole_sets[set - 1]
+	if holes.joined.len > 0 {
+		for joined in holes.joined {
+			r.replay_holes(joined)
 		}
+		return
+	}
+	local := r.index.values[r.index.targets[r.context].local[holes.name]]
+	if holes.child == 0 {
+		r.add_flag(r.target_offset(holes.name, local.prods[holes.at]))
+	} else {
+		r.place_holes(holes.child, r.index.defaults[local.args.ref_names[holes.at]])
+	}
+}
+
+// place_holes places a relative set in a global value and the values it refers to.
+fn (mut r BuildReader) place_holes(set int, at int) {
+	key := u64(set) << 32 | u64(at)
+	if key in r.placed {
+		return
+	}
+	r.placed[key] = true
+	holes := r.hole_sets[set - 1]
+	if holes.joined.len > 0 {
+		for joined in holes.joined {
+			r.place_holes(joined, at)
+		}
+		return
+	}
+	value := r.index.values[at]
+	if holes.child == 0 {
+		r.add_flag(r.offset_of(value, value.prods[holes.at]))
+	} else {
+		r.place_holes(holes.child, r.index.defaults[value.args.ref_names[holes.at]])
+	}
+}
+
+fn (mut r BuildReader) add_flag(offset int) {
+	if offset >= 0 {
+		r.flags[offset] = true
 	}
 }
 
@@ -2051,8 +2149,9 @@ fn (mut r BuildReader) read_fast_words(text string, from int, to int, depth int)
 }
 
 // read_v_words reads V arguments, expanding the variables written as whole words, and
-// reports whether `run` or `test` ended them.
-fn (mut r BuildReader) read_v_words(value BuildValue, from int, to int, depth int) bool {
+// reports whether `run` or `test` ended them. slot is the number of the reference that
+// from..to is, if it is one.
+fn (mut r BuildReader) read_v_words(value BuildValue, from int, to int, slot int, depth int) bool {
 	text := value.text
 	// The end of the line of the last hole: one hole per line is enough.
 	mut held := 0
@@ -2087,9 +2186,16 @@ fn (mut r BuildReader) read_v_words(value BuildValue, from int, to int, depth in
 				r.recipe = r.offset_of(value, word_start)
 				r.recipe_len = word.len
 			}
+			mark := r.below.len
 			r.read_value(id, at, depth + 1)
 			if outer {
 				r.recipe = -1
+			}
+			// Words of a global value that reads like others: what leads there from
+			// this value finds them, when it too stands for others.
+			below := r.take_holes(mut r.below, mark)
+			if below > 0 && (value.name >= 0 || value.numbered) {
+				r.below << r.hole_leaf(slot, below)
 			}
 		} else if r.expect {
 			if r.reading == .prod_lto {
@@ -2102,19 +2208,14 @@ fn (mut r BuildReader) read_v_words(value BuildValue, from int, to int, depth in
 		} else if word == '-prod' {
 			r.effect.prod = true
 			if r.reading == .prod_origin {
-				flag := if value.name < 0 {
+				r.add_flag(if value.name < 0 {
 					r.offset_of(value, word_start)
 				} else {
 					r.target_offset(value.name, word_start)
-				}
-				if flag >= 0 {
-					r.flags[flag] = true
-				}
-				if value.name >= 0 && word_start >= held {
-					mut one := []u64{cap: 1}
+				})
+				if (value.name >= 0 || value.numbered) && word_start >= held {
 					// By number: targets sharing this read write it elsewhere.
-					one << u64(value.name) << 32 | u64(part_at(value.prods, word_start) - 1)
-					r.holes << r.hole_set(one)
+					r.below << r.hole_leaf(part_at(value.prods, word_start) - 1, 0)
 					held = word_start
 					part_end := value_part_end(value, word_start)
 					for held < part_end && text[held] != `\n` {
@@ -2332,7 +2433,7 @@ fn (mut r BuildReader) recipe_enables_fast_math(part string) bool {
 fn (mut r BuildReader) recipe_enables_prod_lto(args string) bool {
 	r.reset()
 	r.variable('VFLAGS', 0)
-	r.read_v_words(BuildValue{ text: args }, 0, args.len, 0)
+	r.read_v_words(BuildValue{ text: args }, 0, args.len, 0, 0)
 	flags := r.effect
 	return flags.prod && !flags.object_input && flags.lto >= 0
 		&& (!flags.no_default_lto || flags.lto > 0)

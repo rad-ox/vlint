@@ -193,7 +193,7 @@ fn (mut r BuildReader) recipe_uses_prod(command string) bool {
 				parts:  [args]
 				starts: [0]
 			}
-			r.read_v_words(text, 0, args.len, 0)
+			r.read_v_words(text, 0, args.len, 0, 0)
 			found = found || r.effect.prod
 		}
 		if end < command.len && command[end] == `#` {
