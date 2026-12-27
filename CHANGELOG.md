@@ -2,6 +2,18 @@
 
 User-visible changes, newest release first.
 
+## 0.5.3 — 2026-12-27
+
+No new rules (95). Ordinary lint output, exit codes, and baseline files are unchanged.
+
+- Speed up `--compare-to` on large build files with hundreds of `-prod` / `-ffast-math` recipes, shared variable chains, and target-scoped overrides: replace repeated full-file rescans with a shared indexed build-flag reader in `vlint/rules/` and a single reach graph in `compare.v`, cutting 300–400 recipe comparison runs from multi-second / >10s down to ~0.04–0.5s with byte-identical output and ~11x lower peak RSS.
+- Extend `--trace` from 3 to 5 rules: add borrow-origin locations (`role: "origin"`) for `mem-borrowed-slice-uaf` and ordered element-free code flows (`role: "element-free"`, SARIF `codeFlows`) for `mem-elem-deep-free-uaf`.
+- Extend `vlint fix`:
+  - Remove stale standalone `// vlint:allow(...)` directives directly following bodyless `fn C.*` declarations by scanning real comments via `v.scanner`.
+  - Add non-applying `.clone()` removal suggestions (`FixMode.suggestion`) for `mem-range-clone-leak` and `mem-map-key-clone-leak`.
+- Add `make bench` (`scripts/bench.sh`: cold/warm `p50`/`p95`/RSS over `full_tree`, `stdin_path`, and `compare_large_build` with `--baseline` regression gating) and `--summary-json` in `scripts/ab_corpus.sh`.
+- Rewrite `README.md` to be concise and aligned with `v0.5.3`.
+
 ## 0.5.2 — 2026-12-25
 
 - Add `mem-const-cap-grow-leak` (`memory_core`, all V versions, `-gc none`): a slice initialized with a constant `cap:` and appended with `<<` in a loop without `flags.set(.noslices)` leaks every superseded backing array when it grows past `cap`. Because an outer caller-owned arena cannot be seen locally, the rule is `off` in templates; enable it in `[rules.memory]` for non-arena `-gc none` codebases.
