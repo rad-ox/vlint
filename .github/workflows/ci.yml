@@ -3,6 +3,15 @@ name: CI
 'on':
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'CHANGELOG.md'
+      - 'CONTRIBUTING.md'
+      - 'CODE_OF_CONDUCT.md'
+      - 'SECURITY.md'
+      - 'SUPPORT.md'
+      - 'LICENSE'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
   pull_request:
   workflow_dispatch:
 
@@ -18,15 +27,72 @@ defaults:
     shell: bash
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+      readme: ${{ steps.filter.outputs.readme }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pinned commit
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify changed paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            printf 'code=true\nreadme=true\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base=""
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE_SHA" ]]; then
+            base="$PR_BASE_SHA"
+          elif [[ -n "$PUSH_BEFORE" && "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]]; then
+            base="$PUSH_BEFORE"
+          fi
+          if [[ -z "$base" ]] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            printf 'code=true\nreadme=true\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          code=false
+          readme=false
+          while IFS= read -r path; do
+            [[ -z "$path" ]] && continue
+            case "$path" in
+              README.md)
+                readme=true
+                ;;
+              docs/*|CHANGELOG.md|CONTRIBUTING.md|CODE_OF_CONDUCT.md|SECURITY.md|SUPPORT.md|LICENSE|.github/PULL_REQUEST_TEMPLATE.md)
+                ;;
+              *)
+                code=true
+                ;;
+            esac
+          done < <(git diff --name-only "$base" HEAD)
+          printf 'code=%s\nreadme=%s\n' "$code" "$readme" >> "$GITHUB_OUTPUT"
+
   build-and-test:
+    needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pinned commit
+      - name: Skip build for docs-only changes
+        if: needs.changes.outputs.code != 'true' && needs.changes.outputs.readme != 'true'
+        run: echo "Docs/assets-only change; skipping build, tests, and sanitizers."
+
+      - if: needs.changes.outputs.code == 'true' || needs.changes.outputs.readme == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pinned commit
         with:
           persist-credentials: false
 
       - name: Cache pinned V toolchain
+        if: needs.changes.outputs.code == 'true' || needs.changes.outputs.readme == 'true'
         id: cache-v
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -34,10 +100,11 @@ jobs:
           key: v-toolchain-${{ runner.os }}-${{ hashFiles('toolchain.lock') }}
 
       - name: Install pinned V toolchain
-        if: steps.cache-v.outputs.cache-hit != 'true'
+        if: (needs.changes.outputs.code == 'true' || needs.changes.outputs.readme == 'true') && steps.cache-v.outputs.cache-hit != 'true'
         run: make toolchain
 
       - name: Cache pinned DRIFT Free CLI
+        if: needs.changes.outputs.code == 'true'
         id: cache-drift
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -45,7 +112,7 @@ jobs:
           key: drift-free-0.17.0-${{ runner.os }}-x64
 
       - name: Install pinned DRIFT Free CLI
-        if: steps.cache-drift.outputs.cache-hit != 'true'
+        if: needs.changes.outputs.code == 'true' && steps.cache-drift.outputs.cache-hit != 'true'
         run: |
           rm -rf .toolchain/drift && mkdir -p .toolchain/drift
           curl -fsSL -o .toolchain/drift.tar.gz \
@@ -56,17 +123,27 @@ jobs:
           chmod 755 .toolchain/drift/drift
 
       - name: Verify formatting and vet
+        if: needs.changes.outputs.code == 'true'
         run: make fmt && make vet
 
       - name: Verify bridge provenance
+        if: needs.changes.outputs.code == 'true'
         run: make bridge-provenance
 
       - name: Build release binary and self-lint
+        if: needs.changes.outputs.code == 'true'
         env:
           PROD: "1"
         run: make build PROD=1 && make self-lint
 
+      - name: Verify README rule catalogue sync (README-only change)
+        if: needs.changes.outputs.code != 'true' && needs.changes.outputs.readme == 'true'
+        run: |
+          make build
+          .build/vlint --list-rules --markdown | cmp - <(sed -n '/^## Rule Catalogue$/,/^## /{ /^|/p; }' README.md)
+
       - name: Smoke-test CLI outputs
+        if: needs.changes.outputs.code == 'true'
         run: |
           ver="$(sed -n "s/^[[:space:]]*version: '\(.*\)'$/\1/p" v.mod)"
           test -n "$ver"
@@ -77,15 +154,20 @@ jobs:
           .build/vlint --list-rules --markdown | cmp - <(sed -n '/^## Rule Catalogue$/,/^## /{ /^|/p; }' README.md)
 
       - name: Run full V test suite and contract checks
+        if: needs.changes.outputs.code == 'true'
         run: make test-ci DRIFT="$(pwd)/.toolchain/drift/drift"
 
       - name: Run leak, address and undefined-behaviour sanitizer lifetime test
+        if: needs.changes.outputs.code == 'true'
         run: make lsan
 
       - name: Build Linux release archive and verify checksum
+        if: needs.changes.outputs.code == 'true'
         run: make package && (cd .build/dist && sha256sum -c SHA256SUMS)
 
   tsan-and-fuzz:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
