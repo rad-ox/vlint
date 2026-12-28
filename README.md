@@ -1,82 +1,57 @@
 # vlint
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5d87bf.svg)
-[![95 rules](https://img.shields.io/badge/rules-95-2ea44f.svg)](#rule-catalogue)
 [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-rad--ox-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/rad-ox)
 
 Static AST and policy linter for V repositories, written in zero-dependency V (`-gc none`). Missing or invalid project policy fails closed.
 
-- **95 rules:** 59 GC-independent (C FFI, portability, build recipes, correctness, performance) and 36 `-gc none` manual-memory rules (leaks, UAF, ownership, compiler/vlib version-pinned hazards).
-- **Explicit policy (`vlint.toml`):** selects files, severities, compiler profile, overrides, and multi-profile matrices; no hidden fallback defaults.
-- **Full-branch AST:** uses V 0.5.3's `v.flat` parser with `$if` branches preserved and per-file arena reclamation.
+Covers C FFI, portability, build recipes, correctness, and performance under default GC, plus manual-memory ownership, UAF, leak, and version-pinned compiler/vlib hazards when `[profile] gc_none = true`.
 
 ![vlint --trace output](docs/assets/trace-demo.svg)
 
 ## Quickstart
 
-Build and install from source on Linux x86-64 (or download a release archive from [GitHub Releases](https://github.com/rad-ox/vlint/releases)):
+Download a release archive from [GitHub Releases](https://github.com/rad-ox/vlint/releases), or build from source (Linux x86-64):
 
 ```sh
 git clone https://github.com/rad-ox/vlint.git && cd vlint
 make toolchain && make build PROD=1 && make install
 ```
 
-`make toolchain` downloads and verifies the pinned V compiler (`toolchain.lock`). `make install` installs `.build/vlint.prod` to `$PREFIX/bin` (`$HOME/.local/bin` by default).
-
-In any V project:
+In your V project:
 
 ```sh
 vlint init --template gc-default-v053   # or gc-none-v053 / minimal
 vlint check-config
 vlint .
-vlint explain ffi-tos-c-call-hazard
 ```
 
-## CLI Reference
+## Commands
 
-```text
-vlint [options] [root_dir]
-vlint check-config [--config <vlint.toml>] [root_dir]
-vlint explain-path [--config <vlint.toml>] <rel_path> [root_dir]
-vlint explain <rule-id>
-vlint init --template <name> [--out <vlint.toml>]
-vlint v-diff [--config <vlint.toml>] [--format text|json] <from> <to> [root_dir]
-vlint fix (--diff|--apply) [--config <vlint.toml>] [--format text|json] [--jobs <N>] [root_dir]
-vlint fix --diff --stdin-path <file> [root_dir]
-vlint --list-rules [--verbose|-v|--markdown]
-vlint --version|-V | --help|-h
+Run `vlint --help` for the full option list and `vlint explain <rule-id>` for offline rule documentation.
+
+```sh
+vlint .                                       # lint repository (text, json, github, sarif)
+vlint --trace .                               # attach causal reasons, related lines, and codeFlows
+vlint --compare-to <base_dir> .               # PR diff: report only new, policy, or uncertain findings
+vlint --matrix .                              # lint all [[matrix]] profile variants in one pass
+vlint --stdin-path src/main.v --format json . # lint unsaved editor buffer with disk context
+vlint fix --diff . | vlint fix --apply .      # preview suggestions / remove stale vlint:allow lines
+vlint v-diff <from> <to>                      # list rules that start or stop applying between V versions
+vlint check-config | explain-path <path>      # validate policy and inspect path/override resolution
 ```
 
-| Flag | Purpose |
-| --- | --- |
-| `--config <path>` | Override `<root_dir>/vlint.toml`. |
-| `--format text\|json\|github\|sarif` | Output format (`text` default, JSON, GitHub annotations, SARIF 2.1.0). |
-| `--summary` | Aggregate counts by rule and severity (`text` or `json`). |
-| `--files <p1,p2,...>` / `--files-from <path\|->` (`--null`, `-0`) | Lint specific files with same-directory context (use full-tree lint in CI). |
-| `--stdin-path <file>` | Lint an unsaved buffer from stdin in place of `<file>`, reading sibling V and build files from disk. |
-| `--jobs <N>` | Cap parallel worker shards. |
-| `--trace` | Attach causal reasons and related locations (5 rules) plus build-file `trace_limits`. |
-| `--compare-to <base_dir>` | Lint `base_dir` and `root_dir` together and report only `new`, `policy`, or `uncertain` findings. |
-| `--matrix` | Lint every `[[matrix]]` entry in one pass and merge findings with `profiles` / `not_checked`. |
-| `--check-suppressions` | Fail on stale `// vlint:allow(<rule>): <reason>` directives. |
-| `--fail-on-warn` | Exit `1` on residual warnings (severities in reports stay unchanged). |
-| `--baseline` / `--write-baseline` / `--check-baseline` / `--prune-baseline` | JSONL baseline ratchet and maintenance. |
+**Exit codes:** `0` clean lint or maintenance · `1` error findings (or warnings with `--fail-on-warn`), stale baseline, or zero `check-config` matches · `2` operational/integrity failure (`VL-E001`–`VL-E007`).
 
-**Exit codes:** `0` clean lint or successful maintenance · `1` error findings (or warnings with `--fail-on-warn`), stale baseline, or zero `check-config` matches · `2` operational/integrity failure (`VL-E001` missing policy, `VL-E002` unknown rule, `VL-E003` invalid args/policy/input, `VL-E004` unreadable input, `VL-E005` baseline failure, `VL-E006` `VL000` parse/directive error stopping `--compare-to`, `VL-E007` `vlint fix` safety refusal).
+## Policy & Workflows
 
-## Key Workflows
-
-### Policy (`vlint.toml`)
-
-See [`vlint.toml`](vlint.toml) for a complete example. Required keys: `version = 2`, `[profile].gc_none`, nonempty `[paths].include`, and at least one rule table (`[rules.build]`, `[rules.ffi]`, `[rules.memory]`, or flat `[rules]`). Unlisted rules default to `off`.
+Policy lives in `vlint.toml` (`version = 2`, explicit `[profile]`, `[paths]`, and `[rules.*]`; unlisted rules default to `off`). See [`vlint.toml`](vlint.toml) for a complete example:
 
 ```toml
 version = 2
 
 [profile]
 gc_none = true
-v_version = "0.5.3"   # exact version or inclusive range, e.g. ">=0.5.3", "0.5.2..0.5.3"
 
 [paths]
 include = ["**/*.v"]
@@ -96,64 +71,18 @@ glob = "**/*_test.v"
 rules = { mem-loop-alloc = "off" }
 ```
 
-Optional `[profile]` fields: `prod`, `banned_io_globs`, `monolith_main_max_files`, `monolith_main_max_imports`, `vlib_c_symbols`, `owned_string_slice_ctors`, `non_owning_string_sinks`, and `nonowning_containers`. Inline exceptions require a reason on the finding line or the line directly above: `// vlint:allow(mem-loop-alloc): bounded cold path`.
+- **Inline suppressions:** `// vlint:allow(<rule-id>): <reason>` on the diagnostic line or the line above (`--check-suppressions` catches stale ones; `vlint fix --apply` removes standalone stale directives).
+- **Baseline ratchet:** `--write-baseline`, `[baseline].path`, `--check-baseline`, and `--prune-baseline`.
+- **Pre-commit & CI:** install `scripts/pre-commit-vlint.sh` as `.git/hooks/pre-commit`, or upload `--format sarif` (and `--compare-to` on pull requests) in GitHub Actions.
 
-### Tracing (`--trace`)
+## Development
 
-`--trace` explains why a finding fired without changing findings, fingerprints, or exit codes. It emits `reason` and `related` in JSON/text, `relatedLocations` / `codeFlows` in SARIF, and `trace_limits` for unexpanded make functions or external scripts:
-
-| Rule | Reason | Related locations |
-| --- | --- | --- |
-| `build-prod-assert-hazard` | `build-file` / `profile-prod` | `-prod` flag line (`flag`) and recipe using the variable (`recipe`). |
-| `mem-push-free-uaf` | `owned-copy` / `unknown-origin` | Ordered copy (`origin`), stores (`retained`), and free (SARIF `codeFlows`). |
-| `mem-borrowed-slice-uaf` | `borrowed-slice` | Ordered borrow/shallow-clone sites (`origin`). |
-| `mem-elem-deep-free-uaf` | `elem-deep-free` | Ordered loop element free (`element-free`) → slice free (SARIF `codeFlows`). |
-| `ffi-tos-c-call-hazard` | `tos-view` | View creation statement (`origin`; omitted for inline `tos(...)`). |
-
-### PR Comparison (`--compare-to`)
-
-`vlint --compare-to <base_dir> [root_dir]` lints both trees with one binary and reports only findings introduced by the change (`status`: `new` with `causes: ["build"|"code"]`, `policy`, or `uncertain`) while keeping `existing`, `resolved`, and `hidden` in summary counts. Build-file regressions anchor on the modified build line with affected V lines as `related`.
-
-### Multi-Profile Matrix (`--matrix`) & V Upgrades (`v-diff`)
-
-Declare `[[matrix]]` tables (`name` plus overrides of `gc_none`, `v_version`, `prod`) and run `vlint --matrix .` to lint all variants in a single read, merging findings with `profiles` and `not_checked`. Before upgrading V, run `vlint v-diff 0.5.3 0.5.4` to list rules that stop or start applying (check linked upstream issues before removing workarounds).
-
-### Safe Fixes (`vlint fix`)
-
-```sh
-vlint fix --diff .                                       # preview unified diff + suggestions
-vlint fix --apply .                                      # apply automatic fixes only (atomic write)
-vlint fix --diff --stdin-path src/main.v --format json . < buffer.v
-```
-
-- **Automatic (written by `--apply`):** removes standalone stale `// vlint:allow(<rule>): <reason>` lines verified unused across `[profile]` and every `[[matrix]]` entry (including after bodyless `fn C.*` declarations). Refuses symlinks, concurrent external edits, or any edit that introduces new diagnostics (`VL-E007`).
-- **Suggestions (previewed only, never written):** `cap` → `len` for `mem-copy-zero-len-bug`, and removing redundant `.clone()` for `mem-range-clone-leak` and `mem-map-key-clone-leak`.
-
-### Baseline Ratchet, Pre-Commit & CI
-
-- **Baseline:** `--write-baseline <file.jsonl>` to record debt, `[baseline].path` to ratchet in CI, `--check-baseline` to catch stale entries, `--prune-baseline` to shrink it.
-- **Pre-commit:** `install -m 755 scripts/pre-commit-vlint.sh .git/hooks/pre-commit` (lints exact staged index bytes).
-- **GitHub Actions (SARIF):** run `.build/vlint --format sarif . > vlint.sarif` (exit `<= 1` uploads via `github/codeql-action/upload-sarif`, preserving the lint step's exit code). On `pull_request`, check out `HEAD^1` into `$RUNNER_TEMP/base` and pass `--compare-to "$RUNNER_TEMP/base"` with a separate SARIF `category`.
-
-## Development, Sanitizers & Benchmarks
-
-| Target | Purpose |
-| --- | --- |
-| `make toolchain` / `make build PROD=1` | Install pinned V 0.5.3 toolchain / build release binary `.build/vlint.prod`. |
-| `make fmt` / `make vet` / `make self-lint` | Format check, zero-output vet, and self-lint against `vlint.toml`. |
-| `make test-unit` / `make test-ci` | Standalone unit tests / full suite with DRIFT Free (`drift show` + `drift check`). |
-| `make check` | Full DRIFT Enterprise contract + mutation gate (`fmt`, `vet`, `drift-check`, `drift-gate`, `self-lint`, `bridge-provenance`). |
-| `make lsan` | ASan + LSan + UBSan on lifetime suites (all 95 rules, `--trace`, `--matrix`, `fix`) and the CLI binary. |
-| `make tsan` | ThreadSanitizer on parallel engine shards and full-repo CLI execution. |
-| `make fuzz` | Seeded ASan + LSan + UBSan fuzzer (`FUZZ_SEED`, `FUZZ_ITERS`) over TOML/globs, engine, `fix`, and serial/parallel determinism. |
-| `make bench` | Cold/warm `p50`/`p95`/RSS benchmark (`scripts/bench.sh`) on `full_tree`, `stdin_path`, and `compare_large_build` (supports `--json` and `--baseline` regression gating). |
-| `scripts/ab_corpus.sh` | A/B comparison across pinned V repositories (`scripts/ab_corpus_manifest.txt`), with `--runs N` and `--summary-json`. |
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for architecture, rule naming rules, and the zero-collision authoring recipe.
+Key `Makefile` targets: `make fmt`, `make vet`, `make self-lint`, `make test-unit`, `make test-ci`, `make check` (DRIFT gate), `make lsan`, `make tsan`, `make fuzz`, `make bench`, and `scripts/ab_corpus.sh`. See [CONTRIBUTING.md](CONTRIBUTING.md) for architecture and rule authoring.
 
 ## Rule Catalogue
 
-Generated by `vlint --list-rules --markdown`. Use `vlint explain <rule-id>` for rationale, version applicability, and fix hints.
+<details>
+<summary>Expand full rule catalogue (generated by <code>vlint --list-rules --markdown</code>)</summary>
 
 | Rule | Category | Family | Impact | Risk | Contract | Origin | Upstream issue |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -252,3 +181,5 @@ Generated by `vlint --list-rules --markdown`. Use `vlint explain <rule-id>` for 
 | `mem-vcalloc-unchecked` | `memory` | `memory_collections` | `safety` | `high` | `vlint-rules-memory-collections` | `code_invariant` | - |
 | `mem-view-owner-free-uaf` | `memory` | `memory_hardware` | `safety` | `critical` | `vlint-rules-memory-hardware` | `code_invariant` | - |
 | `mem-vlib-log-leak` | `memory` | `memory_tasks` | `correctness` | `high` | `vlint-rules-memory-tasks` | `vlib_bug` | https://github.com/vlang/v/issues/33871 |
+
+</details>
