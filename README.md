@@ -11,6 +11,8 @@ Static AST and policy linter for V repositories, written in zero-dependency V (`
 - **Explicit policy (`vlint.toml`):** selects files, severities, compiler profile, overrides, and multi-profile matrices; no hidden fallback defaults.
 - **Full-branch AST:** uses V 0.5.3's `v.flat` parser with `$if` branches preserved and per-file arena reclamation.
 
+![vlint --trace output](docs/assets/trace-demo.svg)
+
 ## Quickstart
 
 Build and install from source on Linux x86-64 (or download a release archive from [GitHub Releases](https://github.com/rad-ox/vlint/releases)):
