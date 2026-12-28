@@ -2,10 +2,10 @@
 
 ## Documentation
 
-- [README.md](README.md) — build, CLI reference, policy, hook setup, and rule catalogue.
+- [README.md](../README.md) — build, CLI reference, policy, hook setup, and rule catalogue.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — repository layout, local checks, and rule development.
 - [SECURITY.md](SECURITY.md) — supported versions and private vulnerability reporting.
-- [CHANGELOG.md](CHANGELOG.md) — release history.
+- [CHANGELOG.md](../CHANGELOG.md) — release history.
 
 ## Offline Diagnostics
 
@@ -14,7 +14,7 @@ Run these commands locally without network access. Policy inspection uses
 
 | Command | What it shows |
 | --- | --- |
-| `vlint explain <VLNNN>` | Rule applicability, rationale, and a fix hint |
+| `vlint explain <rule-id>` | Rule applicability, rationale, and a fix hint |
 | `vlint explain-path <rel_path>` | Why a repository-relative path is included or excluded, and which rules and overrides apply |
 | `vlint check-config` | Policy validation, compiler profile, rule counts, and matched inputs |
 | `vlint --list-rules --verbose` | Rule IDs, names, applicability, and contract IDs |

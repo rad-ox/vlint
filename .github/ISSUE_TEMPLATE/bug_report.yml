@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         **Security note:** Do not report vulnerabilities in public issues. Follow
-        [`SECURITY.md`](https://github.com/rad-ox/vlint/blob/main/SECURITY.md) or
+        [`SECURITY.md`](https://github.com/rad-ox/vlint/blob/main/.github/SECURITY.md) or
         [submit a private advisory](https://github.com/rad-ox/vlint/security/advisories/new).
         Remove secrets and private code from reproductions and output.
   - type: dropdown

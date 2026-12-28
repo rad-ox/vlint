@@ -38,4 +38,4 @@ make check
 
 ## License
 
-- [ ] I confirm that this contribution is submitted under the MIT License as set out in [`LICENSE`](../LICENSE) and [`CONTRIBUTING.md`](../CONTRIBUTING.md).
+- [ ] I confirm that this contribution is submitted under the MIT License as set out in [`LICENSE`](../LICENSE) and [`CONTRIBUTING.md`](CONTRIBUTING.md).

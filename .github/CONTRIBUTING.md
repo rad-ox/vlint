@@ -9,13 +9,13 @@ ran. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md)
 
 | Path | Responsibility |
 | --- | --- |
-| [`cmd/vlint`](cmd/vlint/main.v) | CLI entry point, argument handling, and command dispatch |
-| [`vlint/config`](vlint/config/config.v) | TOML policy, compiler profiles, and rule catalogue |
-| [`vlint/engine`](vlint/engine/engine.v) | Input selection, AST traversal, baseline and suppression handling, and formatters |
-| [`vlint/rules`](vlint/rules/memory_rules.v) | Rule implementations and tests |
-| [`scripts/`](scripts/prepare-flat.sh) | Toolchain preparation, pre-commit hook, corpus comparison, and release packaging |
-| [`.drift/`](.drift/config.toml) | DRIFT area configuration, profiles, and behaviour contracts |
-| [`bridges/drift_v/`](bridges/drift_v/PROVENANCE.sha256) | Vendored MIT DRIFT V test bridge and provenance manifest |
+| [`cmd/vlint`](../cmd/vlint/main.v) | CLI entry point, argument handling, and command dispatch |
+| [`vlint/config`](../vlint/config/config.v) | TOML policy, compiler profiles, and rule catalogue |
+| [`vlint/engine`](../vlint/engine/engine.v) | Input selection, AST traversal, baseline and suppression handling, and formatters |
+| [`vlint/rules`](../vlint/rules/memory_rules.v) | Rule implementations and tests |
+| [`scripts/`](../scripts/prepare-flat.sh) | Toolchain preparation, pre-commit hook, corpus comparison, and release packaging |
+| [`.drift/`](../.drift/config.toml) | DRIFT area configuration, profiles, and behaviour contracts |
+| [`bridges/drift_v/`](../bridges/drift_v/PROVENANCE.sha256) | Vendored MIT DRIFT V test bridge and provenance manifest |
 
 ## Local Validation
 
@@ -56,7 +56,7 @@ make sanitize
 along with formatting, vet, self-lint, and bridge provenance checks.
 `make sanitize` exercises the broader suite with address and undefined-behaviour
 sanitizers. To opt in to the merge driver selected for DRIFT TOML files in
-[`.gitattributes`](.gitattributes), configure it in your clone:
+[`.gitattributes`](../.gitattributes), configure it in your clone:
 
 ```sh
 git config merge.drift.driver "drift merge %O %A %B"
@@ -73,10 +73,10 @@ git config merge.drift.driver "drift merge %O %A %B"
   outlive their arena. Add focused regression coverage for ownership changes.
 - Preserve compatibility for public CLI flags and exit codes, JSON and SARIF
   output, and baseline files. Call out any intentional compatibility change.
-- Keep [`README.md`'s rule catalogue](README.md#rule-catalogue) in sync with
+- Keep [`README.md`'s rule catalogue](../README.md#rule-catalogue) in sync with
   `vlint --list-rules --markdown`.
 - For rule precision changes, compare before and after against the same pinned
-  corpus with [`scripts/ab_corpus.sh`](scripts/ab_corpus.sh). Inspect changed
+  corpus with [`scripts/ab_corpus.sh`](../scripts/ab_corpus.sh). Inspect changed
   diagnostics for false positives and false negatives, not just count deltas.
 
 ## Anti-Collision Rule Authoring Guide
@@ -116,7 +116,7 @@ Use the existing rule and test file stems `build_vlib_shadow_rules` for
 to an existing family.
 
 Check `vlint explain <rule-id>` for accuracy. Regenerate the
-[README rule catalogue](README.md#rule-catalogue) with
+[README rule catalogue](../README.md#rule-catalogue) with
 `vlint --list-rules --markdown` so the table stays sorted by canonical ID.
 
 For compiler and vlib defects, follow the [upstream V guide](https://github.com/radoxv/.github/blob/main/docs/upstream-v.md).
@@ -124,5 +124,5 @@ For compiler and vlib defects, follow the [upstream V guide](https://github.com/
 ## License of Contributions
 
 By submitting a patch or pull request, you agree to license your contribution
-under the [MIT License](LICENSE). The entire project, including the vendored
+under the [MIT License](../LICENSE). The entire project, including the vendored
 DRIFT V bridge, is MIT-licensed.

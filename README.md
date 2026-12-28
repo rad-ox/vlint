@@ -1,13 +1,14 @@
 # vlint
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5d87bf.svg)
 [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-rad--ox-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/rad-ox)
 
 Static AST and policy linter for V repositories, written in zero-dependency V (`-gc none`). Missing or invalid project policy fails closed.
 
 Covers C FFI, portability, build recipes, correctness, and performance under default GC, plus manual-memory ownership, UAF, leak, and version-pinned compiler/vlib hazards when `[profile] gc_none = true`.
 
-![vlint --trace output](docs/assets/trace-demo.svg)
+![vlint --trace output](.github/assets/trace-demo.svg)
 
 ## Quickstart
 
@@ -77,7 +78,7 @@ rules = { mem-loop-alloc = "off" }
 
 ## Development
 
-Key `Makefile` targets: `make fmt`, `make vet`, `make self-lint`, `make test-unit`, `make test-ci`, `make check` (DRIFT gate), `make lsan`, `make tsan`, `make fuzz`, `make bench`, and `scripts/ab_corpus.sh`. See [CONTRIBUTING.md](CONTRIBUTING.md) for architecture and rule authoring.
+Key `Makefile` targets: `make fmt`, `make vet`, `make self-lint`, `make test-unit`, `make test-ci`, `make check` (DRIFT gate), `make lsan`, `make tsan`, `make fuzz`, `make bench`, and `scripts/ab_corpus.sh`. See [CONTRIBUTING.md](.github/CONTRIBUTING.md) for architecture and rule authoring.
 
 ## Rule Catalogue
 

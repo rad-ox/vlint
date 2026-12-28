@@ -4,14 +4,16 @@ name: CI
   push:
     branches: [main]
     paths-ignore:
-      - 'docs/**'
       - 'CHANGELOG.md'
-      - 'CONTRIBUTING.md'
-      - 'CODE_OF_CONDUCT.md'
-      - 'SECURITY.md'
-      - 'SUPPORT.md'
       - 'LICENSE'
+      - '.github/assets/**'
+      - '.github/CODE_OF_CONDUCT.md'
+      - '.github/CONTRIBUTING.md'
+      - '.github/SECURITY.md'
+      - '.github/SUPPORT.md'
       - '.github/PULL_REQUEST_TEMPLATE.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/FUNDING.yml'
   pull_request:
   workflow_dispatch:
 
@@ -68,7 +70,7 @@ jobs:
               README.md)
                 readme=true
                 ;;
-              docs/*|CHANGELOG.md|CONTRIBUTING.md|CODE_OF_CONDUCT.md|SECURITY.md|SUPPORT.md|LICENSE|.github/PULL_REQUEST_TEMPLATE.md)
+              CHANGELOG.md|LICENSE|.github/assets/*|.github/CODE_OF_CONDUCT.md|.github/CONTRIBUTING.md|.github/SECURITY.md|.github/SUPPORT.md|.github/PULL_REQUEST_TEMPLATE.md|.github/ISSUE_TEMPLATE/*|.github/FUNDING.yml)
                 ;;
               *)
                 code=true

@@ -4,7 +4,7 @@ contact_links:
     url: https://github.com/rad-ox/vlint/security/advisories/new
     about: Report vulnerabilities privately instead of opening a public issue.
   - name: Documentation & Support Guide
-    url: https://github.com/rad-ox/vlint/blob/main/SUPPORT.md
+    url: https://github.com/rad-ox/vlint/blob/main/.github/SUPPORT.md
     about: Read the support guide before opening an issue.
   - name: Sponsor vlint Development
     url: https://github.com/sponsors/rad-ox

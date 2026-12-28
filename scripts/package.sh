@@ -24,7 +24,7 @@ esac
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 [ -f "$lin" ] || fail "missing Linux binary: $lin"
 [ -f "$root/scripts/pre-commit-vlint.sh" ] || fail 'missing scripts/pre-commit-vlint.sh'
-for doc in LICENSE README.md SECURITY.md CHANGELOG.md; do
+for doc in LICENSE README.md .github/SECURITY.md CHANGELOG.md; do
 	[ -f "$root/$doc" ] || fail "missing required release document: $doc"
 done
 
@@ -41,7 +41,7 @@ mkdir -- "$tree" "$tree/bin" "$tree/scripts"
 printf '%s\n' "$version" >"$tree/VERSION"
 cp -- "$lin" "$tree/bin/vlint"
 cp -- "$root/scripts/pre-commit-vlint.sh" "$tree/scripts/"
-cp -- "$root/LICENSE" "$root/README.md" "$root/SECURITY.md" "$root/CHANGELOG.md" "$tree/"
+cp -- "$root/LICENSE" "$root/README.md" "$root/.github/SECURITY.md" "$root/CHANGELOG.md" "$tree/"
 (
 	cd -- "$tree"
 	# All payload paths, in byte order; the manifest does not hash itself.
