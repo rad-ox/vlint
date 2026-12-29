@@ -136,6 +136,7 @@ mem-unsigned-mul-overflow = "error"
 mem-vcalloc-unchecked = "error"
 mem-view-owner-free-uaf = "error"
 mem-vlib-log-leak = "error"
+mem-vlib-os-list-leak = "error"
 
 [[override]]
 glob = "**/*_test.v"

@@ -251,9 +251,33 @@ fn unwrap_free_target_ident(raw &MemFlatNode) string {
 	return ''
 }
 
+// mark_release_helper_args treats a result-less `free_x(v)` / `destroy_x(v)` statement as
+// releasing its direct arguments, so rollback defers may delegate to a cleanup helper.
+fn mark_release_helper_args(call &MemFlatNode, mut names map[string]bool) {
+	if call.kind != .call_expr || !(call.name.starts_with('free_')
+		|| call.name.starts_with('destroy_') || call.name.contains('.free_')
+		|| call.name.contains('.destroy_')) {
+		return
+	}
+	for a in call.args {
+		aexpr := unwrap_par_expr(if !isnil(a.expr) { a.expr } else { a })
+		// A nested call passes its result, not the variable, to the helper.
+		if aexpr.kind == .call_expr {
+			continue
+		}
+		name := unwrap_free_target_ident(aexpr)
+		if name != '' {
+			names[name] = true
+		}
+	}
+}
+
 fn collect_freed_names_in_node(raw &MemFlatNode, mut names map[string]bool) {
 	if isnil(raw) {
 		return
+	}
+	if raw.kind == .expr_stmt && !isnil(raw.expr) {
+		mark_release_helper_args(raw.expr, mut names)
 	}
 	if raw.kind == .call_expr {
 		if raw.is_method && raw.name in ['free', 'destroy', 'close']! {

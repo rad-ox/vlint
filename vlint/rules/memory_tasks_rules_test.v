@@ -163,6 +163,30 @@ fn probe() {
 }
 '
 		}
+		'mem-vlib-os-list-leak_bad.v' {
+			'module demo
+import os as o
+fn probe(p string) ![]string {
+	$if windows {
+		_ = o.walk_ext(p, ".v")
+	}
+	return o.read_lines(p)!
+}
+'
+		}
+		'mem-vlib-os-list-leak_good.v' {
+			'module demo
+import storage.os
+import os as real
+fn probe(p string, r Reader) ![]string {
+	_ = os.read_lines(p)
+	_ = r.walk_ext(p, ".v")
+	content := real.read_file(p)!
+	defer { unsafe { content.free() } }
+	return content.split_into_lines()
+}
+'
+		}
 		'mem-result-ierror-hazard_bad.v' {
 			'module demo
 fn new_err(msg string) IError {
@@ -367,6 +391,7 @@ fn run_memory_tasks_case(case_id string, test_name string, check_contains bool) 
 				'mem-spawn-stack-addr-leak': config.Severity.error
 				'mem-uninit-voidptr-hazard': config.Severity.warn
 				'mem-vlib-log-leak':         config.Severity.error
+				'mem-vlib-os-list-leak':     config.Severity.error
 			}
 			v_version: version
 			v_range:   range
@@ -467,6 +492,26 @@ fn test_vlib_log_leak_excludes_default_gc() {
 fn test_vlib_log_leak_excludes_v054() {
 	run_memory_tasks_case('mem-vlib-log-leak-excludes-v054',
 		'test_vlib_log_leak_excludes_v054', false)
+}
+
+fn test_vlib_os_list_leak_flags_on_v053_gc_none() {
+	run_memory_tasks_case('mem-vlib-os-list-leak-flags-read-lines-and-walk-ext-on-v053-gc-none',
+		'test_vlib_os_list_leak_flags_on_v053_gc_none', true)
+}
+
+fn test_vlib_os_list_leak_allows_other_receivers() {
+	run_memory_tasks_case('mem-vlib-os-list-leak-allows-other-modules-and-read-file',
+		'test_vlib_os_list_leak_allows_other_receivers', false)
+}
+
+fn test_vlib_os_list_leak_excludes_default_gc() {
+	run_memory_tasks_case('mem-vlib-os-list-leak-excludes-default-gc',
+		'test_vlib_os_list_leak_excludes_default_gc', false)
+}
+
+fn test_vlib_os_list_leak_excludes_v054() {
+	run_memory_tasks_case('mem-vlib-os-list-leak-excludes-v054',
+		'test_vlib_os_list_leak_excludes_v054', false)
 }
 
 fn test_result_ierror_hazard_flags_result_ierror_return() {

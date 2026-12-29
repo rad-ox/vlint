@@ -62,6 +62,64 @@ fn good_pre_free() !int {
 }
 '
 		}
+		'mem-error-return-leak_helper_good.v' {
+			'module demo
+fn step() !int { return 1 }
+fn free_list(items []string) {
+	for item in items {
+		unsafe { item.free() }
+	}
+	unsafe { items.free() }
+}
+fn good_helper_rollback() ![]string {
+	mut items := []string{cap: 4}
+	mut ok := false
+	defer {
+		if !ok {
+			free_list(items)
+		}
+	}
+	_ = step()!
+	ok = true
+	return items
+}
+fn good_module_helper_rollback() ![]u8 {
+	mut buf := []u8{len: 8}
+	mut ok := false
+	defer {
+		if !ok {
+			unsafe { pool.destroy_buf(mut buf) }
+		}
+	}
+	_ = step()!
+	ok = true
+	return buf
+}
+'
+		}
+		'mem-error-return-leak_helper_bad.v' {
+			'module demo
+fn step() !int { return 1 }
+fn bad_non_release_name() ![]f64 {
+	mut out := []f64{len: 4}
+	defer { log_values(out) }
+	_ = step()!
+	return out
+}
+fn bad_query_result_used() ![]f64 {
+	mut out := []f64{len: 4}
+	defer { _ = free_count(out) }
+	_ = step()!
+	return out
+}
+fn bad_helper_gets_copy() ![]f64 {
+	mut out := []f64{len: 4}
+	defer { free_values(copy_of(out)) }
+	_ = step()!
+	return out
+}
+'
+		}
 		'mem-signed-add-overflow_bad.v' {
 			'module demo
 fn scan(buf []u8) int {
@@ -272,6 +330,16 @@ fn test_error_return_leak_flags_owned_alloc_leak_on_error_return() {
 fn test_error_return_leak_allows_rollback_defer() {
 	run_memory_kernels_case('mem-error-return-leak-allows-rollback-defer',
 		'test_error_return_leak_allows_rollback_defer', false)
+}
+
+fn test_error_return_leak_allows_rollback_helper() {
+	run_memory_kernels_case('mem-error-return-leak-allows-rollback-release-helper',
+		'test_error_return_leak_allows_rollback_helper', false)
+}
+
+fn test_error_return_leak_flags_non_release_helper_calls() {
+	run_memory_kernels_case('mem-error-return-leak-flags-non-release-helper-calls',
+		'test_error_return_leak_flags_non_release_helper_calls', true)
 }
 
 fn test_signed_add_overflow_flags_signed_int_add_bounds_overflow() {

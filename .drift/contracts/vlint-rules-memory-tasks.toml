@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "vlint-rules-memory-tasks"
-intent = "Detect V 0.5.3 deep-copy &Struct pointer comparisons, -gc none concrete-to-interface memdup boxing leaks, -gc none spawn stack-address memdup leaks, uninitialized voidptr struct fields in len-allocated arrays, vlib log boxed output_stream leaks under -gc none, and silent non-EOF error swallowing in .read() or-blocks or vlib io.cp/io.read_all."
+intent = "Detect V 0.5.3 deep-copy &Struct pointer comparisons, -gc none concrete-to-interface memdup boxing leaks, -gc none spawn stack-address memdup leaks, uninitialized voidptr struct fields in len-allocated arrays, vlib log boxed output_stream leaks under -gc none, vlib os.read_lines and os.walk_ext internal leaks under -gc none, and silent non-EOF error swallowing in .read() or-blocks or vlib io.cp/io.read_all."
 
 [use]
 profile = "vlint-cli@1"
@@ -139,6 +139,47 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.mem-vlib-os-list-leak-flags-read-lines-and-walk-ext-on-v053-gc-none]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-vlib-os-list-leak_bad.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 1
+then.ok = false
+then.rule_ids = { contains = ["mem-vlib-os-list-leak"] }
+then.diagnostic_count = 2
+
+[cases.mem-vlib-os-list-leak-allows-other-modules-and-read-file]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-vlib-os-list-leak_good.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-vlib-os-list-leak-excludes-default-gc]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-vlib-os-list-leak_bad.v"
+when.gc_none = false
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-vlib-os-list-leak-excludes-v054]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-vlib-os-list-leak_bad.v"
+when.gc_none = true
+when.v_version = "0.5.4"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
 [cases.mem-result-ierror-hazard-flags-result-ierror-return]
 at = ["unit"]
 when.operation = "rule-memory"
@@ -232,7 +273,7 @@ then.rule_ids = { contains = ["mem-struct-ptr-eq-hazard"] }
 then.diagnostic_count = 1
 
 [approval]
-behavior_ref = "dr2b:f8f61743d14a"
+behavior_ref = "dr2b:a50ad233912c"
 assurance_ref = "dr2a:b99eb9ef7b8f"
 by = "Lukasz Radkiewicz"
-at = 2026-12-21T13:26:37Z
+at = 2026-12-29T10:46:56Z

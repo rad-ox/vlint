@@ -29,13 +29,17 @@ fn check_tasks_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 	spawn_addr_sev := mc.gc_none_severity('mem-spawn-stack-addr-leak')
 	uninit_voidptr_sev := mc.severity('mem-uninit-voidptr-hazard')
 	vlib_log_sev := mc.gc_none_severity('mem-vlib-log-leak')
+	os_list_sev := mc.gc_none_severity('mem-vlib-os-list-leak')
 	if ptr_eq_sev == .off && iface_box_sev == .off && io_break_sev == .off
 		&& result_ierror_sev == .off && spawn_addr_sev == .off
-		&& uninit_voidptr_sev == .off && vlib_log_sev == .off {
+		&& uninit_voidptr_sev == .off && vlib_log_sev == .off && os_list_sev == .off {
 		return
 	}
 	if vlib_log_sev != .off {
 		check_vlib_log_imports(tree.ast, vlib_log_sev, mut mc)
+	}
+	if os_list_sev != .off {
+		check_vlib_os_list_calls(tree.ast, os_list_sev, mut mc)
 	}
 	if result_ierror_sev != .off {
 		for stmt in tree.root.stmts {
@@ -192,6 +196,57 @@ fn check_vlib_log_imports(ast &flat.FlatAst, sev config.Severity, mut mc MemoryC
 					'importing vlib log leaks a 24-byte boxed os.File (output_stream) in log.init() and every Log instance under -gc none (vlang/v#33871)')
 			}
 		}
+	}
+}
+
+// check_vlib_os_list_calls flags module calls to the two vlib os listing helpers that leak
+// internally. A local cannot shadow an imported module, so `alias.name` is always vlib os.
+fn check_vlib_os_list_calls(ast &flat.FlatAst, sev config.Severity, mut mc MemoryChecker) {
+	if isnil(ast) {
+		return
+	}
+	for raw_id in ast.file_node_ids {
+		ids := ast.children_of(ast.node(flat.NodeId(raw_id)))
+		for id in ids {
+			n := ast.node(id)
+			if n.kind != .import_decl || n.value != 'os' {
+				continue
+			}
+			alias := n.typ_text()
+			for child in ids {
+				check_vlib_os_list_node(ast, child, if alias != '' { alias } else { 'os' }, sev, mut
+					mc)
+			}
+			break
+		}
+	}
+}
+
+fn check_vlib_os_list_node(ast &flat.FlatAst, id flat.NodeId, alias string, sev config.Severity, mut mc MemoryChecker) {
+	n := ast.node(id)
+	if n.kind == .call && n.children_count > 0 {
+		callee := ast.child_node(n, 0)
+		if callee.kind == .selector && callee.children_count > 0 {
+			receiver := ast.child_node(callee, 0)
+			if receiver.kind == .ident && receiver.value_text() == alias {
+				msg := match callee.value_text() {
+					'read_lines' {
+						'os.read_lines leaks its 128 KiB read buffer and superseded line arrays on every call under V 0.5.3 -gc none'
+					}
+					'walk_ext' {
+						'os.walk_ext leaks directory listings and intermediate paths on every call under V 0.5.3 -gc none'
+					}
+					else { '' }
+				}
+				if msg != '' {
+					line0, col0 := flat_pos_line_col(ast, mc.src, n.pos)
+					mc.emit('mem-vlib-os-list-leak', sev, line0, col0, msg)
+				}
+			}
+		}
+	}
+	for child in ast.children_of(n) {
+		check_vlib_os_list_node(ast, child, alias, sev, mut mc)
 	}
 }
 

@@ -52,4 +52,13 @@ const memory_tasks_catalogue = [
 		origin:            .vlib_bug
 		upstream_issue:    'https://github.com/vlang/v/issues/33871'
 	},
+	RuleMeta{
+		...describe_rule('mem-vlib-os-list-leak', memory_tasks_family, 'correctness', 'high', true,
+			'0.5.3', 'V 0.5.3 os.read_lines and os.walk_ext leak internal buffers under -gc none even when the caller frees the returned []string.',
+			'Replace os.read_lines by binding content := os.read_file(path)!, calling content.split_into_lines() and freeing both; replace os.walk_ext with an os.ls traversal that frees each listing and path (os.walk also leaks on 0.5.3).')
+		exact_version_pin: true
+		template_severity: .warn
+		origin:            .vlib_bug
+		upstream_issue:    'https://github.com/vlang/v/issues/38712'
+	},
 ]!
