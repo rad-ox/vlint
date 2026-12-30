@@ -2,7 +2,7 @@
 set -euo pipefail
 
 verify_sha256() {
-	if command -v sha256sum >/dev/null 2>&1; then
+	if sha256sum --version 2>/dev/null | grep -q GNU; then
 		sha256sum -c >/dev/null
 	else
 		shasum -a 256 -c >/dev/null

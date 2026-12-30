@@ -87,7 +87,7 @@ permissions:
   security-events: write
 jobs:
   lint:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     env:
       VLINT_VERSION: 0.5.4
     steps:

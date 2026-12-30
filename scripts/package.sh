@@ -43,12 +43,12 @@ case "$platform" in
 esac
 
 hash_files() {
-	if command -v sha256sum >/dev/null 2>&1; then
+	if sha256sum --version 2>/dev/null | grep -q GNU; then
 		sha256sum -- "$@"
 	elif command -v shasum >/dev/null 2>&1; then
 		shasum -a 256 -- "$@"
 	else
-		fail 'missing sha256sum or shasum'
+		fail 'missing GNU sha256sum or shasum'
 	fi
 }
 
