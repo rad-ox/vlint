@@ -12,7 +12,7 @@ Covers C FFI, portability, build recipes, correctness, and performance under def
 
 ## Quickstart
 
-Download a release archive from [GitHub Releases](https://github.com/rad-ox/vlint/releases), or build from source (Linux x86-64):
+Download a release archive (`linux-x64`, `linux-arm64`, `macos-arm64`) from [GitHub Releases](https://github.com/rad-ox/vlint/releases), or build from source (Linux x64/arm64, macOS arm64/x64):
 
 ```sh
 git clone https://github.com/rad-ox/vlint.git && cd vlint
@@ -75,6 +75,42 @@ rules = { mem-loop-alloc = "off" }
 - **Inline suppressions:** `// vlint:allow(<rule-id>): <reason>` on the diagnostic line or the line above (`--check-suppressions` catches stale ones; `vlint fix --apply` removes standalone stale directives).
 - **Baseline ratchet:** `--write-baseline`, `[baseline].path`, `--check-baseline`, and `--prune-baseline`.
 - **Pre-commit & CI:** install `scripts/pre-commit-vlint.sh` as `.git/hooks/pre-commit`, or upload `--format sarif` (and `--compare-to` on pull requests) in GitHub Actions.
+
+<details>
+<summary>GitHub Actions SARIF workflow example</summary>
+
+```yaml
+name: vlint
+on: [push, pull_request]
+permissions:
+  contents: read
+  security-events: write
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    env:
+      VLINT_VERSION: 0.5.4
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install vlint
+        run: |
+          base="https://github.com/rad-ox/vlint/releases/download/v${VLINT_VERSION}"
+          pkg="vlint-${VLINT_VERSION}-linux-x64.tar.gz"
+          curl -fsSL -o "${RUNNER_TEMP}/${pkg}" "${base}/${pkg}"
+          curl -fsSL -o "${RUNNER_TEMP}/SHA256SUMS" "${base}/SHA256SUMS"
+          (cd "${RUNNER_TEMP}" && grep "  ${pkg}\$" SHA256SUMS | sha256sum --strict -c -)
+          tar -xzf "${RUNNER_TEMP}/${pkg}" -C "${RUNNER_TEMP}" --strip-components=2 "vlint-${VLINT_VERSION}-linux-x64/bin/vlint"
+          chmod 755 "${RUNNER_TEMP}/vlint"
+      - name: Run vlint
+        run: "${RUNNER_TEMP}/vlint" --format sarif . > "${RUNNER_TEMP}/vlint.sarif"
+      - name: Upload SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ runner.temp }}/vlint.sarif
+```
+
+</details>
 
 ## Development
 
