@@ -3,9 +3,9 @@ set -euo pipefail
 
 verify_sha256() {
 	if command -v sha256sum >/dev/null 2>&1; then
-		sha256sum -c --status
+		sha256sum -c >/dev/null
 	else
-		shasum -a 256 -c --status
+		shasum -a 256 -c >/dev/null
 	fi
 }
 

@@ -31,7 +31,7 @@ toolchain:
 	@test -n '$(call lock,$(PLATFORM).url)' || { echo 'unsupported platform "$(PLATFORM)" in toolchain.lock' >&2; exit 2; }
 	@rm -rf .toolchain/v && mkdir -p .toolchain
 	@curl -fsSL -o .toolchain/v.zip '$(call lock,$(PLATFORM).url)'
-	@printf '%s  %s\n' '$(call lock,$(PLATFORM).archive_sha256)' '.toolchain/v.zip' | $(SHA256_CMD) -c --status
+	@printf '%s  %s\n' '$(call lock,$(PLATFORM).archive_sha256)' '.toolchain/v.zip' | $(SHA256_CMD) -c >/dev/null
 	@unzip -q .toolchain/v.zip -d .toolchain
 	@rm -f .toolchain/v.zip .toolchain/v/AGENTS.md
 	@$(MAKE) --no-print-directory pin V=.toolchain/v/v
@@ -40,7 +40,7 @@ pin:
 	@test -n '$(V)' || { echo 'no V: run make toolchain or pass V=/path/to/v' >&2; exit 2; }
 	@test -n '$(call lock,$(PLATFORM).binary_sha256)' || { echo 'unsupported platform "$(PLATFORM)" in toolchain.lock' >&2; exit 2; }
 	@test "$$('$(V)' version)" = '$(call lock,version_line)' || { echo '$(V) is not $(call lock,version_line)' >&2; exit 2; }
-	@printf '%s  %s\n' '$(call lock,$(PLATFORM).binary_sha256)' '$(V)' | $(SHA256_CMD) -c --status || { echo '$(V): sha256 differs from toolchain.lock ($(PLATFORM))' >&2; exit 2; }
+	@printf '%s  %s\n' '$(call lock,$(PLATFORM).binary_sha256)' '$(V)' | $(SHA256_CMD) -c >/dev/null || { echo '$(V): sha256 differs from toolchain.lock ($(PLATFORM))' >&2; exit 2; }
 
 $(FLAT_DIR)/ready: scripts/prepare-flat.sh $(wildcard scripts/v053-*) toolchain.lock $(wildcard $(V))
 	@$(MAKE) --no-print-directory pin
@@ -182,6 +182,6 @@ bench:
 	scripts/bench.sh --json .build/bench.json $(BENCH_ARGS)
 
 bridge-provenance:
-	$(SHA256_CMD) -c --status bridges/drift_v/PROVENANCE.sha256
+	$(SHA256_CMD) -c bridges/drift_v/PROVENANCE.sha256 >/dev/null
 
 check: fmt vet drift-check drift-gate self-lint bridge-provenance
