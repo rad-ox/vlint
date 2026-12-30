@@ -32,7 +32,7 @@ toolchain:
 	@rm -rf .toolchain/v && mkdir -p .toolchain
 	@curl -fsSL -o .toolchain/v.zip '$(call lock,$(PLATFORM).url)'
 	@printf '%s  %s\n' '$(call lock,$(PLATFORM).archive_sha256)' '.toolchain/v.zip' | $(SHA256_CMD) -c >/dev/null
-	@unzip -q .toolchain/v.zip -d .toolchain
+	@if [ '$(UNAME_S)' = Darwin ]; then ditto -xk .toolchain/v.zip .toolchain; else unzip -q .toolchain/v.zip -d .toolchain; fi
 	@rm -f .toolchain/v.zip .toolchain/v/AGENTS.md
 	@$(MAKE) --no-print-directory pin V=.toolchain/v/v
 
