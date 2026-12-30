@@ -1,5 +1,18 @@
-# Pinned V toolchain for Linux x64. Verified 2026-12-05.
+# Pinned V 0.5.3 toolchains. Verified 2026-12-30.
 version_line = "V 0.5.3 c53fad0"
-url = "https://github.com/vlang/v/releases/download/0.5.3/v_linux.zip"
-archive_sha256 = "e4af4b5a14bba7c070e1a0fdf504b28e96ed9a040a7c6ffdbe7d4c9fed7501e7"
-binary_sha256 = "1d827c9197a4e29f2bc97de45f5e1cbb9f6d16e2c14325ade2cc2f31ecaae370"
+
+linux-x64.url = "https://github.com/vlang/v/releases/download/0.5.3/v_linux.zip"
+linux-x64.archive_sha256 = "e4af4b5a14bba7c070e1a0fdf504b28e96ed9a040a7c6ffdbe7d4c9fed7501e7"
+linux-x64.binary_sha256 = "1d827c9197a4e29f2bc97de45f5e1cbb9f6d16e2c14325ade2cc2f31ecaae370"
+
+linux-arm64.url = "https://github.com/vlang/v/releases/download/0.5.3/v_linux_arm64.zip"
+linux-arm64.archive_sha256 = "049c967fbac0e8e350480453cda380f1ef2ae43ace96a9c5fbb80f4509e96f5d"
+linux-arm64.binary_sha256 = "2329f25cb572e296e382738c3d50d7a0825c068cc0a602ea238ae66ff6422068"
+
+macos-arm64.url = "https://github.com/vlang/v/releases/download/0.5.3/v_macos_arm64.zip"
+macos-arm64.archive_sha256 = "ba779ccacf2badc0299147b12e0e69feb7d483264999be2fc9fec9b6f852ae58"
+macos-arm64.binary_sha256 = "bf7ab522a98ae372a94d1d476b366ab755ac6008e60f3af6f427575501856ac1"
+
+macos-x64.url = "https://github.com/vlang/v/releases/download/0.5.3/v_macos_x86_64.zip"
+macos-x64.archive_sha256 = "22b8c87942dd16db86e8fe6a57b88772ec1b23448fe13f06c02f81ea8d1464db"
+macos-x64.binary_sha256 = "2a36d4d1575ed8ce743837f89ed2a5d18128a92d1d59182eb68bcff5847ca687"

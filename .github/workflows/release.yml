@@ -3,6 +3,7 @@ name: Release
 'on':
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,23 +13,39 @@ defaults:
     shell: bash
 
 jobs:
-  release:
-    runs-on: ubuntu-24.04
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
-    permissions:
-      contents: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            full_verify: true
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            full_verify: false
+          - platform: macos-arm64
+            runner: macos-15
+            full_verify: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pinned commit
         with:
           persist-credentials: false
 
-      - name: Verify release tag
+      - name: Verify release version
         run: |
-          ver="${GITHUB_REF_NAME#v}"
           manifest_ver="$(sed -n "s/^[[:space:]]*version: '\(.*\)'$/\1/p" v.mod)"
-          if [[ ! "$ver" =~ ^[0-9][0-9A-Za-z.+-]*$ || "$ver" != "$manifest_ver" ]]; then
-            printf 'Release tag %s does not match v.mod version %s\n' "$GITHUB_REF_NAME" "$manifest_ver" >&2
-            exit 1
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+            if [[ ! "$ver" =~ ^[0-9][0-9A-Za-z.+-]*$ || "$ver" != "$manifest_ver" ]]; then
+              printf 'Release tag %s does not match v.mod version %s\n' "$GITHUB_REF_NAME" "$manifest_ver" >&2
+              exit 1
+            fi
+          else
+            ver="$manifest_ver"
           fi
           printf 'VER=%s\n' "$ver" >> "$GITHUB_ENV"
 
@@ -37,21 +54,22 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .toolchain/v
-          key: v-toolchain-${{ runner.os }}-${{ hashFiles('toolchain.lock') }}
+          key: v-toolchain-${{ matrix.platform }}-${{ hashFiles('toolchain.lock') }}
 
       - name: Install pinned V toolchain
         if: steps.cache-v.outputs.cache-hit != 'true'
-        run: make toolchain
+        run: make toolchain PLATFORM=${{ matrix.platform }}
 
       - name: Cache pinned DRIFT Free CLI
+        if: matrix.full_verify
         id: cache-drift
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .toolchain/drift
-          key: drift-free-0.17.0-${{ runner.os }}-x64
+          key: drift-free-0.17.0-${{ matrix.platform }}
 
       - name: Install pinned DRIFT Free CLI
-        if: steps.cache-drift.outputs.cache-hit != 'true'
+        if: matrix.full_verify && steps.cache-drift.outputs.cache-hit != 'true'
         run: |
           rm -rf .toolchain/drift && mkdir -p .toolchain/drift
           curl -fsSL -o .toolchain/drift.tar.gz \
@@ -61,23 +79,75 @@ jobs:
           rm -f .toolchain/drift.tar.gz
           chmod 755 .toolchain/drift/drift
 
-      - name: Build and verify release binary
+      - name: Build and verify release binary (full)
+        if: matrix.full_verify
         run: |
-          make build PROD=1
+          make build PROD=1 PLATFORM=${{ matrix.platform }}
           .build/vlint --version | grep -F "vlint $VER "
-          make test-ci DRIFT="$(pwd)/.toolchain/drift/drift"
-          make self-lint PROD=1
-          make lsan
+          make test-ci DRIFT="$(pwd)/.toolchain/drift/drift" PLATFORM=${{ matrix.platform }}
+          make self-lint PROD=1 PLATFORM=${{ matrix.platform }}
+          make lsan PLATFORM=${{ matrix.platform }}
+
+      - name: Build and verify release binary (native fast check)
+        if: "!matrix.full_verify"
+        run: |
+          make build PROD=1 PLATFORM=${{ matrix.platform }}
+          .build/vlint --version | grep -F "vlint $VER "
+          make test-unit PLATFORM=${{ matrix.platform }}
+          make self-lint PROD=1 PLATFORM=${{ matrix.platform }}
+          .build/vlint --list-rules >/dev/null
+          .build/vlint check-config --config vlint.toml .
 
       - name: Package and verify checksum
         run: |
-          make package
-          (cd .build/dist && sha256sum --strict -c SHA256SUMS)
+          make package PLATFORM=${{ matrix.platform }}
+          cd .build/dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum --strict -c SHA256SUMS
+          else
+            shasum -a 256 --strict -c SHA256SUMS
+          fi
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vlint-${{ matrix.platform }}
+          path: .build/dist/vlint-*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: vlint-*
+          merge-multiple: true
+          path: .build/dist
+
+      - name: Generate and verify combined SHA256SUMS
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          cd .build/dist
+          for plat in linux-arm64 linux-x64 macos-arm64; do
+            test -f "vlint-${ver}-${plat}.tar.gz"
+          done
+          LC_ALL=C sha256sum vlint-*.tar.gz > SHA256SUMS
+          sha256sum --strict -c SHA256SUMS
+          cat SHA256SUMS
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          ver="${GITHUB_REF_NAME#v}"
           gh release create "$GITHUB_REF_NAME" \
-            ".build/dist/vlint-${VER}-linux-x64.tar.gz" .build/dist/SHA256SUMS \
-            --verify-tag --title "vlint ${VER}" --generate-notes
+            .build/dist/vlint-*.tar.gz .build/dist/SHA256SUMS \
+            --verify-tag --title "vlint ${ver}" --generate-notes

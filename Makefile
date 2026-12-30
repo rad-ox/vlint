@@ -4,7 +4,13 @@ SHELL := /bin/bash
 
 export V_C_ERROR_BUG_REPORT_DISABLED := 1
 
-lock = $(shell sed -n 's/^$(1) = "\(.*\)"$$/\1/p' toolchain.lock)
+lock = $(shell awk -F' = ' -v k='$(1)' '$$1 == k { gsub(/^"|"$$/, "", $$2); print $$2 }' toolchain.lock)
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+DETECTED_OS := $(if $(filter Linux,$(UNAME_S)),linux,$(if $(filter Darwin,$(UNAME_S)),macos,))
+DETECTED_ARCH := $(if $(filter x86_64 amd64,$(UNAME_M)),x64,$(if $(filter aarch64 arm64,$(UNAME_M)),arm64,))
+PLATFORM ?= $(if $(and $(DETECTED_OS),$(DETECTED_ARCH)),$(DETECTED_OS)-$(DETECTED_ARCH),)
+SHA256_CMD := $(if $(shell command -v sha256sum 2>/dev/null),sha256sum,shasum -a 256)
 V ?= $(or $(wildcard .toolchain/v/v),$(shell command -v v))
 DRIFT ?= $(shell command -v drift)
 PREFIX ?= $(HOME)/.local
@@ -22,17 +28,19 @@ BUILD_PIN := $(if $(and $(V),$(filter file,$(origin V))),,pin)
 	self-lint bridge-provenance check package clean bench
 
 toolchain:
+	@test -n '$(call lock,$(PLATFORM).url)' || { echo 'unsupported platform "$(PLATFORM)" in toolchain.lock' >&2; exit 2; }
 	@rm -rf .toolchain/v && mkdir -p .toolchain
-	@curl -fsSL -o .toolchain/v.zip '$(call lock,url)'
-	@echo '$(call lock,archive_sha256)  .toolchain/v.zip' | sha256sum -c --quiet
+	@curl -fsSL -o .toolchain/v.zip '$(call lock,$(PLATFORM).url)'
+	@printf '%s  %s\n' '$(call lock,$(PLATFORM).archive_sha256)' '.toolchain/v.zip' | $(SHA256_CMD) -c --status
 	@unzip -q .toolchain/v.zip -d .toolchain
 	@rm -f .toolchain/v.zip .toolchain/v/AGENTS.md
 	@$(MAKE) --no-print-directory pin V=.toolchain/v/v
 
 pin:
 	@test -n '$(V)' || { echo 'no V: run make toolchain or pass V=/path/to/v' >&2; exit 2; }
+	@test -n '$(call lock,$(PLATFORM).binary_sha256)' || { echo 'unsupported platform "$(PLATFORM)" in toolchain.lock' >&2; exit 2; }
 	@test "$$('$(V)' version)" = '$(call lock,version_line)' || { echo '$(V) is not $(call lock,version_line)' >&2; exit 2; }
-	@echo '$(call lock,binary_sha256)  $(V)' | sha256sum -c --quiet || { echo '$(V): sha256 differs from toolchain.lock' >&2; exit 2; }
+	@printf '%s  %s\n' '$(call lock,$(PLATFORM).binary_sha256)' '$(V)' | $(SHA256_CMD) -c --status || { echo '$(V): sha256 differs from toolchain.lock ($(PLATFORM))' >&2; exit 2; }
 
 $(FLAT_DIR)/ready: scripts/prepare-flat.sh $(wildcard scripts/v053-*) toolchain.lock $(wildcard $(V))
 	@$(MAKE) --no-print-directory pin
@@ -60,7 +68,7 @@ install: .build/vlint.prod
 	@echo 'installed: $(PREFIX)/bin/vlint'
 
 package: .build/vlint.prod
-	scripts/package.sh '$(VERSION)' '$(EPOCH)' .build/dist .build/vlint.prod
+	scripts/package.sh '$(VERSION)' '$(EPOCH)' .build/dist .build/vlint.prod '$(PLATFORM)'
 
 clean:
 	rm -rf .build
@@ -174,6 +182,6 @@ bench:
 	scripts/bench.sh --json .build/bench.json $(BENCH_ARGS)
 
 bridge-provenance:
-	sha256sum -c --quiet bridges/drift_v/PROVENANCE.sha256
+	$(SHA256_CMD) -c --status bridges/drift_v/PROVENANCE.sha256
 
 check: fmt vet drift-check drift-gate self-lint bridge-provenance

@@ -22,7 +22,9 @@ ran. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md)
 ### Standard (no DRIFT CLI required)
 
 Run these checks explicitly: bare `make` defaults to `make check`, which
-requires DRIFT. The pinned download and release packaging target Linux x64.
+requires DRIFT. Pinned toolchains support `linux-x64`, `linux-arm64`,
+`macos-arm64`, and `macos-x64`; releases publish `linux-x64`, `linux-arm64`,
+and `macos-arm64`.
 
 ```sh
 make toolchain
