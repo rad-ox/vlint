@@ -1,7 +1,7 @@
 Module {
 	name: 'vlint'
 	description: 'Incremental AST and policy linter for V repositories'
-	version: '0.5.3'
+	version: '0.5.4'
 	license: 'MIT'
 	dependencies: []
 }

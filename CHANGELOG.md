@@ -2,10 +2,12 @@
 
 User-visible changes, newest release first.
 
-## Unreleased
+## 0.5.4 — 2026-12-30
 
 - Add `mem-vlib-os-list-leak` (`memory_tasks`, V 0.5.3, `-gc none`; 96 rules; `vlang/v#38712`): `os.read_lines` leaks its 128 KiB read buffer and superseded line arrays, and `os.walk_ext` leaks listings and intermediate paths, even when the caller frees the result. Template severity is `warn`; an explicit policy must list the rule to enable it.
 - Fix a false positive in `mem-error-return-leak`: a rollback that delegates to a `free_*` / `destroy_*` helper, called as a statement with the allocation as a direct argument, now counts as a release. A helper with such a name that frees only part of its argument is not detected.
+- Multi-platform pinned toolchains (`linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`), portable deterministic packaging (`scripts/package.sh` + `scripts/prepare-flat.sh`), and parallel release binaries for `linux-x64`, `linux-arm64`, and `macos-arm64`.
+- README: document multi-platform releases and add a ready-to-use GitHub Actions SARIF workflow example.
 
 ## 0.5.3 — 2026-12-27
 
