@@ -123,6 +123,7 @@ fn test_rule_catalogue_version_ranges() {
 	assert rule_version_range('mem-arena-protocol-hazard') == VersionRange{ has_min: true, min: v053 }
 	assert rule_version_range('ffi-c-flag-hazard') == VersionRange{}
 	assert rule_version_range('mem-loop-defer-hazard') == VersionRange{}
+	assert rule_version_range('mem-interface-close-leak') == VersionRange{ has_max: true, max: v053 }
 
 	upper := RuleMeta{ version_spec: '<=0.5.3' }.version_range()
 	bounded := RuleMeta{ version_spec: '0.5.0..0.5.3' }.version_range()
@@ -564,7 +565,7 @@ fn test_rule_catalogue_and_spans() {
 	scratch.push()
 	defer { scratch.pop() }
 	validate_catalogue() or { panic(err) }
-	assert rule_count() == 99
+	assert rule_count() == 100
 	metas := all_rule_meta()
 	ids := known_rule_ids()
 	assert metas.len == rule_count()
@@ -635,9 +636,9 @@ fn test_rule_catalogue_origin_metadata() {
 		assert meta.origin == if id in ['mem-fixed-array-slice-leak', 'mem-loop-defer-hazard',
 			'mem-posix-stat-leak', 'mem-generic-fixed-array-leak', 'mem-hidden-memdup-leak',
 			'mem-narrow-result-leak', 'mem-or-discard-codegen-bug', 'mem-spawn-stack-addr-leak',
-			'mem-struct-ptr-eq-hazard', 'mem-interface-box-leak', 'ffi-win-macro-conflict',
-			'ffi-win-proto-conflict', 'build-prod-lto-perf', 'build-sum-alias-hazard',
-			'mem-map-delete-exit-leak']! {
+			'mem-struct-ptr-eq-hazard', 'mem-interface-box-leak', 'mem-interface-close-leak',
+			'ffi-win-macro-conflict', 'ffi-win-proto-conflict', 'build-prod-lto-perf',
+			'build-sum-alias-hazard', 'mem-map-delete-exit-leak']! {
 			RuleOrigin.compiler_bug
 		} else if id in ['mem-concurrent-slice-hazard', 'mem-io-break-hazard', 'mem-vlib-log-leak',
 			'mem-vlib-os-list-leak']! {
@@ -1241,8 +1242,13 @@ fn test_every_rule_loads_and_respects_profile_metadata() {
 				text := single_rule_fixture(meta, gc_none, target)
 				check := parse_policy_strict(text) or { panic(err) }
 				assert check.policy.rules[meta.id] == .error
+				version_applies := if meta.exact_version_pin {
+					target == '0.5.3'
+				} else {
+					meta.version_range().overlaps(check.policy.v_range)
+				}
 				applies := (!meta.gc_none_only || gc_none)
-					&& (!meta.exact_version_pin || target == '0.5.3')
+					&& version_applies
 				assert (check.policy.effective_severity(meta.id, 'example.v') == .error) == applies
 				assert (meta.id in check.enabled_rules) == applies
 				assert check.policy.any_rule_requires_lowering('example.v') == (applies

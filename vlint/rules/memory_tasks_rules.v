@@ -24,6 +24,7 @@ const known_vlib_io_swallow_fns = ['io.cp', 'io.read_all']!
 fn check_tasks_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 	ptr_eq_sev := mc.severity('mem-struct-ptr-eq-hazard')
 	iface_box_sev := mc.gc_none_severity('mem-interface-box-leak')
+	iface_close_sev := mc.gc_none_severity('mem-interface-close-leak')
 	io_break_sev := mc.severity('mem-io-break-hazard')
 	result_ierror_sev := mc.severity('mem-result-ierror-hazard')
 	spawn_addr_sev := mc.gc_none_severity('mem-spawn-stack-addr-leak')
@@ -35,8 +36,11 @@ fn check_tasks_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 	if ptr_eq_sev == .off && iface_box_sev == .off && io_break_sev == .off
 		&& result_ierror_sev == .off && spawn_addr_sev == .off && hidden_memdup_sev == .off
 		&& concurrent_slice_sev == .off && uninit_voidptr_sev == .off && vlib_log_sev == .off
-		&& os_list_sev == .off {
+		&& os_list_sev == .off && iface_close_sev == .off {
 		return
+	}
+	if iface_close_sev != .off {
+		check_interface_close_methods(tree.ast, iface_close_sev, mut mc)
 	}
 	if vlib_log_sev != .off {
 		check_vlib_log_imports(tree.ast, vlib_log_sev, mut mc)
@@ -207,6 +211,25 @@ fn check_vlib_log_imports(ast &flat.FlatAst, sev config.Severity, mut mc MemoryC
 				line0, col0 := flat_pos_line_col(ast, mc.src, n.pos)
 				mc.emit('mem-vlib-log-leak', sev, line0, col0,
 					'importing vlib log leaks a 24-byte boxed os.File (output_stream) in log.init() and every Log instance under -gc none (vlang/v#33871)')
+			}
+		}
+	}
+}
+
+fn check_interface_close_methods(ast &flat.FlatAst, sev config.Severity, mut mc MemoryChecker) {
+	if isnil(ast) {
+		return
+	}
+	for n in ast.nodes {
+		if n.kind != .interface_decl {
+			continue
+		}
+		for id in ast.children_of(n) {
+			method := ast.node(id)
+			if method.kind == .interface_field && method.op == .dot && method.value == 'close' {
+				line0, col0 := flat_pos_line_col(ast, mc.src, method.pos)
+				mc.emit('mem-interface-close-leak', sev, line0, col0,
+					'interface close() on a by-value interface can leak 16 bytes via memdup under V 0.5.3 -gc none (V-08); rename to shutdown() or dispose()')
 			}
 		}
 	}

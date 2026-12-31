@@ -29,6 +29,12 @@ const memory_tasks_catalogue = [
 		upstream_issue:    'https://github.com/vlang/v/issues/33855'
 	},
 	RuleMeta{
+		...describe_rule('mem-interface-close-leak', memory_tasks_family, 'correctness', 'high',
+			true, '<=0.5.3', 'Calling an interface method named close on a by-value interface can leak a 16-byte wrapper via memdup under V 0.5.3 -gc none (V-08), even for read-only methods.',
+			'Rename the interface method and its implementations to shutdown() or dispose().')
+		origin: .compiler_bug
+	},
+	RuleMeta{
 		...describe_rule('mem-io-break-hazard', memory_tasks_family, 'correctness', 'medium', false,
 			'all', 'An unconditional break in a .read() or-block or a vlib io.cp/io.read_all call silently swallows non-EOF I/O errors.',
 			'Inspect the error explicitly for EOF (e.g. `if err is io.Eof { ... break }`) and propagate all non-EOF errors.')

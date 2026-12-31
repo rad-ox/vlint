@@ -3,6 +3,80 @@ module engine
 import arena
 import vlint.config
 
+fn test_interface_close_leak_declarations_and_profile() {
+	rules := {
+		'mem-interface-close-leak': config.Severity.error
+	}
+	sources := {
+		'closers.v': 'module demo
+interface MutableCloser {
+mut:
+	close()
+}
+pub interface ReadOnlyCloser {
+	close() bool
+}
+$if linux {
+	interface FallibleCloser {
+	mut:
+		close() !
+	}
+}
+interface OtherMethods {
+mut:
+	shutdown()
+	dispose()
+	release()
+	close_all()
+}
+interface NotAMethod {
+	close bool
+}
+struct Concrete {}
+pub fn (mut c Concrete) close() {}
+'
+	}
+	build := map[string]string{}
+	defer {
+		unsafe {
+			rules.free()
+			sources.free()
+			build.free()
+		}
+	}
+	for gc_none in [true, false]! {
+		for target in ['0.5.3', '0.5.2', '0.5.4', '0.6.0', '>=0.5.4', '0.5.3..0.5.4', '']! {
+			policy := config.Policy{
+				version:   2
+				gc_none:   gc_none
+				v_version: target
+				v_range:   if target == '' {
+					config.VersionRange{}
+				} else {
+					config.parse_v_version_range(target) or { panic(err) }
+				}
+				rules:     rules
+			}
+			report := run_on_memory(policy, sources, build, '')
+			defer { release_lifetime_findings(report.findings) }
+			if gc_none && target in ['0.5.3', '0.5.2', '0.5.3..0.5.4', '']! {
+				assert report.findings.len == 3, 'expected three interface close findings for V ${target}'
+				for i, line in [4, 7, 12]! {
+					finding := report.findings[i]
+					assert finding.rule_id == 'mem-interface-close-leak'
+					assert finding.severity == .error
+					assert finding.line == line
+					assert finding.col == if line == 12 { 3 } else { 2 }
+					assert finding.message.contains('memdup')
+					assert finding.message.contains('shutdown()') && finding.message.contains('dispose()')
+				}
+			} else {
+				assert report.findings.len == 0
+			}
+		}
+	}
+}
+
 fn test_tasks_rules_state_is_reclaimed_between_runs() {
 	policy := config.Policy{
 		version:   2
