@@ -860,6 +860,12 @@ fn stmts_free_or_propagate_err_in(stmts []&MemFlatNode, or_stmts []&MemFlatNode)
 					return true
 				}
 			}
+			.unsafe_expr {
+				if (!isnil(stmt.expr) && expr_frees_or_panics_err(stmt.expr))
+					|| stmts_free_or_propagate_err_in(stmt.stmts, or_stmts) {
+					return true
+				}
+			}
 			.expr_stmt {
 				if expr_frees_or_panics_err(stmt.expr) {
 					return true

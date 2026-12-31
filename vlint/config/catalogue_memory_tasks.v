@@ -4,6 +4,23 @@ const memory_tasks_family = FamilyInfo{'memory', 'memory_tasks', 'vlint-rules-me
 
 const memory_tasks_catalogue = [
 	RuleMeta{
+		...describe_rule('mem-concurrent-slice-hazard', memory_tasks_family, 'safety', 'high',
+			false, '0.5.3', 'Concurrently sub-slicing a shared array across spawned tasks writes header.has_slices non-atomically in V 0.5.3, causing a TSan data race in array.mark_buffer_has_slices.',
+			'Pre-mark shared arrays on the coordinator thread before spawning workers (e.g. `_ = unsafe { buf[0..0] }`).')
+		exact_version_pin: true
+		template_severity: .warn
+		origin:            .vlib_bug
+	},
+	RuleMeta{
+		...describe_rule('mem-hidden-memdup-leak', memory_tasks_family, 'correctness', 'high',
+			true, '0.5.3', 'Returning &static_var, passing &local to a call while returning/storing local, or taking &elem in `for x in s.arr` triggers unfreed memdup heap promotion under V 0.5.3 -gc none.',
+			'Keep static variables encapsulated without returning &static, pass mut parameters instead of &local, and iterate struct array fields by index (`for i in 0 .. s.arr.len`).')
+		exact_version_pin: true
+		template_severity: .warn
+		origin:            .compiler_bug
+		upstream_issue:    'https://github.com/vlang/v/issues/35499'
+	},
+	RuleMeta{
 		...describe_rule('mem-interface-box-leak', memory_tasks_family, 'correctness', 'high', true,
 			'0.5.3', 'Passing a concrete struct or &Struct to an interface parameter boxes the wrapper via memdup and leaks 16 bytes per call under V 0.5.3 -gc none.',
 			'Use generic static dispatch or a zero-allocation callback+voidptr wrapper struct instead of interface boxing under -gc none.')

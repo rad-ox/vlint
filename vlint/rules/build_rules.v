@@ -2531,3 +2531,82 @@ fn is_v_prod_line(line string) bool {
 	return (line.contains('$(V)') || line.starts_with('v ')
 		|| line.starts_with('@v ') || line.contains(' v ')) && line.contains('-prod')
 }
+
+fn unsafe_fn_attrs(a &flat.FlatAst) map[int]bool {
+	mut attrs := map[int]bool{}
+	for n in a.nodes {
+		if n.kind != .directive || !n.value.starts_with('@attributes:') {
+			continue
+		}
+		for attr in n.generic_params() {
+			if trim_ascii_spaces(attr) == 'unsafe' {
+				attrs[unsafe { n.value.substr_unsafe(12, n.value.len) }.int()] = true
+			}
+		}
+	}
+	return attrs
+}
+
+// check_unsafe_calls reports calls to @[unsafe] functions or methods outside an
+// `unsafe { ... }` block or an enclosing `@[unsafe]` function.
+pub fn check_unsafe_calls(path string, src string, a &flat.FlatAst, pol config.Policy, layouts &StructLayouts) []config.Finding {
+	sev := pol.effective_severity('build-unsafe-call-hazard', path)
+	if sev == .off || isnil(a) || isnil(layouts) || !layouts.has_any_unsafe_fns() {
+		return []config.Finding{}
+	}
+	dir := struct_layout_dir(path)
+	mod := struct_layout_module(a)
+	mut imports := map[string]string{}
+	collect_file_imports(a, mut imports)
+	attrs := unsafe_fn_attrs(a)
+	mut out := []config.Finding{cap: 4}
+	unsafe { out.flags.set(.noslices) }
+	defer {
+		unsafe {
+			for _, v in imports {
+				v.free()
+			}
+			imports.free()
+			attrs.free()
+		}
+	}
+	for raw_id in a.file_node_ids {
+		walk_unsafe_calls(path, src, a, flat.NodeId(raw_id), dir, mod, imports, attrs, layouts,
+			false, sev, mut out)
+	}
+	return out
+}
+
+fn walk_unsafe_calls(path string, src string, a &flat.FlatAst, id flat.NodeId, dir string, mod string, imports map[string]string, attrs map[int]bool, layouts &StructLayouts, in_unsafe bool, sev config.Severity, mut out []config.Finding) {
+	if id < 0 {
+		return
+	}
+	n := a.node(id)
+	mut next_unsafe := in_unsafe
+	if n.kind == .fn_decl {
+		next_unsafe = attrs[int(id)]
+	} else if n.kind == .block && n.value == 'unsafe' {
+		next_unsafe = true
+	}
+	if !next_unsafe && n.kind == .call && n.children_count > 0 {
+		callee_id := a.child(n, 0)
+		if layouts.is_unsafe_flat_call(a, callee_id, dir, mod, imports) {
+			line0, col0 := flat_pos_line_col(a, src, n.pos)
+			line_text := config.line_at(src, line0 + 1)
+			out << config.Finding{
+				file:        path
+				line:        line0 + 1
+				col:         col0 + 1
+				rule_id:     'build-unsafe-call-hazard'
+				severity:    sev
+				message:     'calling @[unsafe] function outside an unsafe { ... } block or @[unsafe] function'
+				fingerprint: config.make_fingerprint('build-unsafe-call-hazard', path, line_text)
+			}
+			unsafe { line_text.free() }
+		}
+	}
+	for child in a.children_of(n) {
+		walk_unsafe_calls(path, src, a, child, dir, mod, imports, attrs, layouts, next_unsafe, sev,
+			mut out)
+	}
+}

@@ -213,6 +213,23 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.build-unsafe-call-hazard-flags-cross-module-calls]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "build-unsafe-call-hazard_bad"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["build-unsafe-call-hazard"] }
+then.diagnostic_count = 2
+
+[cases.build-unsafe-call-hazard-allows-unsafe-block-and-unsafe-fn]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "build-unsafe-call-hazard_good"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
 [decisions.build-prod-assert-activation]
 kind = "choice"
 ask = "How should build-prod-assert-hazard determine whether a repository builds with -prod?"
@@ -229,7 +246,7 @@ options.profile-or-build-files = { does = "Activate when [profile].prod = true o
 options.profile-flag-only = { does = "Activate only when [profile].prod = true is set explicitly in vlint.toml.", complexity = "1/4", effort_h = 1.0, risk = "2/4", undo = "easy" }
 
 [approval]
-behavior_ref = "dr2b:7ee917ef78ac"
+behavior_ref = "dr2b:8a06cb10e8c6"
 assurance_ref = "dr2a:953d6f8a0ca9"
 by = "Lukasz Radkiewicz"
-at = 2026-12-21T13:26:37Z
+at = 2026-12-31T11:55:30Z

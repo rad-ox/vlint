@@ -177,6 +177,7 @@ mut:
 	is_method             bool
 	is_static_type_method bool
 	is_static_method      bool
+	is_static             bool
 	is_variadic           bool
 	is_fixed              bool
 	is_range              bool
@@ -806,7 +807,10 @@ fn (mut t MemFlatTree) node_with_ident_use(id flat.NodeId, ident_use bool) &MemF
 		}
 		.decl_assign, .assign, .selector_assign, .index_assign {
 			out.kind = .assign_stmt
-			if n.kind == .decl_assign { out.op = .decl_assign }
+			if n.kind == .decl_assign {
+				out.op = .decl_assign
+				out.is_static = n.value == 'static'
+			}
 			t.assignment(mut out, ids)
 		}
 		.for_stmt {

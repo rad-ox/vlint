@@ -3190,3 +3190,88 @@ fn run(t []int, groups [][][][]int) int {
 }
 ')
 }
+
+fn test_narrow_result_leak_cross_file_and_free_cleanup() {
+	mut scratch := arena.new(chunk_size: 4 * 1024 * 1024)
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	payload := flat.begin_payload_scope()
+	defer { flat.end_payload_scope(payload) }
+
+	decl_src := 'module cfg
+pub struct Snap {}
+pub fn (s &Snap) get_bool(k string) !bool { return k.len > 0 }
+pub fn (s &Snap) get_score(k string) !f32 { return f32(k.len) }
+pub fn check_flag() !bool { return true }
+'
+	other_src := 'module other
+pub struct Box {}
+pub fn (b &Box) get_val() !int { return 1 }
+pub fn (b &Box) get_flag() !bool { return true }
+'
+	homonym_src := 'module third
+pub struct Other {}
+pub fn (o &Other) get_val() !bool { return true }
+'
+	caller_src := 'module cfg
+fn run(s &Snap, b &Box) !int {
+	mut buf := []u8{len: 8}
+	defer { unsafe { buf.free() } }
+	ok := s.get_bool("a")!
+	score := s.get_score("b")!
+	f := check_flag()!
+	// Homonym method get_val exists as both !int and !bool across modules -> must NOT false-positive.
+	v := b.get_val()!
+	if ok && f && score > 0.0 {
+		return v
+	}
+	return 0
+}
+'
+	prefs := &pref.Preferences{
+		is_fmt:                         true
+		preserve_comptime_conditionals: true
+	}
+	mut p1 := parser.Parser.new(prefs)
+	decl_ast := p1.parse_text('pkg/cfg/snap.v', decl_src)
+	mut p2 := parser.Parser.new(prefs)
+	other_ast := p2.parse_text('pkg/other/box.v', other_src)
+	mut p3 := parser.Parser.new(prefs)
+	homonym_ast := p3.parse_text('pkg/third/other.v', homonym_src)
+	mut p4 := parser.Parser.new(prefs)
+	caller_ast := p4.parse_text('pkg/cfg/snap_test.v', caller_src)
+	mut layouts := StructLayouts{}
+	defer { layouts.free() }
+	layouts.collect('pkg/cfg/snap.v', decl_ast)
+	layouts.collect('pkg/other/box.v', other_ast)
+	layouts.collect('pkg/third/other.v', homonym_ast)
+	layouts.collect('pkg/cfg/snap_test.v', caller_ast)
+
+	pol := config.Policy{
+		version:   2
+		gc_none:   true
+		v_version: '0.5.3'
+		v_range:   config.parse_v_version_range('0.5.3') or { panic(err) }
+		rules:     {
+			'mem-narrow-result-leak': config.Severity.warn
+		}
+	}
+	defer { unsafe { pol.rules.free() } }
+	mut storage := StorageProgram{}
+	defer { storage.free() }
+	findings := check_file_memory_traced('pkg/cfg/snap_test.v', caller_src, caller_ast,
+		&MemFlatTree(unsafe { nil }), pol, mut storage, &layouts, false)
+	defer {
+		unsafe {
+			for f in findings {
+				f.fingerprint.free()
+			}
+			findings.free()
+		}
+	}
+	assert findings.len == 3, 'expected 3 cross-file narrow-result findings (get_bool, get_score !f32, check_flag), got ${findings.len}'
+	for f in findings {
+		assert f.rule_id == 'mem-narrow-result-leak'
+	}
+}

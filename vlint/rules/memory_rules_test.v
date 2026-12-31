@@ -230,6 +230,12 @@ fn parse_ok(src []int) []int {
 		'mem-or-err-leak_good.v' {
 			'module demo\nfn fallible() !int { return error("boom") }\nfn run() int {\n\tv := fallible() or {\n\t\tmsg := err.msg().clone()\n\t\tunsafe { err.free() }\n\t\treturn msg.len\n\t}\n\treturn v\n}\n'
 		}
+		'mem-or-err-leak_helper_good.v' {
+			'module demo\nfn fallible() !int { return error("boom") }\nfn free_err(e IError) { unsafe { e.free() } }\nfn cleanup_start_err(e IError) { unsafe { e.free() } }\nfn release_err(e IError) { unsafe { e.free() } }\nfn run() int {\n\ta := fallible() or {\n\t\tfree_err(err)\n\t\treturn 1\n\t}\n\tb := fallible() or {\n\t\tcleanup_start_err(err)\n\t\treturn 2\n\t}\n\tc := fallible() or {\n\t\tdefer { release_err(err) }\n\t\treturn 3\n\t}\n\treturn a + b + c\n}\n'
+		}
+		'mem-or-err-leak_helper_bad.v' {
+			'module demo\nfn fallible() !int { return error("boom") }\nfn log_err(e IError) { _ = e.msg() }\nfn destroy_error_msg(s string) { _ = s }\nfn run() int {\n\ta := fallible() or {\n\t\tlog_err(err)\n\t\treturn 1\n\t}\n\tb := fallible() or {\n\t\tdestroy_error_msg(err.msg())\n\t\treturn 2\n\t}\n\treturn a + b\n}\n'
+		}
 		'mem-loop-clone-alloc_bad.v' {
 			'module demo\nfn copy_all(m map[string]int, xs []int) int {\n\tmut n := 0\n\tfor _ in xs {\n\t\tc := m.clone()\n\t\tn += c.len\n\t}\n\treturn n\n}\n'
 		}
@@ -382,6 +388,16 @@ fn test_or_err_leak_flags_or_block_err_leak_under_gc_none() {
 fn test_or_err_leak_allows_freed_or_propagated_err() {
 	run_mem_case('mem-or-err-leak-allows-freed-or-propagated-err',
 		'test_or_err_leak_allows_freed_or_propagated_err', 0)
+}
+
+fn test_or_err_leak_allows_teardown_helpers() {
+	run_mem_case('mem-or-err-leak-allows-teardown-helpers',
+		'test_or_err_leak_allows_teardown_helpers', 0)
+}
+
+fn test_or_err_leak_flags_non_teardown_and_msg_only_helpers() {
+	run_mem_case('mem-or-err-leak-flags-non-teardown-and-msg-only-helpers',
+		'test_or_err_leak_flags_non_teardown_and_msg_only_helpers', 1)
 }
 
 fn test_loop_clone_alloc_flags_unconditional_clone_in_loop() {

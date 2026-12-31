@@ -34,6 +34,7 @@ fn check_collections_memory_rules(tree &MemFlatTree, mut mc MemoryChecker, layou
 	defer { local_layouts.free() }
 	need_layouts := generic_fixed_array_sev != .off || struct_reset_map_sev != .off
 		|| conditional_map_destroy_sev != .off || nonowning_container_sev != .off
+		|| narrow_result_sev != .off
 	effective_layouts := if !need_layouts {
 		layouts
 	} else if isnil(layouts) {
@@ -55,24 +56,39 @@ fn check_collections_memory_rules(tree &MemFlatTree, mut mc MemoryChecker, layou
 	if narrow_result_sev != .off {
 		collect_narrow_result_fns(tree.root.stmts, mut narrow_fns)
 	}
-	dir := if struct_reset_map_sev != .off || conditional_map_destroy_sev != .off {
+	dir := if struct_reset_map_sev != .off || conditional_map_destroy_sev != .off
+		|| narrow_result_sev != .off {
 		struct_layout_dir(mc.file_path)
 	} else {
 		''
 	}
-	mod := if (struct_reset_map_sev != .off || conditional_map_destroy_sev != .off)
-		&& !isnil(tree.ast) {
+	mod := if (struct_reset_map_sev != .off || conditional_map_destroy_sev != .off
+		|| narrow_result_sev != .off) && !isnil(tree.ast) {
 		struct_layout_module(tree.ast)
 	} else {
 		''
 	}
+	mut narrow_imports := map[string]string{}
+	defer {
+		unsafe {
+			for _, v in narrow_imports {
+				v.free()
+			}
+			narrow_imports.free()
+		}
+	}
+	if narrow_result_sev != .off && !isnil(tree.ast) {
+		collect_file_imports(tree.ast, mut narrow_imports)
+	}
+	has_narrow_candidates := narrow_fns.len > 0 || effective_layouts.has_any_narrow_result_fns()
 	for stmt in tree.root.stmts {
 		if stmt.kind == .fn_decl && !stmt.no_body {
 			if iterator_receiver_sev != .off {
 				check_iterator_receiver_fn(stmt, iterator_receiver_sev, mut mc)
 			}
-			if narrow_result_sev != .off && narrow_fns.len > 0 {
-				check_narrow_result_leak_fn(stmt, narrow_fns, narrow_result_sev, mut mc)
+			if narrow_result_sev != .off && has_narrow_candidates {
+				check_narrow_result_leak_fn(stmt, narrow_fns, dir, mod, narrow_imports,
+					effective_layouts, narrow_result_sev, mut mc)
 			}
 			if or_discard_sev != .off {
 				check_or_discard_codegen_stmts(stmt.stmts, or_discard_sev, mut mc)
@@ -378,10 +394,10 @@ fn check_iterator_receiver_node(raw &MemFlatNode, recv_name string, sev config.S
 	}
 }
 
-// mem-narrow-result-leak: direct propagation (!) of a narrow-scalar Result (!bool/!u8/!i8/!u16/!i16/!i32/!u32)
-// inside a function owning stack resource structs with defer { x.destroy()/close() }.
+// mem-narrow-result-leak: direct propagation (!) of a narrow-scalar Result (!bool/!u8/!i8/!u16/!i16/!i32/!u32/!f32)
+// inside a function owning stack resource structs with defer { x.destroy()/close()/free() }.
 fn is_narrow_scalar_result_type(raw string) bool {
-	return raw in ['!bool', '!u8', '!i8', '!u16', '!i16', '!i32', '!u32']!
+	return raw in ['!bool', '!u8', '!i8', '!u16', '!i16', '!i32', '!u32', '!f32']!
 }
 
 fn collect_narrow_result_fns(stmts []&MemFlatNode, mut narrow map[string]bool) {
@@ -435,7 +451,7 @@ fn node_calls_local_destroy_or_close(raw &MemFlatNode, locals map[string]bool) b
 	if isnil(raw) {
 		return false
 	}
-	if raw.kind == .call_expr && raw.is_method && raw.name in ['destroy', 'close']! {
+	if raw.kind == .call_expr && raw.is_method && raw.name in ['destroy', 'close', 'free']! {
 		recv := unwrap_par_expr(raw.left)
 		if recv.kind == .ident && locals[recv.name] {
 			return true
@@ -485,7 +501,7 @@ fn defer_calls_destroy_or_close(raw &MemFlatNode) bool {
 	if isnil(raw) {
 		return false
 	}
-	if raw.kind == .call_expr && raw.is_method && raw.name in ['destroy', 'close']! {
+	if raw.kind == .call_expr && raw.is_method && raw.name in ['destroy', 'close', 'free']! {
 		return true
 	}
 	if defer_calls_destroy_or_close(raw.expr) || defer_calls_destroy_or_close(raw.left)
@@ -507,78 +523,101 @@ fn defer_calls_destroy_or_close(raw &MemFlatNode) bool {
 	return false
 }
 
-fn check_narrow_result_leak_fn(fn_node &MemFlatNode, narrow map[string]bool, sev config.Severity, mut mc MemoryChecker) {
+struct NarrowResultCtx {
+	local_narrow map[string]bool
+	dir          string
+	mod          string
+	imports      map[string]string
+}
+
+fn (c &NarrowResultCtx) matches_call(call &MemFlatNode, layouts &StructLayouts) bool {
+	if isnil(call) || call.kind != .call_expr {
+		return false
+	}
+	if c.local_narrow[call.name] {
+		return true
+	}
+	return layouts.is_narrow_result_call(c.dir, c.mod, c.imports, call)
+}
+
+fn check_narrow_result_leak_fn(fn_node &MemFlatNode, narrow map[string]bool, dir string, mod string, imports map[string]string, layouts &StructLayouts, sev config.Severity, mut mc MemoryChecker) {
 	if !fn_node.return_type.has_option_or_result() {
 		return
 	}
 	if !fn_has_owned_destroy_or_close(fn_node.stmts) {
 		return
 	}
-	check_narrow_result_leak_stmts(fn_node.stmts, narrow, sev, mut mc)
+	ctx := NarrowResultCtx{
+		local_narrow: narrow
+		dir:          dir
+		mod:          mod
+		imports:      imports
+	}
+	check_narrow_result_leak_stmts(fn_node.stmts, ctx, layouts, sev, mut mc)
 }
 
-fn check_narrow_result_leak_stmts(stmts []&MemFlatNode, narrow map[string]bool, sev config.Severity, mut mc MemoryChecker) {
+fn check_narrow_result_leak_stmts(stmts []&MemFlatNode, ctx NarrowResultCtx, layouts &StructLayouts, sev config.Severity, mut mc MemoryChecker) {
 	for stmt in stmts {
-		check_narrow_result_leak_node(stmt, narrow, sev, mut mc)
+		check_narrow_result_leak_node(stmt, ctx, layouts, sev, mut mc)
 	}
 }
 
-fn check_narrow_result_leak_node(raw &MemFlatNode, narrow map[string]bool, sev config.Severity, mut mc MemoryChecker) {
+fn check_narrow_result_leak_node(raw &MemFlatNode, ctx NarrowResultCtx, layouts &StructLayouts, sev config.Severity, mut mc MemoryChecker) {
 	if isnil(raw) {
 		return
 	}
 	match raw.kind {
 		.call_expr {
-			if raw.or_block.kind == .propagate && narrow[raw.name] {
+			if raw.or_block.kind == .propagate && ctx.matches_call(raw, layouts) {
 				mc.emit('mem-narrow-result-leak', sev, raw.pos.line_nr, raw.pos.col,
 					'unwrapping narrow-scalar Result (!) alongside stack-owned deferred resources can trigger V 0.5.3 memdup heap-promotion leak (vlang/v#33658); isolate in a helper taking mut &T')
 			}
-			check_narrow_result_leak_node(raw.left, narrow, sev, mut mc)
+			check_narrow_result_leak_node(raw.left, ctx, layouts, sev, mut mc)
 			for arg in raw.args {
 				aexpr := if !isnil(arg.expr) { arg.expr } else { arg }
-				check_narrow_result_leak_node(aexpr, narrow, sev, mut mc)
+				check_narrow_result_leak_node(aexpr, ctx, layouts, sev, mut mc)
 			}
-			check_narrow_result_leak_stmts(raw.or_block.stmts, narrow, sev, mut mc)
+			check_narrow_result_leak_stmts(raw.or_block.stmts, ctx, layouts, sev, mut mc)
 		}
 		.expr_stmt, .return_stmt, .assert_stmt, .par_expr, .postfix_expr, .cast_expr, .as_cast,
 		.dump_expr, .likely, .selector_expr {
-			check_narrow_result_leak_node(raw.expr, narrow, sev, mut mc)
-			check_narrow_result_leak_stmts(raw.exprs, narrow, sev, mut mc)
+			check_narrow_result_leak_node(raw.expr, ctx, layouts, sev, mut mc)
+			check_narrow_result_leak_stmts(raw.exprs, ctx, layouts, sev, mut mc)
 		}
 		.prefix_expr {
 			if raw.or_block.kind == .propagate && raw.op == .not && !isnil(raw.right)
-				&& raw.right.kind == .call_expr && narrow[raw.right.name] {
+				&& raw.right.kind == .call_expr && ctx.matches_call(raw.right, layouts) {
 				mc.emit('mem-narrow-result-leak', sev, raw.right.pos.line_nr, raw.right.pos.col,
 					'unwrapping narrow-scalar Result (!) alongside stack-owned deferred resources can trigger V 0.5.3 memdup heap-promotion leak (vlang/v#33658); isolate in a helper taking mut &T')
 			}
-			check_narrow_result_leak_node(raw.right, narrow, sev, mut mc)
-			check_narrow_result_leak_stmts(raw.or_block.stmts, narrow, sev, mut mc)
+			check_narrow_result_leak_node(raw.right, ctx, layouts, sev, mut mc)
+			check_narrow_result_leak_stmts(raw.or_block.stmts, ctx, layouts, sev, mut mc)
 		}
 		.assign_stmt {
-			check_narrow_result_leak_stmts(raw.rights, narrow, sev, mut mc)
+			check_narrow_result_leak_stmts(raw.rights, ctx, layouts, sev, mut mc)
 		}
 		.infix_expr {
-			check_narrow_result_leak_node(raw.left, narrow, sev, mut mc)
-			check_narrow_result_leak_node(raw.right, narrow, sev, mut mc)
+			check_narrow_result_leak_node(raw.left, ctx, layouts, sev, mut mc)
+			check_narrow_result_leak_node(raw.right, ctx, layouts, sev, mut mc)
 		}
 		.if_expr {
 			for b in raw.branches {
-				check_narrow_result_leak_node(b.cond, narrow, sev, mut mc)
-				check_narrow_result_leak_stmts(b.stmts, narrow, sev, mut mc)
+				check_narrow_result_leak_node(b.cond, ctx, layouts, sev, mut mc)
+				check_narrow_result_leak_stmts(b.stmts, ctx, layouts, sev, mut mc)
 			}
 		}
 		.if_guard_expr {
-			check_narrow_result_leak_node(raw.expr, narrow, sev, mut mc)
+			check_narrow_result_leak_node(raw.expr, ctx, layouts, sev, mut mc)
 		}
 		.match_expr {
-			check_narrow_result_leak_node(raw.cond, narrow, sev, mut mc)
+			check_narrow_result_leak_node(raw.cond, ctx, layouts, sev, mut mc)
 			for b in raw.branches {
-				check_narrow_result_leak_stmts(b.stmts, narrow, sev, mut mc)
+				check_narrow_result_leak_stmts(b.stmts, ctx, layouts, sev, mut mc)
 			}
 		}
 		.for_stmt, .for_c_stmt, .for_in_stmt, .block, .unsafe_expr, .lock_expr {
-			check_narrow_result_leak_node(raw.cond, narrow, sev, mut mc)
-			check_narrow_result_leak_stmts(raw.stmts, narrow, sev, mut mc)
+			check_narrow_result_leak_node(raw.cond, ctx, layouts, sev, mut mc)
+			check_narrow_result_leak_stmts(raw.stmts, ctx, layouts, sev, mut mc)
 		}
 		else {}
 	}

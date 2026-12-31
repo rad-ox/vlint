@@ -1539,10 +1539,25 @@ fn (mut c ScopedAllocChecker) visit_storage_input(expr &MemFlatNode, at int, roo
 	c.visit_expr(expr, root, compare)
 }
 
+fn is_err_teardown_helper_name(name string) bool {
+	dot := name.last_index_u8(`.`)
+	short := if dot >= 0 { unsafe { name.substr_unsafe(dot + 1, name.len) } } else { name }
+	return short.starts_with('destroy_') || short.starts_with('free_')
+		|| short.starts_with('release_') || short.starts_with('cleanup_')
+}
+
 fn expr_frees_or_panics_err(expr &MemFlatNode) bool {
 	match expr.kind {
 		.unsafe_expr {
-			return expr_frees_or_panics_err(expr.expr)
+			if !isnil(expr.expr) && expr_frees_or_panics_err(expr.expr) {
+				return true
+			}
+			for s in expr.stmts {
+				if s.kind == .expr_stmt && expr_frees_or_panics_err(s.expr) {
+					return true
+				}
+			}
+			return false
 		}
 		.call_expr {
 			if expr.is_method && expr.name == 'free' && expr_uses_ident(expr.left, 'err') {
@@ -1551,10 +1566,10 @@ fn expr_frees_or_panics_err(expr &MemFlatNode) bool {
 			if !expr.is_method && (expr.name == 'panic' || expr.name == 'exit') {
 				return true
 			}
-			if expr.name == 'destroy_error' || expr.name.ends_with('.destroy_error') {
+			if is_err_teardown_helper_name(expr.name) {
 				for a in expr.args {
 					aexpr := if !isnil(a.expr) { a.expr } else { a }
-					if expr_uses_ident(aexpr, 'err') {
+					if expr_is_err_value_transfer(aexpr) {
 						return true
 					}
 				}
