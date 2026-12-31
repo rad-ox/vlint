@@ -149,5 +149,6 @@ jobs:
         run: |
           ver="${GITHUB_REF_NAME#v}"
           gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
             .build/dist/vlint-*.tar.gz .build/dist/SHA256SUMS \
             --verify-tag --title "vlint ${ver}" --generate-notes
