@@ -345,7 +345,7 @@ then.ok = true
 then.diagnostic_count = 0
 
 [approval]
-behavior_ref = "dr2b:a50ad233912c"
+behavior_ref = "dr2b:d729428173af"
 assurance_ref = "dr2a:b99eb9ef7b8f"
 by = "Lukasz Radkiewicz"
-at = 2026-12-29T10:46:56Z
+at = 2026-12-31T11:55:30Z
