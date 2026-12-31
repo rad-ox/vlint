@@ -237,6 +237,11 @@ pub fn check_file_memory_with_tree(file string, src string, ast &flat.FlatAst, c
 
 // check_file_memory_traced is check_file_memory_with_tree with optional finding traces.
 pub fn check_file_memory_traced(file string, src string, ast &flat.FlatAst, cached_tree &MemFlatTree, pol config.Policy, mut storage StorageProgram, layouts &StructLayouts, trace bool) []config.Finding {
+	return check_file_memory_with_imports(file, src, ast, cached_tree, pol, mut storage, layouts,
+		trace, map[string]bool{})
+}
+
+fn check_file_memory_with_imports(file string, src string, ast &flat.FlatAst, cached_tree &MemFlatTree, pol config.Policy, mut storage StorageProgram, layouts &StructLayouts, trace bool, shadowed_vlib map[string]bool) []config.Finding {
 	mut tree := if isnil(cached_tree) { mem_flat_tree(ast) } else { unsafe { cached_tree } }
 	defer {
 		if isnil(cached_tree) {
@@ -244,7 +249,7 @@ pub fn check_file_memory_traced(file string, src string, ast &flat.FlatAst, cach
 		}
 	}
 	mut scoped := check_scoped_alloc_tree(file, src, tree, pol, mut storage)
-	mem := check_memory_tree_traced(file, src, tree, pol, layouts, trace)
+	mem := check_memory_tree_traced(file, src, tree, pol, layouts, trace, shadowed_vlib)
 	alloc := check_alloc_tree(file, src, tree, pol)
 	unsafe { scoped.flags.set(.noslices) }
 	append_owned_findings(mut scoped, mem)

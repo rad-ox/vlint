@@ -83,6 +83,140 @@ pub fn (mut c Concrete) close() {}
 	}
 }
 
+fn test_interface_close_leak_callsites_and_profile() {
+	rules := {
+		'mem-interface-close-leak': config.Severity.warn
+	}
+	sources := {
+		'closers.v': 'module demo
+import net as n
+import pool { ConnectionPoolable }
+import os
+import db
+
+interface Closer {
+	close()
+}
+struct Item {}
+fn (_ Item) close() {}
+
+fn local(c Closer) {
+	c.close()
+}
+fn cast() {
+	(Closer(Item{})).close()
+}
+fn net_local(mut tcp n.TcpConn) ! {
+	mut conn := n.Connection(tcp)
+	conn.close()!
+	tcp.close()!
+}
+fn pool_local(mut item PoolItem) ! {
+	mut conn := ConnectionPoolable(item)
+	conn.close()!
+}
+struct PoolItem {}
+fn (mut _ PoolItem) close() ! {}
+fn (mut _ PoolItem) validate() !bool { return true }
+fn (mut _ PoolItem) reset() ! {}
+
+fn concrete(mut file os.File, mut handle db.DB) ! {
+	file.close()
+	handle.close()!
+}
+fn borrowed(mut conn n.Connection, ptr &Closer) ! {
+	conn.close()!
+	ptr.close()
+}
+interface Clo[T] {
+	close() T
+}
+fn generic[T](c Clo[T]) T {
+	return c.close()
+}
+fn projected(c Closer) {
+	if c is Item {
+		c.close()
+	}
+}
+fn matched(c Closer) {
+	match c {
+		Item { c.close() }
+		else {}
+	}
+}
+fn concrete_locals() ! {
+	mut f := os.File{}
+	f.close()
+	mut tcp := n.TcpConn{}
+	tcp.close()!
+}
+fn captured(mut tcp n.TcpConn) ! {
+	mut conn := n.Connection(tcp)
+	cleanup := fn [mut conn] () ! {
+		conn.close()!
+	}
+	cleanup()!
+}
+fn captured_value(c Closer) {
+	cleanup := fn [c] () {
+		c.close()
+	}
+	cleanup()
+}
+'
+		'other.v':   'module demo
+import custom.net
+fn custom_close(c net.Connection) {
+	c.close()
+}
+'
+	}
+	build := map[string]string{}
+	defer {
+		unsafe {
+			rules.free()
+			sources.free()
+			build.free()
+		}
+	}
+	for gc_none in [false, true]! {
+		for target in ['0.5.4', '0.5.3']! {
+			policy := config.Policy{
+				version:   2
+				gc_none:   gc_none
+				v_version: target
+				v_range:   config.parse_v_version_range(target) or { panic(err) }
+				rules:     rules
+			}
+			report := run_on_memory(policy, sources, build, '')
+			defer { release_lifetime_findings(report.findings) }
+			if gc_none && target == '0.5.3' {
+				assert report.findings.len == 6, '${report.findings.map(it.line)}'
+				for i, line in [8, 14, 17, 21, 26, 73]! {
+					finding := report.findings[i]
+					assert finding.file == 'closers.v'
+					assert finding.line == line
+					assert finding.rule_id == 'mem-interface-close-leak'
+					assert finding.severity == .warn
+					assert finding.message.contains('memdup')
+				}
+				// Buffer mode supplies local modules shadowing both qualified and selective imports.
+				shadowed := run_on_memory_with_options(policy, sources, build, '', RunOptions{
+					unsaved_vlib: ['net', 'pool']
+				})
+				defer { release_lifetime_findings(shadowed.findings) }
+				assert shadowed.findings.len == 4
+				for i, line in [8, 14, 17, 73]! {
+					assert shadowed.findings[i].line == line
+				}
+			} else {
+				assert report.findings.len == 0
+			}
+		}
+	}
+}
+
 fn test_tasks_rules_state_is_reclaimed_between_runs() {
 	policy := config.Policy{
 		version:   2

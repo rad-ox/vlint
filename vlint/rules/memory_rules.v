@@ -11,6 +11,7 @@ struct ConstCapSlice {
 
 struct MemoryChecker {
 	arena_allocations map[int]bool
+	shadowed_vlib     map[string]bool
 	tree              &MemFlatTree
 	file_path         string
 	src               string
@@ -57,10 +58,10 @@ pub fn check_memory_rules_with_layouts(file_path string, src string, ast_file &f
 }
 
 fn check_memory_tree_with_layouts(file_path string, src string, tree &MemFlatTree, pol config.Policy, layouts &StructLayouts) []config.Finding {
-	return check_memory_tree_traced(file_path, src, tree, pol, layouts, false)
+	return check_memory_tree_traced(file_path, src, tree, pol, layouts, false, map[string]bool{})
 }
 
-fn check_memory_tree_traced(file_path string, src string, tree &MemFlatTree, pol config.Policy, layouts &StructLayouts, trace bool) []config.Finding {
+fn check_memory_tree_traced(file_path string, src string, tree &MemFlatTree, pol config.Policy, layouts &StructLayouts, trace bool, shadowed_vlib map[string]bool) []config.Finding {
 	const_cap_active := pol.gc_none && pol.effective_severity('mem-const-cap-grow-leak', file_path) != .off
 	mut mc := MemoryChecker{
 		arena_allocations: if const_cap_active && tree.hw_imports_arena() && src.contains('push') {
@@ -69,6 +70,7 @@ fn check_memory_tree_traced(file_path string, src string, tree &MemFlatTree, pol
 			map[int]bool{}
 		}
 		trace:             trace
+		shadowed_vlib:     shadowed_vlib
 		tree:              tree
 		file_path:         file_path
 		src:               src

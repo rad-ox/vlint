@@ -22,8 +22,8 @@ pub fn check_parsed_file(root string, path string, src string, ast &flat.FlatAst
 	mut out := []config.Finding{cap: 8}
 	unsafe { out.flags.set(.noslices) }
 	if pol.any_rule_requires_lowering(path) {
-		append_owned_findings(mut out, check_file_memory_traced(path, src, ast, cached_tree, pol, mut
-			storage, ctx.layouts, ctx.trace))
+		append_owned_findings(mut out, check_file_memory_with_imports(path, src, ast, cached_tree, pol, mut
+			storage, ctx.layouts, ctx.trace, ctx.shadowed_vlib))
 	}
 	append_owned_findings(mut out, check_ffi_rules_traced(path, src, ast, pol, ctx.float_guards,
 		ctx.trace))

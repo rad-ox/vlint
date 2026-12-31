@@ -194,6 +194,8 @@ mut:
 	declared_in_loop      bool
 	captures_loop_local   bool
 	has_update_expr       bool
+	may_be_smartcast      bool
+	borrowed_close_recv   bool
 	has_else              bool
 	has_cond              bool
 	has_inc               bool
@@ -301,6 +303,7 @@ mut:
 	imports           map[string]string
 	direct_functions  map[int]bool
 	decl_nodes        map[int]&MemFlatNode
+	close_calls       []&MemFlatNode
 	undos             []MemFlatUndo
 	allocations       []voidptr
 	lists             []MemFlatList
@@ -411,6 +414,7 @@ fn (mut t MemFlatTree) release() {
 		t.types.free()
 		t.direct_functions.free()
 		t.decl_nodes.free()
+		t.close_calls.free()
 		t.imports.free()
 		free(t.empty)
 		free(t)
@@ -661,6 +665,15 @@ fn count_local_slice_use(raw &MemFlatNode) {
 	}
 }
 
+fn note_possible_smartcast(raw &MemFlatNode) {
+	n := unwrap_par_expr(raw)
+	if n.kind == .ident {
+		if bound := n.bound_var() {
+			unsafe { (&MemFlatNode(bound)).may_be_smartcast = true }
+		}
+	}
+}
+
 fn mem_flat_embedded(n &flat.Node) bool {
 	flags := n.generic_params()
 	return flags.len > 0 && flags[0].index_u8(`e`) >= 0
@@ -792,7 +805,19 @@ fn (mut t MemFlatTree) node_with_ident_use(id flat.NodeId, ident_use bool) &MemF
 				t.bind(mut param)
 				start++
 			}
+			close_mark := t.close_calls.len
 			out.stmts = t.statements(ids[start..])
+			// A mut capture is stored by reference inside this closure.
+			for capture in out.inherited_vars {
+				if !capture.is_mut || isnil(capture.binding) { continue }
+				for i in close_mark .. t.close_calls.len {
+					mut call := t.close_calls[i]
+					receiver := unwrap_par_expr(call.left)
+					if receiver.kind == .ident && receiver.binding == capture.binding {
+						call.borrowed_close_recv = true
+					}
+				}
+			}
 		}
 		.lambda_expr {
 			out.kind = .lambda_expr
@@ -1014,6 +1039,9 @@ fn (mut t MemFlatTree) node_with_ident_use(id flat.NodeId, ident_use bool) &MemF
 				item.expr = t.node(ids[i])
 				out.args << item
 			}
+			if out.is_method && out.name == 'close' && out.args.len == 0 {
+				t.close_calls << out
+			}
 			if out.is_method && out.args.len == 0 && out.name in ['clear', 'free'] {
 				count_local_slice_use(out.left)
 				count_local_slice_use(array_backing_free_target(out, t.empty))
@@ -1077,6 +1105,7 @@ fn (mut t MemFlatTree) node_with_ident_use(id flat.NodeId, ident_use bool) &MemF
 			out.pos = t.anchor_after(t.ast.node(mem_flat_child(ids, 0)).pos, n.pos)
 			out.left = t.node(mem_flat_child(ids, 0))
 			out.right = t.node(mem_flat_child(ids, 1))
+			if n.kind == .is_expr { note_possible_smartcast(out.left) }
 			if out.op == .left_shift { count_local_slice_use(out.left) }
 		}
 		.prefix {
@@ -1122,6 +1151,7 @@ fn (mut t MemFlatTree) node_with_ident_use(id flat.NodeId, ident_use bool) &MemF
 		.match_stmt {
 			out.kind = .match_expr
 			out.cond = t.node(mem_flat_child(ids, 0))
+			note_possible_smartcast(out.cond)
 			out.branches = t.list(ids.len)
 			for i in 1 .. ids.len { out.branches << t.node(ids[i]) }
 		}

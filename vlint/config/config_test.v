@@ -132,6 +132,7 @@ fn test_rule_catalogue_version_ranges() {
 	}
 	assert close_rule.exact_version_pin && close_rule.gc_none_only
 	assert close_rule.template_severity == .warn
+	assert close_rule.prepare.vlib_shadowing
 	assert close_rule.contract == ''
 
 	upper := RuleMeta{ version_spec: '<=0.5.3' }.version_range()

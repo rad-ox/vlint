@@ -41,6 +41,7 @@ fn check_tasks_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 	}
 	if iface_close_sev != .off {
 		check_interface_close_methods(tree.ast, iface_close_sev, mut mc)
+		check_interface_close_calls(tree, iface_close_sev, mut mc)
 	}
 	if vlib_log_sev != .off {
 		check_vlib_log_imports(tree.ast, vlib_log_sev, mut mc)
@@ -216,6 +217,10 @@ fn check_vlib_log_imports(ast &flat.FlatAst, sev config.Severity, mut mc MemoryC
 	}
 }
 
+fn is_interface_close_method(node &flat.Node) bool {
+	return node.kind == .interface_field && node.op == .dot && node.value == 'close'
+}
+
 fn check_interface_close_methods(ast &flat.FlatAst, sev config.Severity, mut mc MemoryChecker) {
 	if isnil(ast) {
 		return
@@ -226,11 +231,99 @@ fn check_interface_close_methods(ast &flat.FlatAst, sev config.Severity, mut mc 
 		}
 		for id in ast.children_of(n) {
 			method := ast.node(id)
-			if method.kind == .interface_field && method.op == .dot && method.value == 'close' {
+			if is_interface_close_method(method) {
 				line0, col0 := flat_pos_line_col(ast, mc.src, method.pos)
 				mc.emit('mem-interface-close-leak', sev, line0, col0,
 					'interface close() on a by-value interface can leak 16 bytes via memdup under V 0.5.3 -gc none (V-08); rename to shutdown() or dispose()')
 			}
+		}
+	}
+}
+
+// Only known public C-backend vlib interfaces declaring close() in V 0.5.3.
+fn is_vlib_close_interface(mod string, name string) bool {
+	return match mod {
+		'db' { name == 'Driver' }
+		'db.redis' { name == 'Redis' }
+		'io.fs' { name == 'File' }
+		'net' { name == 'Connection' }
+		'net.http' { name == 'H3UdpTransport' }
+		'os.notify' { name == 'FdNotifier' }
+		'pool' { name == 'ConnectionPoolable' }
+		else { false }
+	}
+}
+
+fn close_receiver_type(raw &MemFlatNode) string {
+	receiver := unwrap_par_expr(raw)
+	if receiver.kind == .cast_expr && !receiver.has_arg {
+		return string(receiver.typ)
+	}
+	if receiver.kind == .ident {
+		binding := receiver.bound_var() or { return '' }
+		// A narrowing may dispatch to a concrete type; don't guess where it applies.
+		if binding.may_be_smartcast {
+			return ''
+		}
+		if binding.is_arg {
+			return if binding.is_mut { '' } else { string(binding.typ) }
+		}
+		if binding.typ != MemFlatType('') {
+			return string(binding.typ)
+		}
+		if !isnil(binding.expr) {
+			init := unwrap_par_expr(binding.expr)
+			if init.kind == .cast_expr && !init.has_arg {
+				return string(init.typ)
+			}
+		}
+	}
+	return ''
+}
+
+fn check_interface_close_calls(tree &MemFlatTree, sev config.Severity, mut mc MemoryChecker) {
+	if tree.close_calls.len == 0 || tree.ast.file_node_ids.len == 0 {
+		return
+	}
+	ast := tree.ast
+	root := ast.node(flat.NodeId(ast.file_node_ids.last()))
+	mut unqualified := map[string]bool{}
+	defer { unsafe { unqualified.free() } }
+	for id in ast.children_of(root) {
+		n := ast.node(id)
+		if n.kind == .interface_decl && n.generic_params().len == 0 {
+			for child in ast.children_of(n) {
+				if is_interface_close_method(ast.node(child)) {
+					unqualified[n.value_text()] = true
+					break
+				}
+			}
+		} else if n.kind == .import_decl && import_root_segment(n.value) !in mc.shadowed_vlib {
+			for child in ast.children_of(n) {
+				name := ast.node(child).value_text()
+				if is_vlib_close_interface(n.value, name) {
+					unqualified[name] = true
+				}
+			}
+		}
+	}
+	for call in tree.close_calls {
+		if call.borrowed_close_recv {
+			continue
+		}
+		typ := close_receiver_type(call.left)
+		dot := typ.index_u8(`.`)
+		is_close_interface := if dot >= 0 {
+			alias := unsafe { typ.substr_unsafe(0, dot) }
+			mod := tree.imports[alias] or { continue }
+			import_root_segment(mod) !in mc.shadowed_vlib
+				&& is_vlib_close_interface(mod, unsafe { typ.substr_unsafe(dot + 1, typ.len) })
+		} else {
+			typ in unqualified
+		}
+		if is_close_interface {
+			mc.emit('mem-interface-close-leak', sev, call.pos.line_nr, call.pos.col,
+				'calling close() on a by-value interface can leak a 16-byte wrapper via memdup under V 0.5.3 -gc none (V-08); use a borrowed receiver or close the concrete value')
 		}
 	}
 }

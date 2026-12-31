@@ -30,12 +30,13 @@ const memory_tasks_catalogue = [
 	},
 	RuleMeta{
 		...describe_rule('mem-interface-close-leak', memory_tasks_family, 'correctness', 'high',
-			true, '0.5.3', 'Flags local non-generic interface close() declarations: calling them on a by-value interface can leak a 16-byte wrapper via memdup under V 0.5.3 -gc none (V-08). Imported vlib interfaces require follow-up call-site tracking.',
-			'Rename the interface method and its implementations to shutdown() or dispose().')
+			true, '0.5.3', 'Flags local non-generic interface close() declarations and close() calls on visibly by-value receivers of a same-file interface or a known imported vlib interface. These calls can leak a 16-byte wrapper via memdup under V 0.5.3 -gc none (V-08).',
+			'Rename a local interface method and its implementations to shutdown() or dispose(); for a known vlib interface, close the concrete value or borrow the interface rather than dispatching on a by-value copy.')
 		contract:          ''
 		exact_version_pin: true
 		template_severity: .warn
 		origin:            .compiler_bug
+		prepare:           PrepareDeps{ vlib_shadowing: true }
 	},
 	RuleMeta{
 		...describe_rule('mem-io-break-hazard', memory_tasks_family, 'correctness', 'medium', false,
