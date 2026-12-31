@@ -41,19 +41,28 @@ mut:
 // Keys and dependency names are owned strings so the index never borrows parser storage.
 pub struct StructLayouts {
 mut:
-	structs          map[string]StructLayoutEntry
-	mut_methods      map[string]bool
-	teardown_methods map[string]bool
-	by_mod_name      map[string][]string
+	structs              map[string]StructLayoutEntry
+	mut_methods          map[string]bool
+	teardown_methods     map[string]bool
+	by_mod_name          map[string][]string
+	same_mod_narrow      map[string]bool
+	same_mod_non_narrow  map[string]bool
+	cross_mod_narrow     map[string]bool
+	cross_mod_non_narrow map[string]bool
+	method_narrow        map[string]bool
+	method_non_narrow    map[string]bool
+	same_mod_unsafe      map[string]bool
+	same_mod_safe        map[string]bool
+	cross_mod_unsafe     map[string]bool
+	cross_mod_safe       map[string]bool
+	method_unsafe        map[string]bool
+	method_safe          map[string]bool
 }
 
 // free releases owned dependency slices and index maps.
 pub fn (mut sl StructLayouts) free() {
 	unsafe {
 		for _, entry in sl.structs {
-			for dep in entry.value_deps {
-				dep.free()
-			}
 			entry.value_deps.free()
 			for mf in entry.map_fields {
 				mf.name.free()
@@ -74,10 +83,19 @@ pub fn (mut sl StructLayouts) free() {
 		sl.structs.free()
 		sl.mut_methods.free()
 		sl.teardown_methods.free()
+		sl.same_mod_narrow.free()
+		sl.same_mod_non_narrow.free()
+		sl.cross_mod_narrow.free()
+		sl.cross_mod_non_narrow.free()
+		sl.method_narrow.free()
+		sl.method_non_narrow.free()
+		sl.same_mod_unsafe.free()
+		sl.same_mod_safe.free()
+		sl.cross_mod_unsafe.free()
+		sl.cross_mod_safe.free()
+		sl.method_unsafe.free()
+		sl.method_safe.free()
 		for _, keys in sl.by_mod_name {
-			for k in keys {
-				k.free()
-			}
 			keys.free()
 		}
 		sl.by_mod_name.free()
@@ -460,12 +478,14 @@ pub fn (mut sl StructLayouts) collect(path string, a &flat.FlatAst) {
 		}
 	}
 	collect_file_imports(a, mut imports)
+	unsafe_attrs := unsafe_fn_attrs(a)
+	defer { unsafe { unsafe_attrs.free() } }
 	for raw_id in a.file_node_ids {
-		sl.collect_node(a, flat.NodeId(raw_id), dir, mod, imports)
+		sl.collect_node(a, flat.NodeId(raw_id), dir, mod, imports, unsafe_attrs)
 	}
 }
 
-fn (mut sl StructLayouts) collect_node(a &flat.FlatAst, id flat.NodeId, dir string, mod string, imports map[string]string) {
+fn (mut sl StructLayouts) collect_node(a &flat.FlatAst, id flat.NodeId, dir string, mod string, imports map[string]string, unsafe_attrs map[int]bool) {
 	if id < 0 {
 		return
 	}
@@ -473,28 +493,78 @@ fn (mut sl StructLayouts) collect_node(a &flat.FlatAst, id flat.NodeId, dir stri
 	match n.kind {
 		.file, .block {
 			for child in a.children_of(n) {
-				sl.collect_node(a, child, dir, mod, imports)
+				sl.collect_node(a, child, dir, mod, imports, unsafe_attrs)
 			}
 		}
 		.comptime_if {
 			for branch := 0; branch < n.children_count && branch < 2; branch++ {
-				sl.collect_node(a, a.child(n, branch), dir, mod, imports)
+				sl.collect_node(a, a.child(n, branch), dir, mod, imports, unsafe_attrs)
 			}
 		}
 		.fn_decl {
+			raw_fn := n.value_text()
+			is_foreign := raw_fn.starts_with('C:') || raw_fn.starts_with('JS:')
+				|| raw_fn.starts_with('JS.')
+			mut is_method_decl := false
 			if n.children_count > 0 {
 				recv := a.child_node(n, 0)
 				if recv.kind == .param && recv.op == .dot {
+					is_method_decl = true
 					base := strip_generic_type_base(recv.typ_text())
 					if base != '' {
 						key := struct_layout_key(dir, mod, base)
 						if recv.is_mut {
 							sl.mut_methods[key] = true
 						}
-						if is_teardown_method_name(scoped_short_name(n.value_text())) {
+						if is_teardown_method_name(scoped_short_name(raw_fn)) {
 							sl.teardown_methods[key] = true
 						}
 						unsafe { key.free() }
+					}
+				}
+			}
+			if !is_foreign {
+				fn_short := scoped_short_name(raw_fn)
+				if fn_short != '' {
+					is_narrow := is_narrow_scalar_result_type(n.typ_text())
+					is_unsafe := unsafe_attrs[int(id)]
+					is_any_method := is_method_decl || n.is_static_type_method()
+					if is_any_method {
+						if is_narrow {
+							sl.method_narrow[fn_short] = true
+						} else {
+							sl.method_non_narrow[fn_short] = true
+						}
+						if is_unsafe {
+							sl.method_unsafe[fn_short] = true
+						} else {
+							sl.method_safe[fn_short] = true
+						}
+					} else {
+						sk := struct_layout_key(dir, mod, fn_short)
+						if is_narrow {
+							sl.same_mod_narrow[sk] = true
+						} else {
+							sl.same_mod_non_narrow[sk] = true
+						}
+						if is_unsafe {
+							sl.same_mod_unsafe[sk] = true
+						} else {
+							sl.same_mod_safe[sk] = true
+						}
+						unsafe { sk.free() }
+						ck := struct_mod_name_key(mod, fn_short)
+						if is_narrow {
+							sl.cross_mod_narrow[ck] = true
+						} else {
+							sl.cross_mod_non_narrow[ck] = true
+						}
+						if is_unsafe {
+							sl.cross_mod_unsafe[ck] = true
+						} else {
+							sl.cross_mod_safe[ck] = true
+						}
+						unsafe { ck.free() }
 					}
 				}
 			}
@@ -557,6 +627,42 @@ pub fn (mut sl StructLayouts) merge(other StructLayouts) {
 	for key, _ in other.teardown_methods {
 		sl.teardown_methods[key] = true
 	}
+	for key, _ in other.same_mod_narrow {
+		sl.same_mod_narrow[key] = true
+	}
+	for key, _ in other.same_mod_non_narrow {
+		sl.same_mod_non_narrow[key] = true
+	}
+	for key, _ in other.cross_mod_narrow {
+		sl.cross_mod_narrow[key] = true
+	}
+	for key, _ in other.cross_mod_non_narrow {
+		sl.cross_mod_non_narrow[key] = true
+	}
+	for key, _ in other.method_narrow {
+		sl.method_narrow[key] = true
+	}
+	for key, _ in other.method_non_narrow {
+		sl.method_non_narrow[key] = true
+	}
+	for key, _ in other.same_mod_unsafe {
+		sl.same_mod_unsafe[key] = true
+	}
+	for key, _ in other.same_mod_safe {
+		sl.same_mod_safe[key] = true
+	}
+	for key, _ in other.cross_mod_unsafe {
+		sl.cross_mod_unsafe[key] = true
+	}
+	for key, _ in other.cross_mod_safe {
+		sl.cross_mod_safe[key] = true
+	}
+	for key, _ in other.method_unsafe {
+		sl.method_unsafe[key] = true
+	}
+	for key, _ in other.method_safe {
+		sl.method_safe[key] = true
+	}
 	for key, entry in other.structs {
 		sl.ensure_struct_entry(key, entry.has_direct_fixed_array)
 		if entry.has_direct_heap_field {
@@ -605,6 +711,92 @@ fn (sl &StructLayouts) has_mut_method(dir string, mod string, struct_name string
 	found := sl.mut_methods[key]
 	unsafe { key.free() }
 	return found
+}
+
+fn (sl &StructLayouts) has_any_narrow_result_fns() bool {
+	return !isnil(sl) && (sl.same_mod_narrow.len > 0 || sl.cross_mod_narrow.len > 0
+		|| sl.method_narrow.len > 0)
+}
+
+fn (sl &StructLayouts) has_any_unsafe_fns() bool {
+	return !isnil(sl) && (sl.same_mod_unsafe.len > 0 || sl.cross_mod_unsafe.len > 0
+		|| sl.method_unsafe.len > 0)
+}
+
+fn (sl &StructLayouts) is_unsafe_flat_call(a &flat.FlatAst, callee_id flat.NodeId, dir string, mod string, imports map[string]string) bool {
+	if isnil(sl) || callee_id < 0 {
+		return false
+	}
+	callee := a.node(callee_id)
+	short := short_fn_name(callee.value)
+	if short == '' {
+		return false
+	}
+	if callee.kind == .ident {
+		sk := struct_layout_key(dir, mod, short)
+		res := sl.same_mod_unsafe[sk] && !sl.same_mod_safe[sk]
+		unsafe { sk.free() }
+		return res
+	}
+	if callee.kind == .selector && callee.children_count == 1 {
+		recv := a.child_node(callee, 0)
+		if recv.kind == .ident && !a.formatter_local_sels[int(callee_id)] {
+			if recv.value == 'C' || recv.value == 'JS' {
+				return false
+			}
+			if imported := imports[recv.value] {
+				target_mod := last_slash_segment(imported)
+				ck := struct_mod_name_key(target_mod, short)
+				res := sl.cross_mod_unsafe[ck] && !sl.cross_mod_safe[ck]
+				unsafe { ck.free() }
+				return res
+			}
+		}
+		return sl.method_unsafe[short] && !sl.method_safe[short]
+	}
+	return false
+}
+
+fn last_slash_segment(s string) string {
+	slash := s.last_index_u8(`/`)
+	return if slash >= 0 { unsafe { s.substr_unsafe(slash + 1, s.len) } } else { s }
+}
+
+fn (sl &StructLayouts) is_narrow_result_call(dir string, mod string, imports map[string]string, call &MemFlatNode) bool {
+	if isnil(sl) || isnil(call) || call.kind != .call_expr || call.name == '' {
+		return false
+	}
+	if call.is_method {
+		recv := unwrap_par_expr(call.left)
+		if !isnil(recv) && recv.kind == .ident {
+			if imported := imports[recv.name] {
+				target_mod := last_slash_segment(imported)
+				ck := struct_mod_name_key(target_mod, call.name)
+				res := sl.cross_mod_narrow[ck] && !sl.cross_mod_non_narrow[ck]
+				unsafe { ck.free() }
+				return res
+			}
+		}
+		return sl.method_narrow[call.name] && !sl.method_non_narrow[call.name]
+	}
+	dot := call.name.last_index_u8(`.`)
+	if dot > 0 {
+		alias := unsafe { call.name.substr_unsafe(0, dot) }
+		short := unsafe { call.name.substr_unsafe(dot + 1, call.name.len) }
+		target_mod := if imported := imports[alias] {
+			last_slash_segment(imported)
+		} else {
+			alias
+		}
+		ck := struct_mod_name_key(target_mod, short)
+		res := sl.cross_mod_narrow[ck] && !sl.cross_mod_non_narrow[ck]
+		unsafe { ck.free() }
+		return res
+	}
+	sk := struct_layout_key(dir, mod, call.name)
+	res := sl.same_mod_narrow[sk] && !sl.same_mod_non_narrow[sk]
+	unsafe { sk.free() }
+	return res
 }
 
 fn (sl &StructLayouts) find_transitive_fixed_array_chain(dir string, mod string, owner_name string, start_target string) string {

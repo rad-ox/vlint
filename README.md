@@ -133,6 +133,7 @@ Key `Makefile` targets: `make fmt`, `make vet`, `make self-lint`, `make test-uni
 | `build-submodule-vlib-conflict` | `build` | `build_shadow` | `portability` | `high` | `vlint-rules-build-shadow` | `code_invariant` | - |
 | `build-sum-alias-hazard` | `build` | `build` | `correctness` | `high` | `vlint-rules-build` | `compiler_bug` | - |
 | `build-test-global-hazard` | `build` | `build` | `correctness` | `medium` | `vlint-rules-build` | `code_invariant` | - |
+| `build-unsafe-call-hazard` | `build` | `build` | `safety` | `high` | `vlint-rules-build` | `code_invariant` | - |
 | `build-vet-stdout-unchecked` | `build` | `build` | `correctness` | `high` | `vlint-rules-build` | `code_invariant` | - |
 | `ffi-aligned-alloc-hazard` | `ffi` | `ffi` | `portability` | `high` | `vlint-rules-ffi` | `code_invariant` | - |
 | `ffi-banned-io-hazard` | `ffi` | `ffi` | `safety` | `medium` | `vlint-rules-ffi` | `code_invariant` | - |
@@ -161,6 +162,7 @@ Key `Makefile` targets: `make fmt`, `make vet`, `make self-lint`, `make test-uni
 | `mem-builder-str-leak` | `memory` | `memory_alloc` | `correctness` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-bytestr-buf-leak` | `memory` | `memory_alloc` | `correctness` | `high` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-chained-array-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
+| `mem-concurrent-slice-hazard` | `memory` | `memory_tasks` | `safety` | `high` | `vlint-rules-memory-tasks` | `vlib_bug` | - |
 | `mem-conditional-map-destroy-leak` | `memory` | `memory_collections` | `correctness` | `high` | `vlint-rules-memory-collections` | `code_invariant` | - |
 | `mem-const-cap-grow-leak` | `memory` | `memory_core` | `correctness` | `medium` | `vlint-rules-memory-core` | `code_invariant` | - |
 | `mem-copy-zero-len-bug` | `memory` | `memory_alloc` | `correctness` | `high` | `vlint-rules-memory-alloc` | `code_invariant` | - |
@@ -171,6 +173,7 @@ Key `Makefile` targets: `make fmt`, `make vet`, `make self-lint`, `make test-uni
 | `mem-fixed-array-slice-leak` | `memory` | `memory_kernels` | `correctness` | `high` | `vlint-rules-memory-kernels` | `compiler_bug` | https://github.com/vlang/v/issues/35421 |
 | `mem-for-sorted-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-generic-fixed-array-leak` | `memory` | `memory_collections` | `correctness` | `high` | `vlint-rules-memory-collections` | `compiler_bug` | https://github.com/vlang/v/issues/33697 |
+| `mem-hidden-memdup-leak` | `memory` | `memory_tasks` | `correctness` | `high` | `vlint-rules-memory-tasks` | `compiler_bug` | https://github.com/vlang/v/issues/35499 |
 | `mem-interface-box-leak` | `memory` | `memory_tasks` | `correctness` | `high` | `vlint-rules-memory-tasks` | `compiler_bug` | https://github.com/vlang/v/issues/33855 |
 | `mem-interp-sink-leak` | `memory` | `memory_alloc` | `correctness` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |
 | `mem-into-direct-alloc` | `memory` | `memory_alloc` | `performance` | `medium` | `vlint-rules-memory-alloc` | `code_invariant` | - |

@@ -272,6 +272,78 @@ then.ok = false
 then.rule_ids = { contains = ["mem-struct-ptr-eq-hazard"] }
 then.diagnostic_count = 1
 
+[cases.mem-hidden-memdup-leak-flags-patterns-on-v053-gc-none]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-hidden-memdup-leak_bad.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["mem-hidden-memdup-leak"] }
+then.diagnostic_count = 3
+
+[cases.mem-hidden-memdup-leak-allows-safe-alternatives]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-hidden-memdup-leak_good.v"
+when.gc_none = true
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-hidden-memdup-leak-excludes-default-gc]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-hidden-memdup-leak_bad.v"
+when.gc_none = false
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-hidden-memdup-leak-excludes-v054]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-hidden-memdup-leak_bad.v"
+when.gc_none = true
+when.v_version = "0.5.4"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-concurrent-slice-hazard-flags-unpremarked-spawns-on-v053]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-concurrent-slice-hazard_bad.v"
+when.gc_none = false
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["mem-concurrent-slice-hazard"] }
+then.diagnostic_count = 2
+
+[cases.mem-concurrent-slice-hazard-allows-premarked-and-single-spawn]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-concurrent-slice-hazard_good.v"
+when.gc_none = false
+when.v_version = "0.5.3"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
+[cases.mem-concurrent-slice-hazard-excludes-v054]
+at = ["unit"]
+when.operation = "rule-memory"
+when.source = "mem-concurrent-slice-hazard_bad.v"
+when.gc_none = false
+when.v_version = "0.5.4"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
 [approval]
 behavior_ref = "dr2b:a50ad233912c"
 assurance_ref = "dr2a:b99eb9ef7b8f"

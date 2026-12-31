@@ -213,6 +213,23 @@ then.exit_code = 0
 then.ok = true
 then.diagnostic_count = 0
 
+[cases.build-unsafe-call-hazard-flags-cross-module-calls]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "build-unsafe-call-hazard_bad"
+then.exit_code = 0
+then.ok = true
+then.rule_ids = { contains = ["build-unsafe-call-hazard"] }
+then.diagnostic_count = 2
+
+[cases.build-unsafe-call-hazard-allows-unsafe-block-and-unsafe-fn]
+at = ["unit"]
+when.operation = "rule-build"
+when.source = "build-unsafe-call-hazard_good"
+then.exit_code = 0
+then.ok = true
+then.diagnostic_count = 0
+
 [decisions.build-prod-assert-activation]
 kind = "choice"
 ask = "How should build-prod-assert-hazard determine whether a repository builds with -prod?"

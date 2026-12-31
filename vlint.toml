@@ -44,6 +44,7 @@ build-prod-lto-perf = "warn"
 build-submodule-vlib-conflict = "error"
 build-sum-alias-hazard = "error"
 build-test-global-hazard = "warn"
+build-unsafe-call-hazard = "warn"
 build-vet-stdout-unchecked = "error"
 
 [rules.ffi]
@@ -77,6 +78,7 @@ mem-builder-buf-leak = "error"
 mem-builder-str-leak = "warn"
 mem-bytestr-buf-leak = "error"
 mem-chained-array-alloc = "warn"
+mem-concurrent-slice-hazard = "warn"
 mem-conditional-map-destroy-leak = "error"
 # Project opt-in rule for non-arena -gc none codebases; vlint's engine and rules run inside per-shard scratch arenas.
 mem-const-cap-grow-leak = "off"
@@ -88,6 +90,7 @@ mem-error-return-leak = "error"
 mem-fixed-array-slice-leak = "error"
 mem-for-sorted-alloc = "warn"
 mem-generic-fixed-array-leak = "error"
+mem-hidden-memdup-leak = "warn"
 mem-interface-box-leak = "error"
 # Project opt-in rule; enable to flag temporary string interpolations passed directly to builtin print under -gc none.
 mem-interp-sink-leak = "off"

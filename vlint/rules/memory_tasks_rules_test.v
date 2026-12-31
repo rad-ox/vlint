@@ -224,6 +224,18 @@ fn int_res() !int {
 }
 '
 		}
+		'mem-hidden-memdup-leak_bad.v' {
+			'module demo\nstruct Probe { mut: count i64 }\nfn get_probe() &Probe {\n\tunsafe {\n\t\tmut static p := Probe{}\n\t\treturn &p\n\t}\n}\nstruct Mapped { mut: size i64 }\nstruct Runtime { mut: file Mapped\n\ttag i64 }\nfn inspect(m &Mapped) i64 { return m.size }\nfn open_rt() Runtime {\n\tmut file := Mapped{ size: 16 }\n\ttag := inspect(&file)\n\treturn Runtime{ file: file, tag: tag }\n}\nstruct Entry { val i64 }\nstruct Container { entries []Entry }\nfn scan(c Container) i64 {\n\tmut acc := i64(0)\n\tfor x in c.entries {\n\t\tp := &x\n\t\tacc += p.val\n\t}\n\treturn acc\n}\n'
+		}
+		'mem-hidden-memdup-leak_good.v' {
+			'module demo\nstruct Probe { mut: count i64 }\nfn inc_probe() i64 {\n\tunsafe {\n\t\tmut static p := Probe{}\n\t\tp.count++\n\t\treturn p.count\n\t}\n}\nstruct Mapped { mut: size i64 }\nstruct Runtime { mut: file Mapped\n\ttag i64 }\nfn inspect_mut(mut m Mapped) i64 { return m.size }\nfn open_rt() Runtime {\n\tmut file := Mapped{ size: 16 }\n\ttag := inspect_mut(mut file)\n\treturn Runtime{ file: file, tag: tag }\n}\nstruct Entry { val i64 }\nstruct Container { entries []Entry }\nfn scan_ok(c Container) i64 {\n\tmut acc := i64(0)\n\tfor x in c.entries {\n\t\tacc += x.val\n\t}\n\tfor i in 0 .. c.entries.len {\n\t\tp := &c.entries[i]\n\t\tacc += p.val\n\t}\n\treturn acc\n}\n'
+		}
+		'mem-concurrent-slice-hazard_bad.v' {
+			'module demo\nfn worker(buf []u8, a int, b int) int {\n\tview := buf[a..b]\n\treturn view.len\n}\nfn dispatch_two() {\n\tbuf := []u8{ len: 64 }\n\tt1 := spawn worker(buf, 0, 32)\n\tt2 := spawn worker(buf, 32, 64)\n\t_ = t1.wait()\n\t_ = t2.wait()\n}\nfn dispatch_loop() {\n\tdata := []u8{ len: 64 }\n\tfor i in 0 .. 2 {\n\t\t_ = spawn worker(data, i * 32, (i + 1) * 32)\n\t}\n}\n'
+		}
+		'mem-concurrent-slice-hazard_good.v' {
+			'module demo\nfn worker(buf []u8, a int, b int) int {\n\tview := buf[a..b]\n\treturn view.len\n}\nfn dispatch_premarked() {\n\tbuf := []u8{ len: 64 }\n\t_ = unsafe { buf[0..0] }\n\tt1 := spawn worker(buf, 0, 32)\n\tt2 := spawn worker(buf, 32, 64)\n\t_ = t1.wait()\n\t_ = t2.wait()\n}\nfn dispatch_single() {\n\tdata := []u8{ len: 64 }\n\tt := spawn worker(data, 0, 32)\n\t_ = t.wait()\n}\n'
+		}
 		'mem-spawn-stack-addr-leak_bad.v' {
 			'module demo
 struct Box {
@@ -388,7 +400,9 @@ fn run_memory_tasks_case(case_id string, test_name string, check_contains bool) 
 				'mem-interface-box-leak':    config.Severity.error
 				'mem-io-break-hazard':       config.Severity.warn
 				'mem-result-ierror-hazard':  config.Severity.error
-				'mem-spawn-stack-addr-leak': config.Severity.error
+				'mem-concurrent-slice-hazard': config.Severity.warn
+				'mem-hidden-memdup-leak':      config.Severity.warn
+				'mem-spawn-stack-addr-leak':   config.Severity.error
 				'mem-uninit-voidptr-hazard': config.Severity.warn
 				'mem-vlib-log-leak':         config.Severity.error
 				'mem-vlib-os-list-leak':     config.Severity.error
@@ -565,6 +579,41 @@ fn same(a Node, b Node) bool {
 	return true
 }
 '
+
+fn test_hidden_memdup_leak_flags_static_amp_and_for_in_on_v053_gc_none() {
+	run_memory_tasks_case('mem-hidden-memdup-leak-flags-patterns-on-v053-gc-none',
+		'test_hidden_memdup_leak_flags_static_amp_and_for_in_on_v053_gc_none', true)
+}
+
+fn test_hidden_memdup_leak_allows_mut_param_and_indexed_loop() {
+	run_memory_tasks_case('mem-hidden-memdup-leak-allows-safe-alternatives',
+		'test_hidden_memdup_leak_allows_mut_param_and_indexed_loop', false)
+}
+
+fn test_hidden_memdup_leak_excludes_default_gc() {
+	run_memory_tasks_case('mem-hidden-memdup-leak-excludes-default-gc',
+		'test_hidden_memdup_leak_excludes_default_gc', false)
+}
+
+fn test_hidden_memdup_leak_excludes_v054() {
+	run_memory_tasks_case('mem-hidden-memdup-leak-excludes-v054',
+		'test_hidden_memdup_leak_excludes_v054', false)
+}
+
+fn test_concurrent_slice_hazard_flags_unpremarked_shared_spawn_slices() {
+	run_memory_tasks_case('mem-concurrent-slice-hazard-flags-unpremarked-spawns-on-v053',
+		'test_concurrent_slice_hazard_flags_unpremarked_shared_spawn_slices', true)
+}
+
+fn test_concurrent_slice_hazard_allows_premarked_and_single_spawn() {
+	run_memory_tasks_case('mem-concurrent-slice-hazard-allows-premarked-and-single-spawn',
+		'test_concurrent_slice_hazard_allows_premarked_and_single_spawn', false)
+}
+
+fn test_concurrent_slice_hazard_excludes_v054() {
+	run_memory_tasks_case('mem-concurrent-slice-hazard-excludes-v054',
+		'test_concurrent_slice_hazard_excludes_v054', false)
+}
 
 fn test_struct_ptr_eq_prefix_expr_amp_and_not() {
 	src := struct_ptr_eq_negated_src

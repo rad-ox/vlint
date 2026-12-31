@@ -54,6 +54,9 @@ pub fn check_parsed_file(root string, path string, src string, ast &flat.FlatAst
 	if pol.effective_severity('build-test-global-hazard', path) != .off {
 		append_owned_findings(mut out, check_test_global_mutations(path, src, ast, pol))
 	}
+	if pol.effective_severity('build-unsafe-call-hazard', path) != .off {
+		append_owned_findings(mut out, check_unsafe_calls(path, src, ast, pol, ctx.layouts))
+	}
 	return out
 }
 

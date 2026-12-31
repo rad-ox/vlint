@@ -27,12 +27,15 @@ fn check_tasks_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 	io_break_sev := mc.severity('mem-io-break-hazard')
 	result_ierror_sev := mc.severity('mem-result-ierror-hazard')
 	spawn_addr_sev := mc.gc_none_severity('mem-spawn-stack-addr-leak')
+	hidden_memdup_sev := mc.gc_none_severity('mem-hidden-memdup-leak')
+	concurrent_slice_sev := mc.severity('mem-concurrent-slice-hazard')
 	uninit_voidptr_sev := mc.severity('mem-uninit-voidptr-hazard')
 	vlib_log_sev := mc.gc_none_severity('mem-vlib-log-leak')
 	os_list_sev := mc.gc_none_severity('mem-vlib-os-list-leak')
 	if ptr_eq_sev == .off && iface_box_sev == .off && io_break_sev == .off
-		&& result_ierror_sev == .off && spawn_addr_sev == .off
-		&& uninit_voidptr_sev == .off && vlib_log_sev == .off && os_list_sev == .off {
+		&& result_ierror_sev == .off && spawn_addr_sev == .off && hidden_memdup_sev == .off
+		&& concurrent_slice_sev == .off && uninit_voidptr_sev == .off && vlib_log_sev == .off
+		&& os_list_sev == .off {
 		return
 	}
 	if vlib_log_sev != .off {
@@ -55,6 +58,16 @@ fn check_tasks_memory_rules(tree &MemFlatTree, mut mc MemoryChecker) {
 				check_spawn_stack_addr_fn(stmt.stmts, spawn_addr_sev, mut mc)
 			}
 		}
+	}
+	if hidden_memdup_sev != .off {
+		for stmt in tree.root.stmts {
+			if stmt.kind == .fn_decl && !stmt.no_body {
+				check_hidden_memdup_fn(stmt, hidden_memdup_sev, mut mc)
+			}
+		}
+	}
+	if concurrent_slice_sev != .off {
+		check_concurrent_slice_hazards(tree, concurrent_slice_sev, mut mc)
 	}
 	if uninit_voidptr_sev != .off {
 		mut uninit_structs := []string{}
@@ -1445,5 +1458,760 @@ fn check_uninit_voidptr_array_node(raw &MemFlatNode, uninit_structs []string, se
 			check_uninit_voidptr_array_node(raw.expr, uninit_structs, sev, mut mc)
 		}
 		else {}
+	}
+}
+
+// ============================================================================
+// mem-hidden-memdup-leak (V 0.5.3 -gc none)
+// ============================================================================
+
+struct HiddenMemdupEdge {
+	src uint
+	dst uint
+}
+
+struct HiddenMemdupState {
+mut:
+	static_locals   map[uint]bool
+	amp_call_pos    map[uint]MemFlatPos
+	returned_locals map[uint]bool
+	copy_edges      []HiddenMemdupEdge
+}
+
+fn (mut st HiddenMemdupState) free() {
+	unsafe {
+		st.static_locals.free()
+		st.amp_call_pos.free()
+		st.returned_locals.free()
+		st.copy_edges.free()
+	}
+}
+
+fn is_c_non_escaping_mem_helper(name string) bool {
+	return name in ['C.memcpy', 'C.memmove', 'C.memset', 'C.memcmp', 'voidptr', 'byteptr',
+		'charptr']!
+}
+
+fn hidden_memdup_unwrap_root_ident(raw &MemFlatNode) &MemFlatNode {
+	mut cur := unwrap_par_expr(raw)
+	for !isnil(cur) {
+		if cur.kind == .selector_expr {
+			cur = unwrap_par_expr(cur.expr)
+			continue
+		}
+		if cur.kind in [.cast_expr, .unsafe_expr, .as_cast] {
+			cur = unwrap_par_expr(cur.expr)
+			continue
+		}
+		break
+	}
+	return cur
+}
+
+fn hidden_memdup_collect_value_idents(raw &MemFlatNode, mut out map[uint]bool) {
+	if isnil(raw) {
+		return
+	}
+	u := unwrap_par_expr(raw)
+	match u.kind {
+		.ident {
+			if b := u.bound_var() {
+				out[uint(b)] = true
+			}
+		}
+		.struct_init {
+			hidden_memdup_collect_value_idents(u.update_expr, mut out)
+			for f in u.init_fields {
+				hidden_memdup_collect_value_idents(f.expr, mut out)
+			}
+		}
+		.cast_expr, .unsafe_expr, .as_cast {
+			hidden_memdup_collect_value_idents(u.expr, mut out)
+		}
+		else {}
+	}
+}
+
+fn hidden_memdup_record_copy_edges(dst uint, rhs &MemFlatNode, mut st HiddenMemdupState) {
+	if dst == 0 || isnil(rhs) {
+		return
+	}
+	u := unwrap_par_expr(rhs)
+	match u.kind {
+		.ident {
+			if b := u.bound_var() {
+				src := uint(b)
+				if src != 0 && src != dst {
+					st.copy_edges << HiddenMemdupEdge{src, dst}
+				}
+			}
+		}
+		.struct_init {
+			hidden_memdup_record_copy_edges(dst, u.update_expr, mut st)
+			for f in u.init_fields {
+				hidden_memdup_record_copy_edges(dst, f.expr, mut st)
+			}
+		}
+		.cast_expr, .unsafe_expr, .as_cast {
+			hidden_memdup_record_copy_edges(dst, u.expr, mut st)
+		}
+		else {}
+	}
+}
+
+fn hidden_memdup_unwrap_return_amp(raw &MemFlatNode) &MemFlatNode {
+	mut cur := unwrap_par_expr(raw)
+	for !isnil(cur) && cur.kind in [.cast_expr, .unsafe_expr, .as_cast] {
+		cur = unwrap_par_expr(cur.expr)
+	}
+	if !isnil(cur) && cur.kind == .prefix_expr && cur.op == .amp {
+		return unwrap_par_expr(cur.right)
+	}
+	return &MemFlatNode(unsafe { nil })
+}
+
+fn hidden_memdup_find_amp_on_binding(stmts []&MemFlatNode, target &MemFlatNode, target_name string) ?MemFlatPos {
+	for s in stmts {
+		if pos := hidden_memdup_find_amp_in_node(s, target, target_name) {
+			return pos
+		}
+	}
+	return none
+}
+
+fn hidden_memdup_find_amp_in_node(raw &MemFlatNode, target &MemFlatNode, target_name string) ?MemFlatPos {
+	if isnil(raw) {
+		return none
+	}
+	match raw.kind {
+		.prefix_expr {
+			if raw.op == .amp {
+				inner := unwrap_par_expr(raw.right)
+				if !isnil(inner) && inner.kind == .ident {
+					if b := inner.bound_var() {
+						if !isnil(target) && voidptr(b) == voidptr(target) {
+							return raw.pos
+						}
+					} else if inner.name == target_name {
+						return raw.pos
+					}
+				}
+			}
+			return hidden_memdup_find_amp_in_node(raw.right, target, target_name)
+		}
+		.call_expr {
+			if pos := hidden_memdup_find_amp_in_node(raw.left, target, target_name) {
+				return pos
+			}
+			for a in raw.args {
+				aexpr := if !isnil(a) && !isnil(a.expr) { a.expr } else { a }
+				if pos := hidden_memdup_find_amp_in_node(aexpr, target, target_name) {
+					return pos
+				}
+			}
+			return hidden_memdup_find_amp_on_binding(raw.or_block.stmts, target, target_name)
+		}
+		.assign_stmt {
+			for r in raw.rights {
+				if pos := hidden_memdup_find_amp_in_node(r, target, target_name) {
+					return pos
+				}
+			}
+		}
+		.expr_stmt, .return_stmt, .assert_stmt, .par_expr, .cast_expr, .as_cast, .dump_expr,
+		.likely, .selector_expr, .postfix_expr {
+			if pos := hidden_memdup_find_amp_in_node(raw.expr, target, target_name) {
+				return pos
+			}
+			for e in raw.exprs {
+				if pos := hidden_memdup_find_amp_in_node(e, target, target_name) {
+					return pos
+				}
+			}
+		}
+		.infix_expr {
+			if pos := hidden_memdup_find_amp_in_node(raw.left, target, target_name) {
+				return pos
+			}
+			return hidden_memdup_find_amp_in_node(raw.right, target, target_name)
+		}
+		.if_expr {
+			for b in raw.branches {
+				if pos := hidden_memdup_find_amp_in_node(b.cond, target, target_name) {
+					return pos
+				}
+				if pos := hidden_memdup_find_amp_on_binding(b.stmts, target, target_name) {
+					return pos
+				}
+			}
+		}
+		.match_expr {
+			if pos := hidden_memdup_find_amp_in_node(raw.cond, target, target_name) {
+				return pos
+			}
+			for b in raw.branches {
+				if pos := hidden_memdup_find_amp_on_binding(b.stmts, target, target_name) {
+					return pos
+				}
+			}
+		}
+		.for_stmt, .for_in_stmt, .for_c_stmt, .block, .defer_stmt, .unsafe_expr, .lock_expr,
+		.or_expr {
+			if pos := hidden_memdup_find_amp_in_node(raw.expr, target, target_name) {
+				return pos
+			}
+			return hidden_memdup_find_amp_on_binding(raw.stmts, target, target_name)
+		}
+		.struct_init {
+			for f in raw.init_fields {
+				if pos := hidden_memdup_find_amp_in_node(f.expr, target, target_name) {
+					return pos
+				}
+			}
+		}
+		else {}
+	}
+	return none
+}
+
+fn check_hidden_memdup_fn(fn_node &MemFlatNode, sev config.Severity, mut mc MemoryChecker) {
+	mut st := HiddenMemdupState{
+		copy_edges: []HiddenMemdupEdge{cap: 8}
+	}
+	unsafe { st.copy_edges.flags.set(.noslices) }
+	defer { st.free() }
+	scan_hidden_memdup_stmts(fn_node.stmts, mut st, sev, mut mc)
+	if st.amp_call_pos.len == 0 || st.returned_locals.len == 0 {
+		return
+	}
+	for _ in 0 .. 4 {
+		mut changed := false
+		for edge in st.copy_edges {
+			if st.returned_locals[edge.dst] && !st.returned_locals[edge.src] {
+				st.returned_locals[edge.src] = true
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	for bid, pos in st.amp_call_pos {
+		if st.returned_locals[bid] {
+			mc.emit('mem-hidden-memdup-leak', sev, pos.line_nr, pos.col,
+				'passing &local to a call while local is also returned or stored into a returned struct triggers unfreed memdup promotion under V 0.5.3 -gc none; pass a mut parameter instead')
+		}
+	}
+}
+
+fn scan_hidden_memdup_stmts(stmts []&MemFlatNode, mut st HiddenMemdupState, sev config.Severity, mut mc MemoryChecker) {
+	for s in stmts {
+		scan_hidden_memdup_node(s, mut st, sev, mut mc)
+	}
+}
+
+fn scan_hidden_memdup_node(raw &MemFlatNode, mut st HiddenMemdupState, sev config.Severity, mut mc MemoryChecker) {
+	if isnil(raw) {
+		return
+	}
+	match raw.kind {
+		.spawn_expr, .go_expr {
+			// Covered by mem-spawn-stack-addr-leak; avoid duplicate findings.
+			return
+		}
+		.assign_stmt {
+			if raw.op == .decl_assign && raw.is_static {
+				for l in raw.lefts {
+					u := unwrap_par_expr(l)
+					if !isnil(u) && u.kind == .ident {
+						st.static_locals[uint(u)] = true
+					}
+				}
+			}
+			for i, l in raw.lefts {
+				if i >= raw.rights.len {
+					continue
+				}
+				rhs := raw.rights[i]
+				if raw.op == .decl_assign {
+					u := unwrap_par_expr(l)
+					if !isnil(u) && u.kind == .ident {
+						hidden_memdup_record_copy_edges(uint(u), rhs, mut st)
+					}
+				} else if raw.op == .assign {
+					root := hidden_memdup_unwrap_root_ident(l)
+					if !isnil(root) && root.kind == .ident {
+						if b := root.bound_var() {
+							hidden_memdup_record_copy_edges(uint(b), rhs, mut st)
+						}
+					}
+				}
+			}
+			for r in raw.rights {
+				scan_hidden_memdup_node(r, mut st, sev, mut mc)
+			}
+		}
+		.return_stmt {
+			for e in raw.exprs {
+				// Pattern A: return &static_var
+				amp_target := hidden_memdup_unwrap_return_amp(e)
+				if !isnil(amp_target) && amp_target.kind == .ident {
+					if b := amp_target.bound_var() {
+						if st.static_locals[uint(b)] {
+							mc.emit('mem-hidden-memdup-leak', sev, e.pos.line_nr, e.pos.col,
+								'returning &static_var emits memdup and breaks static identity under V 0.5.3 -gc none; keep static access inside the function or return by value')
+						}
+					}
+				}
+				hidden_memdup_collect_value_idents(e, mut st.returned_locals)
+				scan_hidden_memdup_node(e, mut st, sev, mut mc)
+			}
+		}
+		.call_expr {
+			if !is_c_non_escaping_mem_helper(raw.name) {
+				for a in raw.args {
+					if isnil(a) {
+						continue
+					}
+					aexpr := if !isnil(a.expr) { a.expr } else { a }
+					u := unwrap_par_expr(aexpr)
+					if !isnil(u) && u.kind == .prefix_expr && u.op == .amp {
+						inner := unwrap_par_expr(u.right)
+						if !isnil(inner) && inner.kind == .ident {
+							if b := inner.bound_var() {
+								bid := uint(b)
+								if tasks_is_stack_local_binding(b) && !st.static_locals[bid]
+									&& bid !in st.amp_call_pos {
+									st.amp_call_pos[bid] = u.pos
+								}
+							}
+						}
+					}
+				}
+			}
+			scan_hidden_memdup_node(raw.left, mut st, sev, mut mc)
+			for a in raw.args {
+				aexpr := if !isnil(a) && !isnil(a.expr) { a.expr } else { a }
+				scan_hidden_memdup_node(aexpr, mut st, sev, mut mc)
+			}
+			scan_hidden_memdup_stmts(raw.or_block.stmts, mut st, sev, mut mc)
+		}
+		.for_in_stmt {
+			// Pattern C: `for x in s.arr { ... &x ... }`
+			if !raw.is_range && raw.val_var != '' && raw.val_var != '_' {
+				container := unwrap_par_expr(raw.cond)
+				if !isnil(container) && container.kind == .selector_expr {
+					if pos := hidden_memdup_find_amp_on_binding(raw.stmts, raw.left, raw.val_var) {
+						mc.emit('mem-hidden-memdup-leak', sev, pos.line_nr, pos.col,
+							'taking &elem inside `for x in s.field` triggers unfreed memdup promotion under V 0.5.3 -gc none; iterate by index (`for i in 0 .. s.field.len`) and take `&s.field[i]`')
+					}
+				}
+			}
+			scan_hidden_memdup_node(raw.cond, mut st, sev, mut mc)
+			scan_hidden_memdup_stmts(raw.stmts, mut st, sev, mut mc)
+		}
+		.expr_stmt, .assert_stmt, .par_expr, .prefix_expr, .postfix_expr, .cast_expr, .as_cast,
+		.dump_expr, .likely, .selector_expr {
+			scan_hidden_memdup_node(raw.expr, mut st, sev, mut mc)
+			scan_hidden_memdup_node(raw.right, mut st, sev, mut mc)
+			scan_hidden_memdup_stmts(raw.exprs, mut st, sev, mut mc)
+		}
+		.infix_expr {
+			scan_hidden_memdup_node(raw.left, mut st, sev, mut mc)
+			scan_hidden_memdup_node(raw.right, mut st, sev, mut mc)
+		}
+		.if_expr {
+			for b in raw.branches {
+				scan_hidden_memdup_node(b.cond, mut st, sev, mut mc)
+				scan_hidden_memdup_stmts(b.stmts, mut st, sev, mut mc)
+			}
+		}
+		.if_guard_expr {
+			scan_hidden_memdup_node(raw.expr, mut st, sev, mut mc)
+			scan_hidden_memdup_stmts(raw.rights, mut st, sev, mut mc)
+		}
+		.match_expr {
+			scan_hidden_memdup_node(raw.cond, mut st, sev, mut mc)
+			for b in raw.branches {
+				scan_hidden_memdup_stmts(b.stmts, mut st, sev, mut mc)
+			}
+		}
+		.for_stmt, .for_c_stmt, .block, .defer_stmt, .unsafe_expr, .lock_expr, .or_expr {
+			scan_hidden_memdup_node(raw.init, mut st, sev, mut mc)
+			scan_hidden_memdup_node(raw.cond, mut st, sev, mut mc)
+			scan_hidden_memdup_node(raw.inc, mut st, sev, mut mc)
+			scan_hidden_memdup_node(raw.expr, mut st, sev, mut mc)
+			scan_hidden_memdup_stmts(raw.stmts, mut st, sev, mut mc)
+		}
+		.struct_init {
+			scan_hidden_memdup_node(raw.update_expr, mut st, sev, mut mc)
+			for f in raw.init_fields {
+				scan_hidden_memdup_node(f.expr, mut st, sev, mut mc)
+			}
+		}
+		else {}
+	}
+}
+
+// ============================================================================
+// mem-concurrent-slice-hazard (V 0.5.3 header.has_slices TSan data race)
+// ============================================================================
+
+struct ConcurrentSliceSite {
+	bid     uint
+	pos     MemFlatPos
+	in_loop bool
+}
+
+fn tasks_collect_sliced_param_mask(raw &MemFlatNode, param_ids map[uint]int, mut mask &u64) {
+	if isnil(raw) {
+		return
+	}
+	match raw.kind {
+		.index_expr {
+			if !isnil(raw.index) && raw.index.kind == .range_expr {
+				root := hidden_memdup_unwrap_root_ident(raw.left)
+				if !isnil(root) && root.kind == .ident {
+					if b := root.bound_var() {
+						if idx := param_ids[uint(b)] {
+							if idx >= 0 && idx < 64 {
+								unsafe {
+									*mask |= u64(1) << u64(idx)
+								}
+							}
+						}
+					}
+				}
+			}
+			tasks_collect_sliced_param_mask(raw.left, param_ids, mut mask)
+			tasks_collect_sliced_param_mask(raw.index, param_ids, mut mask)
+		}
+		.call_expr {
+			tasks_collect_sliced_param_mask(raw.left, param_ids, mut mask)
+			for a in raw.args {
+				aexpr := if !isnil(a) && !isnil(a.expr) { a.expr } else { a }
+				tasks_collect_sliced_param_mask(aexpr, param_ids, mut mask)
+			}
+			for s in raw.or_block.stmts {
+				tasks_collect_sliced_param_mask(s, param_ids, mut mask)
+			}
+		}
+		.assign_stmt {
+			for r in raw.rights {
+				tasks_collect_sliced_param_mask(r, param_ids, mut mask)
+			}
+		}
+		.expr_stmt, .return_stmt, .assert_stmt, .par_expr, .prefix_expr, .postfix_expr, .cast_expr,
+		.as_cast, .dump_expr, .likely, .selector_expr {
+			tasks_collect_sliced_param_mask(raw.expr, param_ids, mut mask)
+			tasks_collect_sliced_param_mask(raw.right, param_ids, mut mask)
+			for e in raw.exprs {
+				tasks_collect_sliced_param_mask(e, param_ids, mut mask)
+			}
+		}
+		.infix_expr {
+			tasks_collect_sliced_param_mask(raw.left, param_ids, mut mask)
+			tasks_collect_sliced_param_mask(raw.right, param_ids, mut mask)
+		}
+		.if_expr {
+			for b in raw.branches {
+				tasks_collect_sliced_param_mask(b.cond, param_ids, mut mask)
+				for s in b.stmts {
+					tasks_collect_sliced_param_mask(s, param_ids, mut mask)
+				}
+			}
+		}
+		.match_expr {
+			tasks_collect_sliced_param_mask(raw.cond, param_ids, mut mask)
+			for b in raw.branches {
+				for s in b.stmts {
+					tasks_collect_sliced_param_mask(s, param_ids, mut mask)
+				}
+			}
+		}
+		.for_stmt, .for_in_stmt, .for_c_stmt, .block, .defer_stmt, .unsafe_expr, .lock_expr,
+		.or_expr {
+			tasks_collect_sliced_param_mask(raw.cond, param_ids, mut mask)
+			tasks_collect_sliced_param_mask(raw.expr, param_ids, mut mask)
+			for s in raw.stmts {
+				tasks_collect_sliced_param_mask(s, param_ids, mut mask)
+			}
+		}
+		else {}
+	}
+}
+
+fn tasks_collect_direct_sliced_bindings(raw &MemFlatNode, mut sliced map[uint]bool) {
+	if isnil(raw) {
+		return
+	}
+	match raw.kind {
+		.index_expr {
+			if !isnil(raw.index) && raw.index.kind == .range_expr {
+				root := hidden_memdup_unwrap_root_ident(raw.left)
+				if !isnil(root) && root.kind == .ident {
+					if b := root.bound_var() {
+						sliced[uint(b)] = true
+					}
+				}
+			}
+			tasks_collect_direct_sliced_bindings(raw.left, mut sliced)
+			tasks_collect_direct_sliced_bindings(raw.index, mut sliced)
+		}
+		.call_expr {
+			tasks_collect_direct_sliced_bindings(raw.left, mut sliced)
+			for a in raw.args {
+				aexpr := if !isnil(a) && !isnil(a.expr) { a.expr } else { a }
+				tasks_collect_direct_sliced_bindings(aexpr, mut sliced)
+			}
+			for s in raw.or_block.stmts {
+				tasks_collect_direct_sliced_bindings(s, mut sliced)
+			}
+		}
+		.assign_stmt {
+			for r in raw.rights {
+				tasks_collect_direct_sliced_bindings(r, mut sliced)
+			}
+		}
+		.expr_stmt, .return_stmt, .assert_stmt, .par_expr, .prefix_expr, .postfix_expr, .cast_expr,
+		.as_cast, .dump_expr, .likely, .selector_expr {
+			tasks_collect_direct_sliced_bindings(raw.expr, mut sliced)
+			tasks_collect_direct_sliced_bindings(raw.right, mut sliced)
+			for e in raw.exprs {
+				tasks_collect_direct_sliced_bindings(e, mut sliced)
+			}
+		}
+		.infix_expr {
+			tasks_collect_direct_sliced_bindings(raw.left, mut sliced)
+			tasks_collect_direct_sliced_bindings(raw.right, mut sliced)
+		}
+		.if_expr {
+			for b in raw.branches {
+				tasks_collect_direct_sliced_bindings(b.cond, mut sliced)
+				for s in b.stmts {
+					tasks_collect_direct_sliced_bindings(s, mut sliced)
+				}
+			}
+		}
+		.match_expr {
+			tasks_collect_direct_sliced_bindings(raw.cond, mut sliced)
+			for b in raw.branches {
+				for s in b.stmts {
+					tasks_collect_direct_sliced_bindings(s, mut sliced)
+				}
+			}
+		}
+		.for_stmt, .for_in_stmt, .for_c_stmt, .block, .defer_stmt, .unsafe_expr, .lock_expr,
+		.or_expr {
+			tasks_collect_direct_sliced_bindings(raw.cond, mut sliced)
+			tasks_collect_direct_sliced_bindings(raw.expr, mut sliced)
+			for s in raw.stmts {
+				tasks_collect_direct_sliced_bindings(s, mut sliced)
+			}
+		}
+		else {}
+	}
+}
+
+fn tasks_extract_arg_binding(raw &MemFlatNode) uint {
+	if isnil(raw) {
+		return 0
+	}
+	mut u := unwrap_par_expr(raw)
+	if !isnil(u) && u.kind == .prefix_expr && u.op == .amp {
+		u = unwrap_par_expr(u.right)
+	}
+	root := hidden_memdup_unwrap_root_ident(u)
+	if !isnil(root) && root.kind == .ident {
+		if b := root.bound_var() {
+			return uint(b)
+		}
+	}
+	return 0
+}
+
+fn tasks_scan_concurrent_slice_stmts(stmts []&MemFlatNode, loop_depth int, fn_masks map[string]u64, mut premarked map[uint]bool, mut counts map[uint]int, mut sites []ConcurrentSliceSite) {
+	for s in stmts {
+		tasks_scan_concurrent_slice_node(s, loop_depth, fn_masks, mut premarked, mut counts,
+			mut sites)
+	}
+}
+
+fn tasks_scan_concurrent_slice_node(raw &MemFlatNode, loop_depth int, fn_masks map[string]u64, mut premarked map[uint]bool, mut counts map[uint]int, mut sites []ConcurrentSliceSite) {
+	if isnil(raw) {
+		return
+	}
+	match raw.kind {
+		.index_expr {
+			if !isnil(raw.index) && raw.index.kind == .range_expr {
+				root := hidden_memdup_unwrap_root_ident(raw.left)
+				if !isnil(root) && root.kind == .ident {
+					if b := root.bound_var() {
+						premarked[uint(b)] = true
+					}
+				}
+			}
+			tasks_scan_concurrent_slice_node(raw.left, loop_depth, fn_masks, mut premarked, mut
+				counts, mut sites)
+			tasks_scan_concurrent_slice_node(raw.index, loop_depth, fn_masks, mut premarked, mut
+				counts, mut sites)
+		}
+		.spawn_expr, .go_expr {
+			call := if !isnil(raw.call_expr) { raw.call_expr } else { raw.expr }
+			if isnil(call) || call.kind != .call_expr {
+				return
+			}
+			// Direct call: `spawn worker(buf, ...)`
+			mask := fn_masks[call.name]
+			if mask != 0 {
+				for i, a in call.args {
+					if i >= 64 || (mask & (u64(1) << u64(i))) == 0 {
+						continue
+					}
+					aexpr := if !isnil(a) && !isnil(a.expr) { a.expr } else { a }
+					bid := tasks_extract_arg_binding(aexpr)
+					if bid != 0 && !premarked[bid] {
+						counts[bid] = counts[bid] + 1
+						sites << ConcurrentSliceSite{
+							bid:     bid
+							pos:     call.pos
+							in_loop: loop_depth > 0
+						}
+					}
+				}
+				return
+			}
+			// Inline closure: `spawn fn [buf] () { _ = buf[a..b] }()`
+			callee := unwrap_par_expr(call.left)
+			if !isnil(callee) && callee.kind == .anon_fn && !isnil(callee.decl) {
+				mut sliced := map[uint]bool{}
+				defer { unsafe { sliced.free() } }
+				for s in callee.decl.stmts {
+					tasks_collect_direct_sliced_bindings(s, mut sliced)
+				}
+				for bid, _ in sliced {
+					if !premarked[bid] {
+						counts[bid] = counts[bid] + 1
+						sites << ConcurrentSliceSite{
+							bid:     bid
+							pos:     call.pos
+							in_loop: loop_depth > 0
+						}
+					}
+				}
+			}
+		}
+		.for_stmt, .for_in_stmt, .for_c_stmt {
+			tasks_scan_concurrent_slice_node(raw.init, loop_depth, fn_masks, mut premarked, mut
+				counts, mut sites)
+			tasks_scan_concurrent_slice_node(raw.cond, loop_depth, fn_masks, mut premarked, mut
+				counts, mut sites)
+			tasks_scan_concurrent_slice_stmts(raw.stmts, loop_depth + 1, fn_masks, mut premarked,
+				mut counts, mut sites)
+		}
+		.assign_stmt {
+			for r in raw.rights {
+				tasks_scan_concurrent_slice_node(r, loop_depth, fn_masks, mut premarked, mut
+					counts, mut sites)
+			}
+		}
+		.call_expr {
+			tasks_scan_concurrent_slice_node(raw.left, loop_depth, fn_masks, mut premarked, mut
+				counts, mut sites)
+			for a in raw.args {
+				aexpr := if !isnil(a) && !isnil(a.expr) { a.expr } else { a }
+				tasks_scan_concurrent_slice_node(aexpr, loop_depth, fn_masks, mut premarked, mut
+					counts, mut sites)
+			}
+			tasks_scan_concurrent_slice_stmts(raw.or_block.stmts, loop_depth, fn_masks, mut
+				premarked, mut counts, mut sites)
+		}
+		.expr_stmt, .return_stmt, .assert_stmt, .par_expr, .prefix_expr, .postfix_expr, .cast_expr,
+		.as_cast, .dump_expr, .likely, .selector_expr {
+			tasks_scan_concurrent_slice_node(raw.expr, loop_depth, fn_masks, mut premarked, mut
+				counts, mut sites)
+			tasks_scan_concurrent_slice_node(raw.right, loop_depth, fn_masks, mut premarked, mut
+				counts, mut sites)
+			tasks_scan_concurrent_slice_stmts(raw.exprs, loop_depth, fn_masks, mut premarked,
+				mut counts, mut sites)
+		}
+		.infix_expr {
+			tasks_scan_concurrent_slice_node(raw.left, loop_depth, fn_masks, mut premarked, mut
+				counts, mut sites)
+			tasks_scan_concurrent_slice_node(raw.right, loop_depth, fn_masks, mut premarked, mut
+				counts, mut sites)
+		}
+		.if_expr {
+			for b in raw.branches {
+				tasks_scan_concurrent_slice_node(b.cond, loop_depth, fn_masks, mut premarked, mut
+					counts, mut sites)
+				tasks_scan_concurrent_slice_stmts(b.stmts, loop_depth, fn_masks, mut premarked,
+					mut counts, mut sites)
+			}
+		}
+		.match_expr {
+			tasks_scan_concurrent_slice_node(raw.cond, loop_depth, fn_masks, mut premarked, mut
+				counts, mut sites)
+			for b in raw.branches {
+				tasks_scan_concurrent_slice_stmts(b.stmts, loop_depth, fn_masks, mut premarked,
+					mut counts, mut sites)
+			}
+		}
+		.block, .defer_stmt, .unsafe_expr, .lock_expr, .or_expr {
+			tasks_scan_concurrent_slice_node(raw.expr, loop_depth, fn_masks, mut premarked, mut
+				counts, mut sites)
+			tasks_scan_concurrent_slice_stmts(raw.stmts, loop_depth, fn_masks, mut premarked,
+				mut counts, mut sites)
+		}
+		else {}
+	}
+}
+
+fn check_concurrent_slice_hazards(tree &MemFlatTree, sev config.Severity, mut mc MemoryChecker) {
+	mut fn_masks := map[string]u64{}
+	defer { unsafe { fn_masks.free() } }
+	for stmt in tree.root.stmts {
+		if stmt.kind != .fn_decl || stmt.no_body || stmt.is_method || stmt.params.len == 0 {
+			continue
+		}
+		mut param_ids := map[uint]int{}
+		for i, p in stmt.params {
+			if !isnil(p) {
+				param_ids[uint(p)] = i
+			}
+		}
+		mut mask := u64(0)
+		for s in stmt.stmts {
+			tasks_collect_sliced_param_mask(s, param_ids, mut &mask)
+		}
+		unsafe { param_ids.free() }
+		if mask != 0 && stmt.short_name != '' {
+			fn_masks[stmt.short_name] = mask
+		}
+	}
+	for stmt in tree.root.stmts {
+		if stmt.kind != .fn_decl || stmt.no_body || !tasks_stmts_have_spawn(stmt.stmts) {
+			continue
+		}
+		mut premarked := map[uint]bool{}
+		mut counts := map[uint]int{}
+		mut emitted := map[uint]bool{}
+		mut sites := []ConcurrentSliceSite{cap: 8}
+		unsafe { sites.flags.set(.noslices) }
+		tasks_scan_concurrent_slice_stmts(stmt.stmts, 0, fn_masks, mut premarked, mut counts,
+			mut sites)
+		for site in sites {
+			if (site.in_loop || counts[site.bid] >= 2) && !emitted[site.bid] {
+				emitted[site.bid] = true
+				mc.emit('mem-concurrent-slice-hazard', sev, site.pos.line_nr, site.pos.col,
+					'concurrently sub-slicing a shared array across spawned tasks races on header.has_slices in V 0.5.3; pre-mark on the coordinator before spawn (`_ = unsafe { buf[0..0] }`)')
+			}
+		}
+		unsafe {
+			premarked.free()
+			counts.free()
+			emitted.free()
+			sites.free()
+		}
 	}
 }

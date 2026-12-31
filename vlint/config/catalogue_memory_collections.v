@@ -20,9 +20,10 @@ const memory_collections_catalogue = [
 	},
 	RuleMeta{
 		...describe_rule('mem-narrow-result-leak', memory_collections_family, 'correctness',
-			'medium', true, '0.5.3', 'Direct propagation (!) of a narrow-scalar Result alongside local resources cleaned up via defer or direct .destroy()/.close() can trigger V 0.5.3 memdup heap-promotion leaks.',
+			'medium', true, '0.5.3', 'Direct propagation (!) of a narrow-scalar Result alongside local resources cleaned up via defer or direct .destroy()/.close()/.free() can trigger V 0.5.3 memdup heap-promotion leaks.',
 			'Isolate narrow-scalar Result checks in a helper function taking mut &T or &T.')
 		exact_version_pin: true
+		prepare:           PrepareDeps{ struct_layouts: true }
 		template_severity: .warn
 		origin:            .compiler_bug
 		upstream_issue:    'https://github.com/vlang/v/issues/33658'

@@ -51,4 +51,11 @@ const build_catalogue = [
 		prepare:           PrepareDeps{ main_modules: true }
 		template_severity: .off
 	},
+	RuleMeta{
+		...describe_rule('build-unsafe-call-hazard', build_family, 'safety', 'high', false, 'all',
+			'A function or method annotated with @[unsafe] is called outside an unsafe { ... } block or an @[unsafe] function.',
+			'Wrap the call in `unsafe { ... }` or annotate the enclosing function with `@[unsafe]`.')
+		prepare:           PrepareDeps{ struct_layouts: true }
+		template_severity: .warn
+	},
 ]!

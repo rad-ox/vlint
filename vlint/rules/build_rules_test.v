@@ -833,3 +833,107 @@ fn test_build_rules_accept_blank_lines_in_crlf_makefiles() {
 		assert findings[0].rule_id == rule
 	}
 }
+
+fn run_unsafe_call_case(case_id string, test_name string, check_contains bool) {
+	mut scratch := arena.new(chunk_size: 4 * 1024 * 1024)
+	defer { scratch.free() }
+	scratch.push()
+	defer { scratch.pop() }
+	_ = drift_v.run_drift_case(drift_v.RunOptions{
+		contract: 'vlint-rules-build'
+		test:     'vlint.rules.build_rules_test#${test_name}'
+		cases:    [case_id]
+		level:    'unit'
+	}, fn [case_id, check_contains] (mut ctx drift_v.DriftContext) ! {
+		src_name := ctx.when_str(case_id, 'source')!
+		decl_src := 'module low
+pub struct Buf {}
+@[unsafe]
+pub fn raw_view(p voidptr) int { return int(usize(p)) }
+@[unsafe]
+pub fn (b &Buf) raw_ptr() int { return 1 }
+pub fn safe_len() int { return 0 }
+'
+		other_src := 'module other
+pub struct Safe {}
+pub fn (s &Safe) dup_name() int { return 1 }
+'
+		dup_src := 'module third
+pub struct Risky {}
+@[unsafe]
+pub fn (r &Risky) dup_name() int { return 2 }
+'
+		caller_src := match src_name {
+			'build-unsafe-call-hazard_bad' {
+				'module app
+import pkg.low
+import pkg.other
+fn run(b &low.Buf, s &other.Safe) int {
+	a := low.raw_view(unsafe { nil })
+	c := b.raw_ptr()
+	// Homonym method dup_name is both safe and @[unsafe] across modules -> zero FP.
+	d := s.dup_name()
+	return a + c + d
+}
+'
+			}
+			'build-unsafe-call-hazard_good' {
+				'module app
+import pkg.low
+fn run_ok(b &low.Buf) int {
+	a := unsafe { low.raw_view(nil) }
+	c := unsafe { b.raw_ptr() }
+	return a + c + low.safe_len()
+}
+@[unsafe]
+fn run_in_unsafe_fn(b &low.Buf) int {
+	return low.raw_view(nil) + b.raw_ptr()
+}
+'
+			}
+			else {
+				return error('unknown unsafe-call fixture: ${src_name}')
+			}
+		}
+		decl_ast := parse_build_fixture('pkg/low/raw.v', decl_src)
+		other_ast := parse_build_fixture('pkg/other/safe.v', other_src)
+		dup_ast := parse_build_fixture('pkg/third/risky.v', dup_src)
+		caller_ast := parse_build_fixture('pkg/app/main.v', caller_src)
+		mut layouts := StructLayouts{}
+		defer { layouts.free() }
+		layouts.collect('pkg/low/raw.v', decl_ast)
+		layouts.collect('pkg/other/safe.v', other_ast)
+		layouts.collect('pkg/third/risky.v', dup_ast)
+		layouts.collect('pkg/app/main.v', caller_ast)
+		pol := config.Policy{
+			version: 2
+			rules:   {
+				'build-unsafe-call-hazard': config.Severity.warn
+			}
+		}
+		defer { unsafe { pol.rules.free() } }
+		findings := check_unsafe_calls('pkg/app/main.v', caller_src, caller_ast, pol, &layouts)
+		defer {
+			unsafe {
+				for f in findings {
+					f.fingerprint.free()
+				}
+				findings.free()
+			}
+		}
+		check_build_observation(mut ctx, case_id, findings)!
+		if check_contains {
+			build_require_nonempty_contains(mut ctx, case_id, 'rule_ids')!
+		}
+	}) or { panic(err.msg()) }
+}
+
+fn test_unsafe_call_hazard_flags_cross_module_calls() {
+	run_unsafe_call_case('build-unsafe-call-hazard-flags-cross-module-calls',
+		'test_unsafe_call_hazard_flags_cross_module_calls', true)
+}
+
+fn test_unsafe_call_hazard_allows_unsafe_block_and_unsafe_fn() {
+	run_unsafe_call_case('build-unsafe-call-hazard-allows-unsafe-block-and-unsafe-fn',
+		'test_unsafe_call_hazard_allows_unsafe_block_and_unsafe_fn', false)
+}
