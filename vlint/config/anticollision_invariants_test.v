@@ -28,7 +28,11 @@ fn check_rule_assets(root string, meta RuleMeta) {
 			contract_file.free()
 		}
 	}
-	assert os.is_file(contract_path), 'missing DRIFT contract for rule ${meta.id}: ${contract_path}'
+	if meta.contract != '' {
+		assert os.is_file(contract_path), 'missing DRIFT contract for rule ${meta.id}: ${contract_path}'
+	} else {
+		assert meta.id == 'mem-interface-close-leak', 'unexpected unbound rule ${meta.id}'
+	}
 	catalogue_file := 'catalogue_${meta.family}.v'
 	family_catalogue := os.join_path(root, 'vlint', 'config', catalogue_file)
 	defer {

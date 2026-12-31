@@ -221,7 +221,7 @@ fn check_interface_close_methods(ast &flat.FlatAst, sev config.Severity, mut mc 
 		return
 	}
 	for n in ast.nodes {
-		if n.kind != .interface_decl {
+		if n.kind != .interface_decl || n.generic_params().len != 0 {
 			continue
 		}
 		for id in ast.children_of(n) {

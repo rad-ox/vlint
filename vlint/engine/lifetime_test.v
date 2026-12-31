@@ -32,6 +32,12 @@ mut:
 interface NotAMethod {
 	close bool
 }
+interface Clo[T] {
+	close() T
+}
+interface EmbeddedCloser {
+	ReadOnlyCloser
+}
 struct Concrete {}
 pub fn (mut c Concrete) close() {}
 '
@@ -59,7 +65,7 @@ pub fn (mut c Concrete) close() {}
 			}
 			report := run_on_memory(policy, sources, build, '')
 			defer { release_lifetime_findings(report.findings) }
-			if gc_none && target in ['0.5.3', '0.5.2', '0.5.3..0.5.4', '']! {
+			if gc_none && target == '0.5.3' {
 				assert report.findings.len == 3, 'expected three interface close findings for V ${target}'
 				for i, line in [4, 7, 12]! {
 					finding := report.findings[i]

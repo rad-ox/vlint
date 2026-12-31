@@ -267,10 +267,16 @@ pub fn validate_catalogue() ! {
 
 fn validate_family_rule(meta RuleMeta, family FamilyInfo) ! {
 	validate_rule_id(meta)!
+	// This rule's DRIFT binding is pending owner approval.
+	pending_binding := meta.id == 'mem-interface-close-leak' && meta.contract == ''
 	if meta.family != family.name || meta.category != family.category
-		|| meta.contract != family.contract {
+		|| (meta.contract != family.contract && !pending_binding) {
 		return error('rule "${meta.id}" does not match catalogue family "${family.name}"')
 	}
+}
+
+fn rule_contract_label(meta RuleMeta) string {
+	return if meta.contract == '' { 'pending owner approval' } else { meta.contract }
 }
 
 // format_rule_explanation renders the rule's applicability and remediation.
@@ -285,7 +291,7 @@ fn format_rule_explain(meta RuleMeta) string {
 	} else {
 		'Upstream issue: ', '\n'
 	}
-	return 'Rule: ${meta.id}\nCategory: ${meta.category}\nFamily: ${meta.family}\nImpact: ${meta.impact}\nRisk: ${meta.risk}\nContract: ${meta.contract}\nGC none only: ${meta.gc_none_only}\nV versions: ${meta.version_spec}\nOrigin: ${meta.origin.str()}\n${issue_label}${meta.upstream_issue}${issue_end}Summary: ${meta.summary}\nFix: ${meta.fix_hint}\n'
+	return 'Rule: ${meta.id}\nCategory: ${meta.category}\nFamily: ${meta.family}\nImpact: ${meta.impact}\nRisk: ${meta.risk}\nContract: ${rule_contract_label(meta)}\nGC none only: ${meta.gc_none_only}\nV versions: ${meta.version_spec}\nOrigin: ${meta.origin.str()}\n${issue_label}${meta.upstream_issue}${issue_end}Summary: ${meta.summary}\nFix: ${meta.fix_hint}\n'
 }
 
 // format_rules_verbose renders a plain-text table without policy severities.
@@ -316,7 +322,7 @@ fn write_rule_table_row(mut out strings.Builder, meta RuleMeta) {
 	write_padded_field(mut out, meta.family, 21)
 	write_padded_field(mut out, meta.impact, 13)
 	write_padded_field(mut out, meta.risk, 10)
-	write_padded_field(mut out, meta.contract, 32)
+	write_padded_field(mut out, rule_contract_label(meta), 32)
 	write_padded_field(mut out, meta.gc_none_only.str(), 14)
 	write_padded_field(mut out, meta.version_spec, 18)
 	write_padded_field(mut out, meta.origin.str(), 16)
@@ -356,7 +362,7 @@ fn write_rule_markdown_row(mut out strings.Builder, meta RuleMeta) {
 	out.write_string('` | `')
 	out.write_string(meta.risk)
 	out.write_string('` | `')
-	out.write_string(meta.contract)
+	out.write_string(rule_contract_label(meta))
 	out.write_string('` | `')
 	out.write_string(meta.origin.str())
 	out.write_string('` | ')

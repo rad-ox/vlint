@@ -123,7 +123,16 @@ fn test_rule_catalogue_version_ranges() {
 	assert rule_version_range('mem-arena-protocol-hazard') == VersionRange{ has_min: true, min: v053 }
 	assert rule_version_range('ffi-c-flag-hazard') == VersionRange{}
 	assert rule_version_range('mem-loop-defer-hazard') == VersionRange{}
-	assert rule_version_range('mem-interface-close-leak') == VersionRange{ has_max: true, max: v053 }
+	close_rule := rule_meta('mem-interface-close-leak') or { panic(err) }
+	assert rule_version_range(close_rule.id) == VersionRange{
+		has_min: true
+		min:     v053
+		has_max: true
+		max:     v053
+	}
+	assert close_rule.exact_version_pin && close_rule.gc_none_only
+	assert close_rule.template_severity == .warn
+	assert close_rule.contract == ''
 
 	upper := RuleMeta{ version_spec: '<=0.5.3' }.version_range()
 	bounded := RuleMeta{ version_spec: '0.5.0..0.5.3' }.version_range()
