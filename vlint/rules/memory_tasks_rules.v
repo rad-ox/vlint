@@ -1488,8 +1488,7 @@ fn (mut st HiddenMemdupState) free() {
 }
 
 fn is_c_non_escaping_mem_helper(name string) bool {
-	return name in ['C.memcpy', 'C.memmove', 'C.memset', 'C.memcmp', 'voidptr', 'byteptr',
-		'charptr']!
+	return name in ['C.memcpy', 'C.memmove', 'C.memset', 'C.memcmp', 'voidptr', 'byteptr', 'charptr']!
 }
 
 fn hidden_memdup_unwrap_root_ident(raw &MemFlatNode) &MemFlatNode {

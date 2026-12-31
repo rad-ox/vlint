@@ -396,16 +396,16 @@ fn run_memory_tasks_case(case_id string, test_name string, check_contains bool) 
 			version:   2
 			gc_none:   gc_none.bool()
 			rules:     {
-				'mem-struct-ptr-eq-hazard':  config.Severity.error
-				'mem-interface-box-leak':    config.Severity.error
-				'mem-io-break-hazard':       config.Severity.warn
-				'mem-result-ierror-hazard':  config.Severity.error
+				'mem-struct-ptr-eq-hazard':    config.Severity.error
+				'mem-interface-box-leak':      config.Severity.error
+				'mem-io-break-hazard':         config.Severity.warn
+				'mem-result-ierror-hazard':    config.Severity.error
 				'mem-concurrent-slice-hazard': config.Severity.warn
 				'mem-hidden-memdup-leak':      config.Severity.warn
 				'mem-spawn-stack-addr-leak':   config.Severity.error
-				'mem-uninit-voidptr-hazard': config.Severity.warn
-				'mem-vlib-log-leak':         config.Severity.error
-				'mem-vlib-os-list-leak':     config.Severity.error
+				'mem-uninit-voidptr-hazard':   config.Severity.warn
+				'mem-vlib-log-leak':           config.Severity.error
+				'mem-vlib-os-list-leak':       config.Severity.error
 			}
 			v_version: version
 			v_range:   range
